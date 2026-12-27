@@ -435,6 +435,29 @@ contention at compile time.
 **Measurement:** `tests/perf.rs` "compile date regex 10k"; add a
 `\p{Script=Greek}` compile test.
 
+**Landed 2026-12-26:** `unicode::property_ranges(name)` exposes the derived
+range tables (binary properties, `"General_Category_-_<Long_Name>"`,
+`"Script_-_<Name>"`, `"Script_Extensions_-_<Name>"`). `scan_predicate`
+looks the predicate up (`predicate_table_ranges`: the 38 Table-65
+abbreviations map to their long names; Script/ScriptExtensions names match the
+table keys exactly) and returns the table ranges (or `fold_ranges(S)` for
+`fold`, `S ∪ canon(S)`), falling back to `scan_predicate_slow` for the
+primitive `Digits`/`Word`/`Space` predicates and any unknown name. An
+exhaustive release check over all 441 table-backed predicates and
+`0..=0x10FFFF` (plus fold-mode checks in both unicode modes) found 0
+mismatches against the slow enumeration, so no per-predicate exclusions are
+needed. `ranges_union` is replaced by `merge_ranges(Vec)` (one sort+merge);
+`first_char_analysis`/`first_char_analysis_seq` accumulate into one `Vec` via
+`first_char_analysis_into` and merge once at the end (folded-class 4096-member
+cap, `None` propagation and soundness unchanged). Tests:
+`predicate_table_ranges_match_slow_scan`, `folded_predicate_tables_match_the_slow_scan`,
+`first_char_analysis_matches_the_reference_sets`; harness rows `compile script
+greek cold` 19,300 ns (was 17.4 ms), `compile script greek warm 10k` 1,056 ns,
+`compile folded class 10k` 3,782 ns, `compile date regex 10k` 2,583 ns.
+Scratch A/B (P6 vs this, 5-sample min, interleaved): cold `\p{Script=Greek}`
+compile 17.40 ms -> 63.4 us (-99.6%), `[a-zA-Z0-9_]` `/i` compile 8.83 us ->
+3.77 us (-57%), date-regex compile 2.82 us -> 2.54 us (-10%).
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

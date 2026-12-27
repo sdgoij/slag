@@ -307,6 +307,22 @@ pub fn canonical_script_name(name: &str) -> Option<&'static str> {
         .map(|s| s.full_name())
 }
 
+/// The derived inclusive code-point range table for a `\p{…}` property name,
+/// from the pinned test262 fixtures (Unicode v17). The keys are exact
+/// ECMA-262 property-value spellings with underscores:
+///
+/// - binary property names: `"Alphabetic"`, `"White_Space"`, `"ASCII"`, …
+/// - General_Category long names: `"General_Category_-_<Long_Name>"`
+///   (e.g. `"General_Category_-_Cased_Letter"`)
+/// - Script names: `"Script_-_<Name>"` (e.g. `"Script_-_Latin"`,
+///   `"Script_-_Canadian_Aboriginal"`)
+/// - Script_Extensions names: `"Script_Extensions_-_<Name>"`
+///
+/// `None` when the name has no derived table.
+pub fn property_ranges(name: &str) -> Option<&'static [(u32, u32)]> {
+    derived_regexp_tables::binary_property_table(name)
+}
+
 /// The curated binary-property predicates for `\p{…}` (spec 22.2.3.13
 /// Table 65): the crate-based predicates for the common properties, and the
 /// full derived tables (from the pinned test262 fixtures) for the rest.

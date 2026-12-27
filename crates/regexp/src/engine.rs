@@ -65,9 +65,88 @@ pub(crate) fn predicate_matches(pred: &Predicate, cp: u32) -> bool {
     }
 }
 
+/// The ECMA-262 General_Category short abbreviation -> Unicode long name
+/// (spec 22.2.3.13 Table 65), used to look up the derived range table.
+fn general_category_long_name(abbr: &str) -> Option<&'static str> {
+    Some(match abbr {
+        "L" => "Letter",
+        "LC" => "Cased_Letter",
+        "Lu" => "Uppercase_Letter",
+        "Ll" => "Lowercase_Letter",
+        "Lt" => "Titlecase_Letter",
+        "Lm" => "Modifier_Letter",
+        "Lo" => "Other_Letter",
+        "M" => "Mark",
+        "Mn" => "Nonspacing_Mark",
+        "Mc" => "Spacing_Mark",
+        "Me" => "Enclosing_Mark",
+        "N" => "Number",
+        "Nd" => "Decimal_Number",
+        "Nl" => "Letter_Number",
+        "No" => "Other_Number",
+        "P" => "Punctuation",
+        "Pc" => "Connector_Punctuation",
+        "Pd" => "Dash_Punctuation",
+        "Ps" => "Open_Punctuation",
+        "Pe" => "Close_Punctuation",
+        "Pi" => "Initial_Punctuation",
+        "Pf" => "Final_Punctuation",
+        "Po" => "Other_Punctuation",
+        "S" => "Symbol",
+        "Sm" => "Math_Symbol",
+        "Sc" => "Currency_Symbol",
+        "Sk" => "Modifier_Symbol",
+        "So" => "Other_Symbol",
+        "Z" => "Separator",
+        "Zs" => "Space_Separator",
+        "Zl" => "Line_Separator",
+        "Zp" => "Paragraph_Separator",
+        "C" => "Other",
+        "Cc" => "Control",
+        "Cf" => "Format",
+        "Cs" => "Surrogate",
+        "Co" => "Private_Use",
+        "Cn" => "Unassigned",
+        _ => return None,
+    })
+}
+
+/// The derived range table for a predicate, or `None` when no table covers
+/// it (the primitive `\d`/`\w`/`\s` predicates, and any unknown name), in
+/// which case the slow scan is the fallback.
+fn predicate_table_ranges(pred: &Predicate) -> Option<&'static [(u32, u32)]> {
+    match pred {
+        Predicate::GeneralCategory(abbr) => {
+            let long = general_category_long_name(abbr)?;
+            unicode::property_ranges(&format!("General_Category_-_{long}"))
+        }
+        Predicate::Script(name) => unicode::property_ranges(&format!("Script_-_{name}")),
+        Predicate::ScriptExtensions(name) => {
+            unicode::property_ranges(&format!("Script_Extensions_-_{name}"))
+        }
+        Predicate::Binary(name) => unicode::property_ranges(name),
+        Predicate::Digits | Predicate::Word | Predicate::Space => None,
+    }
+}
+
 /// Enumerate a predicate into explicit ranges; with `fold` each member's
 /// canonical form joins too (F = S ∪ canon(S)).
 pub(crate) fn scan_predicate(pred: &Predicate, fold: bool, unicode: bool) -> Vec<(u32, u32)> {
+    let Some(ranges) = predicate_table_ranges(pred) else {
+        return scan_predicate_slow(pred, fold, unicode);
+    };
+    if fold {
+        // For every non-`Word` predicate `pred_effective` ignores `fold`, so
+        // the reference scan yields exactly S ∪ canonicalize(S).
+        fold_ranges(ranges, unicode)
+    } else {
+        ranges.to_vec()
+    }
+}
+
+/// The reference enumeration when no derived table covers `pred`: walk the
+/// whole code point space.
+fn scan_predicate_slow(pred: &Predicate, fold: bool, unicode: bool) -> Vec<(u32, u32)> {
     let mut members = Vec::new();
     for cp in 0u32..=0x10FFFF {
         if pred_effective(pred, fold, unicode, cp) {
@@ -170,14 +249,11 @@ pub(crate) fn ranges_of(members: &[u32]) -> Vec<(u32, u32)> {
     out
 }
 
-/// Union of two sorted, non-overlapping range lists into one sorted, merged
-/// list.
-fn ranges_union(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut out = a.to_vec();
-    out.extend_from_slice(b);
-    out.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(out.len());
-    for (s, e) in out {
+/// Sort and merge inclusive ranges, coalescing overlapping or adjacent ones.
+fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
         match merged.last_mut() {
             Some((_, end)) if s <= *end + 1 => *end = (*end).max(e),
             _ => merged.push((s, e)),
@@ -1587,7 +1663,7 @@ pub(crate) fn search_prefilter(program: &Node, unicode: bool) -> Option<Vec<(u32
             units.push((lo, hi));
         }
     }
-    Some(ranges_union(&units, &[]))
+    Some(merge_ranges(units))
 }
 
 /// (can_match_empty, first_chars): whether `node` can match the empty string,
@@ -1596,51 +1672,64 @@ pub(crate) fn search_prefilter(program: &Node, unicode: bool) -> Option<Vec<(u32
 /// `first_chars` is the prefilter's skip set, so a missing member would drop
 /// a real match.
 fn first_char_analysis(node: &Node, unicode: bool) -> (bool, Option<Vec<(u32, u32)>>) {
+    let mut acc: Vec<(u32, u32)> = Vec::new();
+    match first_char_analysis_into(node, unicode, &mut acc) {
+        Some(can_match_empty) => {
+            if can_match_empty && acc.is_empty() {
+                (true, None)
+            } else {
+                (can_match_empty, Some(merge_ranges(acc)))
+            }
+        }
+        None => (false, None),
+    }
+}
+
+/// Accumulate `node`'s possible first code points into `acc`, returning
+/// `Some(can_match_empty)`, or `None` when the first consumed code point is
+/// unconstrained (or the folded-class member cap is exceeded). The caller
+/// sorts and merges `acc` once at the end.
+fn first_char_analysis_into(node: &Node, unicode: bool, acc: &mut Vec<(u32, u32)>) -> Option<bool> {
     match node {
-        Node::Sequence(nodes) => first_char_analysis_seq(nodes, unicode),
+        Node::Sequence(nodes) => first_char_analysis_seq_into(nodes, unicode, acc),
         Node::Alternate(alts) => {
-            let mut acc: Vec<(u32, u32)> = Vec::new();
             let mut any_empty = false;
             for alt in alts {
-                let (can_empty, set) = first_char_analysis_seq(alt, unicode);
-                any_empty |= can_empty;
-                match set {
-                    Some(s) => acc = ranges_union(&acc, &s),
-                    None => return (any_empty, None),
-                }
+                any_empty |= first_char_analysis_seq_into(alt, unicode, acc)?;
             }
-            (any_empty, Some(acc))
+            Some(any_empty)
         }
-        Node::Empty => (true, None),
+        Node::Empty => Some(true),
         Node::Char { cp, fold } => {
             if *fold {
                 // The parser pre-canonicalizes the pattern char, so the
                 // leading set is its full fold class (the preimage of its
                 // canonical form, e.g. `k`/`K`/U+212A under `/iu`).
-                (false, Some(fold_class(*cp, unicode).into_owned()))
+                let class = fold_class(*cp, unicode);
+                acc.extend_from_slice(&class);
             } else {
-                (false, Some(vec![(*cp, *cp)]))
+                acc.push((*cp, *cp));
             }
+            Some(false)
         }
-        Node::Any { .. } => (false, None),
+        Node::Any { .. } => None,
         // Zero-width assertions constrain nothing about the consumed input.
         Node::Start { .. }
         | Node::End { .. }
         | Node::WordBoundary { .. }
-        | Node::NotWordBoundary { .. } => (true, None),
+        | Node::NotWordBoundary { .. } => Some(true),
         Node::Class(class) => {
             if class.negated || !class.strings.is_empty() {
-                (false, None)
+                None
             } else if class.fold {
                 match &class.predicate {
                     // A folded predicate's preimage needs the full code-point
                     // enumeration per compile; keep it bounded by refusing.
-                    Some(_) => (false, None),
+                    Some(_) => None,
                     None => {
                         // The stored ranges are already forward-folded; the
                         // leading set of a folded class is the preimage of
                         // those canonicals, so union each member's class.
-                        let mut acc: Vec<(u32, u32)> = Vec::new();
                         let mut members = 0usize;
                         for &(s, e) in &class.ranges {
                             members += (e - s + 1) as usize;
@@ -1648,13 +1737,14 @@ fn first_char_analysis(node: &Node, unicode: bool) -> (bool, Option<Vec<(u32, u3
                             // (e.g. a folded complement) does not slow
                             // compile; refusing keeps the search correct.
                             if members > 4096 {
-                                return (false, None);
+                                return None;
                             }
                             for cp in s..=e {
-                                acc = ranges_union(&acc, &fold_class(cp, unicode));
+                                let class = fold_class(cp, unicode);
+                                acc.extend_from_slice(&class);
                             }
                         }
-                        (false, Some(acc))
+                        Some(false)
                     }
                 }
             } else {
@@ -1664,32 +1754,38 @@ fn first_char_analysis(node: &Node, unicode: bool) -> (bool, Option<Vec<(u32, u3
                         // A predicate covering the whole space skips nothing;
                         // treat it as unconstrained.
                         if ranges.len() == 1 && ranges[0] == (0, 0x10FFFF) {
-                            (false, None)
+                            None
                         } else {
-                            (false, Some((*ranges).clone()))
+                            acc.extend_from_slice(&ranges);
+                            Some(false)
                         }
                     }
-                    None => (false, Some(class.ranges.clone())),
+                    None => {
+                        acc.extend_from_slice(&class.ranges);
+                        Some(false)
+                    }
                 }
             }
         }
         Node::Repeat { node, min, .. } => {
-            let (atom_empty, set) = first_char_analysis(node, unicode);
+            let atom_empty = first_char_analysis_into(node, unicode, acc)?;
             // A zero-minimum repeat can always match empty; a positive one
             // matches empty exactly when its atom can.
-            let can_empty = if *min == 0 { true } else { atom_empty };
-            (can_empty, set)
+            Some(if *min == 0 { true } else { atom_empty })
         }
-        Node::Capture { node, .. } => first_char_analysis(node, unicode),
-        Node::Backref { .. } => (false, None),
-        Node::Lookahead { .. } | Node::Lookbehind { .. } => (true, None),
+        Node::Capture { node, .. } => first_char_analysis_into(node, unicode, acc),
+        Node::Backref { .. } => None,
+        Node::Lookahead { .. } | Node::Lookbehind { .. } => Some(true),
     }
 }
 
 /// The sequence half of `first_char_analysis`, shared by `Sequence` nodes and
 /// the bare alternatives of `Alternate`.
-fn first_char_analysis_seq(nodes: &[Node], unicode: bool) -> (bool, Option<Vec<(u32, u32)>>) {
-    let mut acc: Vec<(u32, u32)> = Vec::new();
+fn first_char_analysis_seq_into(
+    nodes: &[Node],
+    unicode: bool,
+    acc: &mut Vec<(u32, u32)>,
+) -> Option<bool> {
     for n in nodes {
         // Zero-width, unconstrained terms are transparent to the first
         // consumed character.
@@ -1705,23 +1801,12 @@ fn first_char_analysis_seq(nodes: &[Node], unicode: bool) -> (bool, Option<Vec<(
         ) {
             continue;
         }
-        let (can_empty, set) = first_char_analysis(n, unicode);
-        if can_empty {
-            match set {
-                Some(s) => acc = ranges_union(&acc, &s),
-                // An empty-matching element with an unconstrained first char:
-                // the rest could supply anything.
-                None => return (false, None),
-            }
-        } else {
-            let first = match set {
-                Some(s) => ranges_union(&acc, &s),
-                None => return (false, None),
-            };
-            return (false, Some(first));
+        let can_empty = first_char_analysis_into(n, unicode, acc)?;
+        if !can_empty {
+            return Some(false);
         }
     }
-    (true, None)
+    Some(true)
 }
 
 /// A position advanced by `len` input elements in the match direction.
@@ -2203,5 +2288,135 @@ mod tests {
                 "dispatch search_at /{pattern}/{flag_text} on {input_text:?}"
             );
         }
+    }
+
+    #[test]
+    fn predicate_table_ranges_match_slow_scan() {
+        let predicates = [
+            Predicate::GeneralCategory("Lu"),
+            Predicate::GeneralCategory("LC"),
+            Predicate::GeneralCategory("L"),
+            Predicate::GeneralCategory("Nd"),
+            Predicate::GeneralCategory("C"),
+            Predicate::GeneralCategory("Cn"),
+            Predicate::Script("Canadian_Aboriginal"),
+            Predicate::ScriptExtensions("Greek"),
+            Predicate::Binary("Alphabetic"),
+            Predicate::Binary("White_Space"),
+            Predicate::Binary("ASCII"),
+        ];
+        for pred in &predicates {
+            let table = predicate_table_ranges(pred)
+                .unwrap_or_else(|| panic!("{pred:?} has no derived table"));
+            assert_eq!(scan_predicate(pred, false, false), table.to_vec());
+            let check = |cp: u32| {
+                assert_eq!(
+                    ranges_contain(table, cp),
+                    pred_effective(pred, false, false, cp),
+                    "{pred:?} membership mismatch at {cp:#X}"
+                );
+            };
+            if cfg!(debug_assertions) {
+                // Debug: every table range boundary ±1, a sample of every gap,
+                // ASCII, and a fixed-stride sample keep the test fast; the
+                // release branch below checks every code point.
+                let mut next = 0u32;
+                for &(s, e) in table {
+                    for cp in [s.saturating_sub(1), s, e, e.saturating_add(1)] {
+                        check(cp.min(0x10FFFF));
+                    }
+                    if next < s {
+                        for cp in [next, next + (s - 1 - next) / 2, s - 1] {
+                            check(cp);
+                        }
+                    }
+                    next = e.saturating_add(1);
+                }
+                if next <= 0x10FFFF {
+                    check(next);
+                    check(0x10FFFF);
+                }
+                for cp in 0u32..0x80 {
+                    check(cp);
+                }
+                for cp in [0xD7FF, 0xD800, 0xDFFF, 0xE000, 0xFFFF, 0x10000] {
+                    check(cp);
+                }
+                let mut cp = 0u32;
+                while cp <= 0x10FFFF {
+                    check(cp);
+                    cp += 4099;
+                }
+            } else {
+                for cp in 0u32..=0x10FFFF {
+                    check(cp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folded_predicate_tables_match_the_slow_scan() {
+        let predicates = [
+            Predicate::GeneralCategory("Lu"),
+            Predicate::GeneralCategory("LC"),
+            Predicate::Digits,
+            Predicate::Word,
+            Predicate::ScriptExtensions("Greek"),
+            Predicate::Binary("Alphabetic"),
+        ];
+        for pred in &predicates {
+            for unicode in [false, true] {
+                assert_eq!(
+                    scan_predicate(pred, true, unicode),
+                    scan_predicate_slow(pred, true, unicode),
+                    "{pred:?} fold unicode={unicode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_char_analysis_matches_the_reference_sets() {
+        fn first(pattern: &str, flag_text: &str) -> (bool, Option<Vec<(u32, u32)>>) {
+            let re = crate::compile(&units(pattern), flags(flag_text)).unwrap();
+            first_char_analysis(&re.program, flags(flag_text).has_unicode())
+        }
+        // Optional: `a?b` -> {a, b}, adjacent so merged into one range.
+        assert_eq!(first("a?b", ""), (false, Some(vec![(0x61, 0x62)])));
+        // Alternation: `(ab|cd)` -> {a, c}.
+        assert_eq!(
+            first("(ab|cd)", ""),
+            (false, Some(vec![(0x61, 0x61), (0x63, 0x63)]))
+        );
+        // Folded class with many members: `[a-z0-9_]+` under `/i` keeps every
+        // fold preimage and merges into four ranges.
+        assert_eq!(
+            first("[a-z0-9_]+", "i"),
+            (
+                false,
+                Some(vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A),])
+            )
+        );
+        // A folded Unicode property class exceeds the 4096-member cap and
+        // must refuse the prefilter rather than truncate it.
+        assert_eq!(first("\\p{L}+", "iu"), (false, None));
+        // The compiled prefilter carries the same sets.
+        assert_eq!(
+            crate::compile(&units("a?b"), flags("")).unwrap().prefilter,
+            Some(vec![(0x61, 0x62)])
+        );
+        assert_eq!(
+            crate::compile(&units("[a-z0-9_]+"), flags("i"))
+                .unwrap()
+                .prefilter,
+            Some(vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)])
+        );
+        assert_eq!(
+            crate::compile(&units("\\p{L}+"), flags("iu"))
+                .unwrap()
+                .prefilter,
+            None
+        );
     }
 }

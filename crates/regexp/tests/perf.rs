@@ -369,6 +369,28 @@ fn perf() {
 
     // Compile cost.
     {
+        // P8: cold predicate compile. `\p{Script=Greek}` is not used anywhere
+        // earlier in this process, so this first compile pays the predicate's
+        // range resolution.
+        let greek_pattern = utf16("\\p{Script=Greek}+");
+        let greek_flags = Flags::parse(&utf16("u")).unwrap();
+        let start = Instant::now();
+        compile(&greek_pattern, greek_flags).unwrap();
+        let cold_ns = start.elapsed().as_nanos() as f64;
+        println!("compile script greek cold       1 compile    {cold_ns:>10.1} ns/iter");
+        println!();
+        bench("compile script greek warm 10k", 10_000, || {
+            compile(&greek_pattern, greek_flags).unwrap();
+        });
+
+        // P8: a folded class with 63 members exercises first_char_analysis'
+        // folded-class path (one fold_class lookup per member).
+        let folded_pattern = utf16("[a-zA-Z0-9_]+");
+        let folded_flags = Flags::parse(&utf16("i")).unwrap();
+        bench("compile folded class 10k", 10_000, || {
+            compile(&folded_pattern, folded_flags).unwrap();
+        });
+
         let pattern = utf16("(?<year>\\d{4})-(?<month>\\d{2})-(?<day>\\d{2})");
         let flags = Flags::parse(&utf16("u")).unwrap();
         bench("compile date regex 10k", 10_000, || {
