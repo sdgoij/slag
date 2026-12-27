@@ -1300,6 +1300,13 @@ impl ArraySlots {
             inner: Some(self.elements.borrow_mut()),
         }
     }
+
+    /// Reserve room for `additional` more elements in the dense buffer. The
+    /// guard refreshes the compiled append cursor and accounts the new
+    /// capacity when it drops.
+    pub fn reserve_elements(&self, additional: usize) {
+        self.elements_mut().reserve(additional);
+    }
 }
 
 impl Drop for ArraySlots {
@@ -5388,6 +5395,20 @@ impl JsObject {
         slots.elements_mut().push(value);
         slots.length.set(index as f64 + 1.0);
         true
+    }
+
+    /// Capacity hint for a fresh dense array builder filled with
+    /// [`JsObject::dense_append_fresh`]: reserve room for `additional` more
+    /// elements in the dense buffer without changing length or values. A
+    /// no-op for a non-dense array or any non-Array object. Like
+    /// `Vec::reserve`, `additional` is capacity on top of any elements already
+    /// materialized; an empty builder passes its total element count.
+    pub fn dense_reserve_fresh(&self, additional: usize) {
+        if let ObjectKind::Array(slots) = &self.kind
+            && slots.dense.get()
+        {
+            slots.reserve_elements(additional);
+        }
     }
 
     /// Publish a fresh dense array filled with [`JsObject::dense_append_fresh`]:
@@ -10297,6 +10318,82 @@ mod tests {
             .collect();
         assert_eq!(names, ["0", "2", "3", "length"]);
         assert_eq!(array.get(&key("length")).unwrap(), Value::Number(4.0));
+    }
+
+    #[test]
+    fn dense_reserve_fresh_reserves_capacity_and_keeps_the_builder_shape() {
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        let count = 8usize;
+        array.dense_reserve_fresh(count);
+        {
+            let ObjectKind::Array(slots) = &array.kind else {
+                panic!("the fresh array lost its Array kind");
+            };
+            assert!(slots.dense.get(), "a fresh array must stay dense");
+            assert!(
+                slots.elements().capacity() >= count,
+                "reserve must leave room for the whole builder result"
+            );
+            assert!(slots.elements().is_empty(), "reserve must not add elements");
+        }
+        assert_eq!(array.array_length_dense(), Some(0));
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(0.0));
+        for i in 0..count as u64 {
+            assert!(
+                array.dense_append_fresh(i, Value::Number(i as f64)),
+                "a fresh dense append must store the element"
+            );
+        }
+        array.publish_dense_length();
+        assert_eq!(array.array_length_dense(), Some(count as u64));
+        assert_eq!(
+            array.get(&key("length")).unwrap(),
+            Value::Number(count as f64)
+        );
+        for i in 0..count as u64 {
+            assert_eq!(
+                array.get(&key(&i.to_string())).unwrap(),
+                Value::Number(i as f64)
+            );
+        }
+        let ObjectKind::Array(slots) = &array.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(slots.elements().capacity() >= count);
+    }
+
+    #[test]
+    fn dense_reserve_fresh_is_a_no_op_off_the_dense_path() {
+        let object = JsObject::ordinary_object_create(None);
+        object
+            .create_data_property(&key("kept"), Value::Number(1.0))
+            .unwrap();
+        object.dense_reserve_fresh(32);
+        assert!(matches!(object.kind, ObjectKind::Ordinary));
+        assert_eq!(object.get(&key("kept")).unwrap(), Value::Number(1.0));
+
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        array.array_element_write(0, Value::Number(1.0)).unwrap();
+        let desc = PropertyDescriptor {
+            value: Some(Value::Number(1.0)),
+            writable: Some(false),
+            get: None,
+            set: None,
+            enumerable: Some(true),
+            configurable: Some(true),
+        };
+        assert!(array.define_property(&key("0"), &desc).unwrap());
+        let ObjectKind::Array(slots) = &array.kind else {
+            panic!("the array lost its Array kind");
+        };
+        assert!(
+            !slots.dense.get(),
+            "a non-writable element spills the array"
+        );
+        array.dense_reserve_fresh(32);
+        assert!(!slots.dense.get());
+        assert_eq!(array.get(&key("0")).unwrap(), Value::Number(1.0));
+        assert_eq!(array.get(&key("length")).unwrap(), Value::Number(1.0));
     }
 
     #[test]

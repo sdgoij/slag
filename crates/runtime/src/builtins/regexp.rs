@@ -786,6 +786,7 @@ fn regexp_match_array(
     let array = crate::builtins::array::array_create(agent, 0.0)?;
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(array);
+    array.dense_reserve_fresh(result.len());
     // Group 0 and each capture: `dense_append_fresh` pushes each element
     // straight into the array (which roots it as soon as it is stored), so
     // there is no Rust-heap staging `Vec` invisible to precise roots and no
@@ -826,6 +827,7 @@ fn regexp_match_array(
     if has_indices {
         let indices_obj = crate::builtins::array::array_create(agent, 0.0)?;
         roots.root_box(indices_obj);
+        indices_obj.dense_reserve_fresh(result.len());
         for (i, capture) in result.iter().enumerate() {
             let pair = match capture {
                 Some((s, e)) => pair_array(agent, *s, *e)?,
@@ -885,6 +887,7 @@ fn pair_array(agent: &mut Agent, start: usize, end: usize) -> Result<Value, JsEr
     let pair = crate::builtins::array::array_create(agent, 0.0)?;
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(pair);
+    pair.dense_reserve_fresh(2);
     for (i, bound) in [start, end].into_iter().enumerate() {
         let value = Value::Number(if bound == usize::MAX {
             f64::NAN
