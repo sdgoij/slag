@@ -581,6 +581,30 @@ in insertion order). Test `exec_result_array_shape_attributes_and_order`;
 `regexp` row on the VM (interleaved, 3 rounds): wall 15.04/15.46/14.99 ->
 14.95/14.98/14.77, score 118/114/117 -> 119/118/120.
 
+**Landed 2026-12-26 (follow-up, spans fast path for the protocol loops):**
+`@@replace`, global `@@match` and `@@split` called `regexp_exec` per match, which
+on the intrinsic-exec path built the complete match result array (array, boxed
+capture strings, `index`/`input`/`groups` properties) and then read it back
+through generic `get_property_key` + `to_string`. The match core is split into
+`regexp_match_spans` (brand check, `read_last_index`, user_code re-fetch,
+`regexp_builtin_match`); `regexp_builtin_exec` builds the array as before, and
+`regexp_builtin_exec_spans` returns `ExecSpans { spans, compiled }` while still
+updating the Annex B legacy statics with one input handle. `regexp_exec_outcome`
+always performs `Get(R, "exec")`, returns `Spans` when it resolves to the
+realm's `%RegExp.prototype.exec%` (or when `exec` is not callable, the spec
+fallback) and `Custom(Option<Value>)` for a user-supplied `exec` (still called
+and validated identically). The three protocol loops derive matched strings,
+position, captures and named groups (shared `named_groups_object`) from the
+spans on the intrinsic path and keep the generic Get reads for `Custom` results;
+the `d`-flag indices array is not built. Tests:
+`protocol_spans_path_handles_named_groups_and_unmatched_captures`,
+`protocol_custom_exec_stays_on_the_generic_path`,
+`protocol_matches_update_legacy_statics`, `non_global_match_returns_the_result_array`.
+JS microbench (R3 vs this, min of 4): replace -29%, split -48%,
+named_replace -44%, named_split -55%, legacy-row -14%; unaffected rows within
+noise. **Octane `regexp` row on the VM (interleaved, 2 rounds): score
+113/116 -> 126/126, wall 15.2-15.9 s -> 14.05 s.**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

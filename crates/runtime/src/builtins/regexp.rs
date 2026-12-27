@@ -507,13 +507,21 @@ struct MatchSpans {
     index: usize,
 }
 
-/// spec 22.2.2.2 RegExpBuiltinExec: the lastIndex protocol and the match
-/// array. Returns `Ok(None)` for a failed match (null).
-fn regexp_builtin_exec(
+/// A successful intrinsic match: the spans plus the compiled program whose
+/// named-group metadata the protocol needs to materialize `groups` when it
+/// skips building the result array.
+struct ExecSpans {
+    spans: MatchSpans,
+    compiled: std::rc::Rc<regexp::Regex>,
+}
+
+/// The lastIndex protocol and the match of RegExpBuiltinExec (spec 22.2.7.2),
+/// before the result array or the legacy statics are handled.
+fn regexp_match_spans(
     agent: &mut Agent,
     regexp: &Value,
     string: &JsString,
-) -> Result<Option<Value>, JsError> {
+) -> Result<Option<(MatchSpans, std::rc::Rc<regexp::Regex>, regexp::Flags)>, JsError> {
     let (obj, compiled, flags) = regexp_match_parts(agent, regexp)?;
     // spec step 4 first: ToLength(Get(R, "lastIndex")). A `valueOf` may call
     // `compile()`, so the pattern and flags are re-read afterwards — the exec
@@ -527,8 +535,19 @@ fn regexp_builtin_exec(
     } else {
         (compiled, flags)
     };
-    match regexp_builtin_match(&obj, last_index, &compiled, flags, string)? {
-        Some(matched) => {
+    let matched = regexp_builtin_match(&obj, last_index, &compiled, flags, string)?;
+    Ok(matched.map(|matched| (matched, compiled, flags)))
+}
+
+/// spec 22.2.2.2 RegExpBuiltinExec: the lastIndex protocol and the match
+/// array. Returns `Ok(None)` for a failed match (null).
+fn regexp_builtin_exec(
+    agent: &mut Agent,
+    regexp: &Value,
+    string: &JsString,
+) -> Result<Option<Value>, JsError> {
+    match regexp_match_spans(agent, regexp, string)? {
+        Some((matched, compiled, flags)) => {
             // One boxed copy of the input string is shared by the legacy
             // statics' `input`/`source` and the result array's `input`
             // property, so a successful exec boxes it once, not three times.
@@ -539,6 +558,27 @@ fn regexp_builtin_exec(
             Ok(Some(regexp_match_array(
                 agent, string, input, &compiled, flags, &matched,
             )?))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The internal result of RegExpBuiltinExec for the RegExp protocol loops: the
+/// match spans (and the compiled program for its named groups) without the
+/// result array, its properties, or the `d` indices array. The legacy statics
+/// still update exactly as the value path's do.
+fn regexp_builtin_exec_spans(
+    agent: &mut Agent,
+    regexp: &Value,
+    string: &JsString,
+) -> Result<Option<ExecSpans>, JsError> {
+    match regexp_match_spans(agent, regexp, string)? {
+        Some((spans, compiled, _flags)) => {
+            let input = Value::String(Handle::new(string.clone()));
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(input);
+            update_legacy_statics(agent, input, &compiled, &spans)?;
+            Ok(Some(ExecSpans { spans, compiled }))
         }
         None => Ok(None),
     }
@@ -769,20 +809,11 @@ fn regexp_match_array(
     // appear in source order; a duplicate name reports the last of its
     // groups that matched.
     let groups = if compiled.has_group_names {
-        let groups_obj = JsObject::ordinary_object_create(None);
-        roots.root_box(groups_obj);
-        let named = groups_obj;
-        for name in &compiled.named_group_order {
-            let value = match last_named_span(compiled, result, name) {
-                Some((s, e)) => Value::String(Handle::new(substring(string, s, e))),
-                None => Value::Undefined,
-            };
-            named.create_data_property_key(&PropertyKey::from_utf16(&to_utf16(name)), value)?;
-        }
-        Value::Object(groups_obj)
+        named_groups_object(compiled, string, result)?
     } else {
         Value::Undefined
     };
+    roots.root_value(groups);
     array.create_data_property_key(&groups_key(), groups)?;
     // `d` flag: the indices array with named groups (spec MakeIndicesArray).
     if has_indices {
@@ -818,6 +849,29 @@ fn regexp_match_array(
         array.create_data_property_key(&indices_key(), Value::Object(indices_obj))?;
     }
     Ok(Value::Object(array))
+}
+
+/// Materialize a match result's `groups` object: an ordinary object whose keys
+/// are the pattern's named groups in source order, a duplicate name reporting
+/// the last of its groups that matched. Shared by the result array and the
+/// protocol's spans path.
+fn named_groups_object(
+    compiled: &regexp::Regex,
+    string: &JsString,
+    result: &[Option<(usize, usize)>],
+) -> Result<Value, JsError> {
+    let mut roots = crux::heap::RootScope::new();
+    let groups_obj = JsObject::ordinary_object_create(None);
+    roots.root_box(groups_obj);
+    for name in &compiled.named_group_order {
+        let value = match last_named_span(compiled, result, name) {
+            Some((s, e)) => Value::String(Handle::new(substring(string, s, e))),
+            None => Value::Undefined,
+        };
+        roots.root_value(value);
+        groups_obj.create_data_property_key(&PropertyKey::from_utf16(&to_utf16(name)), value)?;
+    }
+    Ok(Value::Object(groups_obj))
 }
 
 fn pair_array(agent: &mut Agent, start: usize, end: usize) -> Result<Value, JsError> {
@@ -1174,9 +1228,32 @@ fn symbol_match(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     let mut roots = crux::heap::RootScope::new();
     let mut result: Vec<Value> = Vec::new();
     loop {
-        match regexp_exec(agent, this, &string)? {
-            None => break,
-            Some(array) => {
+        match regexp_exec_outcome(agent, this, &string)? {
+            ExecOutcome::Spans(None) | ExecOutcome::Custom(None) => break,
+            ExecOutcome::Spans(Some(exec_spans)) => {
+                let (start, end) = exec_spans
+                    .spans
+                    .captures
+                    .first()
+                    .copied()
+                    .flatten()
+                    .unwrap_or((exec_spans.spans.index, exec_spans.spans.index));
+                let matched = substring(&string, start, end);
+                let value = Value::String(Handle::new(matched));
+                roots.root_value(value);
+                result.push(value);
+                if start == end {
+                    let this_index = to_length(to_number(&get_property_key(
+                        agent,
+                        this,
+                        &last_index_key(),
+                        *this,
+                    )?)?) as usize;
+                    let next_index = simple_advance(&string, this_index, full_unicode);
+                    set_last_index(&this_obj, next_index as f64)?;
+                }
+            }
+            ExecOutcome::Custom(Some(array)) => {
                 roots.root_value(array);
                 let matched_value =
                     get_property_key(agent, &array, &PropertyKey::from_index(0), array)?;
@@ -1200,11 +1277,7 @@ fn symbol_match(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     if result.is_empty() {
         return Ok(Value::Null);
     }
-    let array = crate::builtins::array::array_create(agent, result.len() as f64)?;
-    for (i, value) in result.into_iter().enumerate() {
-        array.create_data_property_index(i as u64, value)?;
-    }
-    Ok(Value::Object(array))
+    array_from_values(agent, &result)
 }
 
 /// spec 22.2.7.6 RegExp.prototype[@@matchAll](string).
@@ -1298,6 +1371,27 @@ fn symbol_search(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Valu
     }
 }
 
+/// One `@@split` match: the spans of an intrinsic match, or an object returned
+/// by a user-supplied `exec`.
+enum SplitMatch {
+    Spans(ExecSpans),
+    Custom(Value),
+}
+
+/// AdvanceStringIndex for a splitter whose compiled program is known (or
+/// `simple_advance` when a custom species returned an arbitrary object).
+fn advance_split_index(
+    compiled: &Option<std::rc::Rc<regexp::Regex>>,
+    string: &JsString,
+    index: usize,
+    unicode: bool,
+) -> usize {
+    match compiled {
+        Some(compiled) => compiled.advance_string_index(string.as_slice(), index),
+        None => simple_advance(string, index, unicode),
+    }
+}
+
 /// spec 22.2.7.5 RegExp.prototype[@@split](string, limit).
 fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     if !matches!(this.kind(), ValueKind::Object(_)) {
@@ -1353,8 +1447,11 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         return array_from_values(agent, &[]);
     }
     if string.is_empty() {
-        let match_result = regexp_exec(agent, &splitter, &string)?;
-        if match_result.is_some() {
+        let matched = !matches!(
+            regexp_exec_outcome(agent, &splitter, &string)?,
+            ExecOutcome::Spans(None) | ExecOutcome::Custom(None)
+        );
+        if matched {
             return array_from_values(agent, &[]);
         }
         return array_from_values(agent, &[Value::String(Handle::new(string))]);
@@ -1368,61 +1465,121 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         if let Some(splitter_obj) = as_object(&splitter) {
             set_last_index(&splitter_obj, search_index as f64)?;
         }
-        match regexp_exec(agent, &splitter, &string)? {
-            None => {
-                search_index = match &splitter_compiled {
-                    Some(compiled) => {
-                        compiled.advance_string_index(string.as_slice(), search_index)
-                    }
-                    None => simple_advance(&string, search_index, unicode_matching),
-                };
+        let matched = match regexp_exec_outcome(agent, &splitter, &string)? {
+            ExecOutcome::Spans(None) | ExecOutcome::Custom(None) => None,
+            ExecOutcome::Spans(Some(exec_spans)) => Some(SplitMatch::Spans(exec_spans)),
+            ExecOutcome::Custom(Some(result)) => {
+                roots.root_value(result);
+                Some(SplitMatch::Custom(result))
             }
-            Some(match_result) => {
-                roots.root_value(match_result);
-                let match_end_value =
-                    get_property_key(agent, &splitter, &last_index_key(), splitter)?;
-                let match_end = (to_length(to_number(&match_end_value)?) as usize).min(size);
-                if match_end == last_match_end {
-                    search_index = match &splitter_compiled {
-                        Some(compiled) => {
-                            compiled.advance_string_index(string.as_slice(), search_index)
-                        }
-                        None => simple_advance(&string, search_index, unicode_matching),
+        };
+        let Some(matched) = matched else {
+            search_index =
+                advance_split_index(&splitter_compiled, &string, search_index, unicode_matching);
+            continue;
+        };
+        let match_end_value = get_property_key(agent, &splitter, &last_index_key(), splitter)?;
+        let match_end = (to_length(to_number(&match_end_value)?) as usize).min(size);
+        if match_end == last_match_end {
+            search_index =
+                advance_split_index(&splitter_compiled, &string, search_index, unicode_matching);
+            continue;
+        }
+        let segment = substring(&string, last_match_end, search_index);
+        let value = Value::String(Handle::new(segment));
+        roots.root_value(value);
+        array.push(value);
+        if array.len() == lim as usize {
+            return array_from_values(agent, &array);
+        }
+        last_match_end = match_end;
+        match matched {
+            SplitMatch::Spans(exec_spans) => {
+                let captures_count = exec_spans.spans.captures.len().saturating_sub(1);
+                for i in 1..=captures_count {
+                    let capture = match exec_spans.spans.captures.get(i).copied().flatten() {
+                        Some((s, e)) => Value::String(Handle::new(substring(&string, s, e))),
+                        None => Value::Undefined,
                     };
-                } else {
-                    let segment = substring(&string, last_match_end, search_index);
-                    let value = Value::String(Handle::new(segment));
-                    roots.root_value(value);
-                    array.push(value);
+                    roots.root_value(capture);
+                    array.push(capture);
                     if array.len() == lim as usize {
                         return array_from_values(agent, &array);
                     }
-                    last_match_end = match_end;
-                    let result_length = array_length(agent, &match_result)?;
-                    let captures_count = result_length.saturating_sub(1);
-                    for i in 1..=captures_count {
-                        let capture = get_property_key(
-                            agent,
-                            &match_result,
-                            &PropertyKey::from_index(i as u64),
-                            match_result,
-                        )?;
-                        roots.root_value(capture);
-                        array.push(capture);
-                        if array.len() == lim as usize {
-                            return array_from_values(agent, &array);
-                        }
+                }
+            }
+            SplitMatch::Custom(match_result) => {
+                let result_length = array_length(agent, &match_result)?;
+                let captures_count = result_length.saturating_sub(1);
+                for i in 1..=captures_count {
+                    let capture = get_property_key(
+                        agent,
+                        &match_result,
+                        &PropertyKey::from_index(i as u64),
+                        match_result,
+                    )?;
+                    roots.root_value(capture);
+                    array.push(capture);
+                    if array.len() == lim as usize {
+                        return array_from_values(agent, &array);
                     }
-                    search_index = last_match_end;
                 }
             }
         }
+        search_index = last_match_end;
     }
     let tail = substring(&string, last_match_end, size);
     let value = Value::String(Handle::new(tail));
     roots.root_value(value);
     array.push(value);
     array_from_values(agent, &array)
+}
+
+/// The outcome of one RegExpExec call for the protocol loops: the intrinsic
+/// path's match spans (no result array is built), or a user-supplied `exec`'s
+/// result (which the protocol reads through generic property gets).
+enum ExecOutcome {
+    /// The intrinsic path: `Some` on a match, `None` on a failed match.
+    Spans(Option<ExecSpans>),
+    /// A user-supplied `exec`: `None` when it returned null.
+    Custom(Option<Value>),
+}
+
+/// RegExpExec (spec 22.2.6.2.1) with the intrinsic fast path: when `exec`
+/// resolves to the realm's %RegExp.prototype.exec%, run RegExpBuiltinExec
+/// without building the result array. The `Get(R, "exec")` is always performed
+/// (observable even on the intrinsic path), and a custom `exec` is called and
+/// validated exactly as `regexp_exec` does.
+fn regexp_exec_outcome(
+    agent: &mut Agent,
+    rx: &Value,
+    string: &JsString,
+) -> Result<ExecOutcome, JsError> {
+    let exec = get_property_key(agent, rx, &exec_key(), *rx)?;
+    if is_callable(&exec) {
+        let builtin_exec = agent.current_realm()?.intrinsics.regexp_exec();
+        if !builtin_exec.is_some_and(|intrinsic| crux::ops::same_value(&intrinsic, &exec)) {
+            let result = crate::function::call(
+                agent,
+                &exec,
+                *rx,
+                &[Value::String(Handle::new(string.clone()))],
+            )?;
+            return match result.kind() {
+                ValueKind::Null => Ok(ExecOutcome::Custom(None)),
+                ValueKind::Object(_) | ValueKind::Function(_) => {
+                    Ok(ExecOutcome::Custom(Some(result)))
+                }
+                _ => Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "RegExp exec must return an object or null".into(),
+                )),
+            };
+        }
+    }
+    Ok(ExecOutcome::Spans(regexp_builtin_exec_spans(
+        agent, rx, string,
+    )?))
 }
 
 /// RegExpExec (spec 22.2.6.2.1): call the `exec` method when present, else
@@ -1519,6 +1676,13 @@ fn array_from_values(agent: &Agent, values: &[Value]) -> Result<Value, JsError> 
     crate::builtins::array::array_from_values(agent, values)
 }
 
+/// One collected `@@replace` match: the spans of an intrinsic match, or an
+/// object returned by a user-supplied `exec`.
+enum ReplaceHit {
+    Spans(ExecSpans),
+    Value(Value),
+}
+
 /// spec 22.2.7.3 RegExp.prototype[@@replace](string, replaceValue).
 fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, JsError> {
     if !matches!(this.kind(), ValueKind::Object(_)) {
@@ -1554,64 +1718,138 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     // inline would re-exec from the reset index and never terminate.
     let mut roots = crux::heap::RootScope::new();
     roots.root_value(replace_value);
-    let mut results: Vec<Value> = Vec::new();
-    while let Some(result) = regexp_exec(agent, this, &string)? {
-        roots.root_value(result);
-        if global {
-            let matched_value =
-                get_property_key(agent, &result, &PropertyKey::from_index(0), result)?;
-            let matched = crate::context::to_string(agent, &matched_value)?;
-            if matched.is_empty() {
-                let this_index = to_length(to_number(&get_property_key(
-                    agent,
-                    this,
-                    &last_index_key(),
-                    *this,
-                )?)?) as usize;
-                let next_index = simple_advance(&string, this_index, full_unicode);
-                let obj = as_object(this).unwrap();
-                set_last_index(&obj, next_index as f64)?;
+    let mut results: Vec<ReplaceHit> = Vec::new();
+    loop {
+        match regexp_exec_outcome(agent, this, &string)? {
+            ExecOutcome::Spans(None) | ExecOutcome::Custom(None) => break,
+            ExecOutcome::Spans(Some(exec_spans)) => {
+                if global {
+                    let (start, end) = exec_spans
+                        .spans
+                        .captures
+                        .first()
+                        .copied()
+                        .flatten()
+                        .unwrap_or((exec_spans.spans.index, exec_spans.spans.index));
+                    if start == end {
+                        let this_index = to_length(to_number(&get_property_key(
+                            agent,
+                            this,
+                            &last_index_key(),
+                            *this,
+                        )?)?) as usize;
+                        let next_index = simple_advance(&string, this_index, full_unicode);
+                        let obj = as_object(this).unwrap();
+                        set_last_index(&obj, next_index as f64)?;
+                    }
+                }
+                results.push(ReplaceHit::Spans(exec_spans));
+                if !global {
+                    break;
+                }
             }
-        }
-        results.push(result);
-        if !global {
-            break;
+            ExecOutcome::Custom(Some(result)) => {
+                roots.root_value(result);
+                if global {
+                    let matched_value =
+                        get_property_key(agent, &result, &PropertyKey::from_index(0), result)?;
+                    let matched = crate::context::to_string(agent, &matched_value)?;
+                    if matched.is_empty() {
+                        let this_index = to_length(to_number(&get_property_key(
+                            agent,
+                            this,
+                            &last_index_key(),
+                            *this,
+                        )?)?) as usize;
+                        let next_index = simple_advance(&string, this_index, full_unicode);
+                        let obj = as_object(this).unwrap();
+                        set_last_index(&obj, next_index as f64)?;
+                    }
+                }
+                results.push(ReplaceHit::Value(result));
+                if !global {
+                    break;
+                }
+            }
         }
     }
     let mut accumulated: Vec<u16> = Vec::new();
     let mut next_source_position = 0usize;
-    for result in results {
+    for hit in results {
         // spec 22.2.7.3 step 10: LengthOfArrayLike reads `length` before the
         // `0`/`index`/capture/`groups` accesses (the trace fixtures observe
-        // this order on an accessor-bearing result).
-        let result_length = array_length(agent, &result)?;
-        let captures_count = result_length.saturating_sub(1);
-        let matched_value = get_property_key(agent, &result, &PropertyKey::from_index(0), result)?;
-        let matched = crate::context::to_string(agent, &matched_value)?;
-        let match_length = matched.len();
-        let position_value = to_number(&get_property_key(
-            agent,
-            &result,
-            &match_index_key(),
-            result,
-        )?)?;
-        let position = to_integer_or_infinity(position_value);
-        let position = if position.is_finite() {
-            (position as usize).clamp(0, string_length)
-        } else if position < 0.0 {
-            0
-        } else {
-            string_length
+        // this order on an accessor-bearing result). On the intrinsic path the
+        // result array is internal and never user-visible, so those reads are
+        // the spans, in the same order: matched string, index, captures,
+        // groups.
+        let (matched, position, captures, named_captures) = match hit {
+            ReplaceHit::Spans(exec_spans) => {
+                let spans = &exec_spans.spans;
+                let (start, end) = spans
+                    .captures
+                    .first()
+                    .copied()
+                    .flatten()
+                    .unwrap_or((spans.index, spans.index));
+                let matched = substring(&string, start, end);
+                let position = spans.index.clamp(0, string_length);
+                let captures_count = spans.captures.len().saturating_sub(1);
+                let mut captures: Vec<Value> = Vec::new();
+                for i in 1..=captures_count {
+                    let capture = match spans.captures.get(i).copied().flatten() {
+                        Some((s, e)) => Value::String(Handle::new(substring(&string, s, e))),
+                        None => Value::Undefined,
+                    };
+                    roots.root_value(capture);
+                    captures.push(capture);
+                }
+                let named_captures = if exec_spans.compiled.has_group_names {
+                    let groups =
+                        named_groups_object(&exec_spans.compiled, &string, &spans.captures)?;
+                    roots.root_value(groups);
+                    groups
+                } else {
+                    Value::Undefined
+                };
+                (matched, position, captures, named_captures)
+            }
+            ReplaceHit::Value(result) => {
+                let result_length = array_length(agent, &result)?;
+                let captures_count = result_length.saturating_sub(1);
+                let matched_value =
+                    get_property_key(agent, &result, &PropertyKey::from_index(0), result)?;
+                let matched = crate::context::to_string(agent, &matched_value)?;
+                let position_value = to_number(&get_property_key(
+                    agent,
+                    &result,
+                    &match_index_key(),
+                    result,
+                )?)?;
+                let position = to_integer_or_infinity(position_value);
+                let position = if position.is_finite() {
+                    (position as usize).clamp(0, string_length)
+                } else if position < 0.0 {
+                    0
+                } else {
+                    string_length
+                };
+                let mut captures: Vec<Value> = Vec::new();
+                for i in 1..=captures_count {
+                    let capture = get_property_key(
+                        agent,
+                        &result,
+                        &PropertyKey::from_index(i as u64),
+                        result,
+                    )?;
+                    roots.root_value(capture);
+                    captures.push(capture);
+                }
+                let named_captures = get_property_key(agent, &result, &groups_key(), result)?;
+                roots.root_value(named_captures);
+                (matched, position, captures, named_captures)
+            }
         };
-        let mut captures: Vec<Value> = Vec::new();
-        for i in 1..=captures_count {
-            let capture =
-                get_property_key(agent, &result, &PropertyKey::from_index(i as u64), result)?;
-            roots.root_value(capture);
-            captures.push(capture);
-        }
-        let named_captures = get_property_key(agent, &result, &groups_key(), result)?;
-        roots.root_value(named_captures);
+        let match_length = matched.len();
         let replacement_string = if functional {
             let mut replacer_args = vec![Value::String(Handle::new(matched.clone()))];
             replacer_args.extend(captures);
@@ -2688,6 +2926,217 @@ mod tests {
                 ]
             ),
             "xcdy|cd|d|x|y|c|d|"
+        );
+    }
+
+    #[test]
+    fn protocol_spans_path_handles_named_groups_and_unmatched_captures() {
+        // Named groups through @@replace/@@replaceAll: the groups object is
+        // materialized from the compiled program on the spans path.
+        assert_eq!(
+            text(r#"'2024-12'.replace(/(?<y>\d{4})-(?<m>\d{2})/, '$<m>/$<y>')"#),
+            "12/2024"
+        );
+        assert_eq!(
+            text(r#"'a1b2'.replaceAll(/(?<d>\d)/g, '<$<d>>')"#),
+            "a<1>b<2>"
+        );
+        // A missing named group reads as undefined in the groups object and
+        // "" in $<...>.
+        assert_eq!(text(r#"'a'.replace(/a(?<x>b)?/, '[$<x>]')"#), "[]");
+        // The groups object is an ordinary object with source-order keys.
+        assert_eq!(
+            text(
+                r#"(function(){
+                 return '2024-12'.replace(/(?<y>\d{4})-(?<m>\d{2})/, function(m, y, mo, off, s, g){
+                   return [Object.getOwnPropertyNames(g).join(','), g.y + g.m,
+                     Object.getPrototypeOf(g) === null].join('|');
+                 });
+                 })()"#
+            ),
+            "y,m|202412|true"
+        );
+        assert_eq!(
+            text(
+                r#"(function(){
+                 return 'a'.replace(/a(?<x>b)?/, function(m, cap, g){
+                   return String(cap) + ':' + String(g.x);
+                 });
+                 })()"#
+            ),
+            "undefined:undefined"
+        );
+        // A missing positional capture reaches the replacer as undefined.
+        assert_eq!(
+            text(r#"'ab'.replace(/a(x)?/, function(m, c){ return String(c); })"#),
+            "undefinedb"
+        );
+        assert_eq!(text(r#"'ab'.replace(/a(x)?/, '[$1]')"#), "[]b");
+        // @@split takes capture values from the spans; a non-participating
+        // capture is undefined, and the named-group pattern still splits.
+        assert_eq!(
+            text(
+                r#"(function(){
+                 var a = 'ab'.split(/a(x)?/);
+                 var b = 'a1b2'.split(/(?<d>\d)/);
+                 return [a.length, a[1] === undefined, a[2], b.join('|')].join('|');
+                 })()"#
+            ),
+            "3|true|b|a|1|b|2|"
+        );
+        // The `d` flag does not change @@replace/@@split shapes.
+        assert_eq!(
+            text(r#"'2024-12'.replace(/(?<y>\d{4})-(?<m>\d{2})/d, '$<m>/$<y>')"#),
+            "12/2024"
+        );
+        assert_eq!(
+            text(r#"'a1b2'.replaceAll(/(?<d>\d)/gd, '<$<d>>')"#),
+            "a<1>b<2>"
+        );
+        assert_eq!(text(r#"'a1b2'.split(/(\d)/d).join('|')"#), "a|1|b|2|");
+    }
+
+    #[test]
+    fn protocol_custom_exec_stays_on_the_generic_path() {
+        // @@match (global) reads `0` via Get; the result object's getters run.
+        assert_eq!(
+            text(
+                r#"(function(){
+                 var zero = 0;
+                 var r = /a/g;
+                 r.exec = function(s){
+                   var i = this.lastIndex;
+                   if (i >= 2) return null;
+                   this.lastIndex = i + 1;
+                   var o = { index: i };
+                   Object.defineProperty(o, '0', { get: function(){ zero++; return s[i]; } });
+                   return o;
+                 };
+                 var out = 'ab'.match(r);
+                 return out.join(',') + '|' + zero;
+                 })()"#
+            ),
+            "a,b|2"
+        );
+        // @@replace reads length/0/index/1/groups through Get in spec order
+        // (plus the global empty-match check's `0` read).
+        assert_eq!(
+            text(
+                r#"(function(){
+                 var zero = 0, one = 0, grp = 0;
+                 var r = /a/g;
+                 r.exec = function(s){
+                   var i = this.lastIndex;
+                   if (i >= 2) return null;
+                   this.lastIndex = i + 1;
+                   var o = { length: 2, index: i };
+                   Object.defineProperty(o, '0', { get: function(){ zero++; return s[i]; } });
+                   Object.defineProperty(o, '1', { get: function(){ one++; return 'c' + i; } });
+                   Object.defineProperty(o, 'groups', { get: function(){ grp++; return { g: 'G' + i }; } });
+                   return o;
+                 };
+                 var out = 'ab'.replace(r, '[$1/$<g>]');
+                 return out + '|' + zero + ',' + one + ',' + grp;
+                 })()"#
+            ),
+            "[c0/G0][c1/G1]|4,2,2"
+        );
+        // @@split with a prototype-overridden exec reads each capture via Get.
+        assert_eq!(
+            text(
+                r#"(function(){
+                 var caps = 0;
+                 var orig = RegExp.prototype.exec;
+                 RegExp.prototype.exec = function(s){
+                   var i = this.lastIndex;
+                   if (i >= 2) return null;
+                   this.lastIndex = i + 1;
+                   var o = { length: 2, 0: s[i], index: i };
+                   Object.defineProperty(o, '1', { get: function(){ caps++; return 'x' + i; } });
+                   return o;
+                 };
+                 var out = 'abc'.split(/b/);
+                 RegExp.prototype.exec = orig;
+                 return out.join('|') + '|' + caps;
+                 })()"#
+            ),
+            "|x0||x1|c|2"
+        );
+        // The lastIndex getter/setter pair is honored around a custom exec.
+        assert_eq!(
+            text(
+                r#"(function(){
+                 var stored = 0, gets = 0, sets = 0;
+                 var rx = {
+                   get flags(){ return 'g'; },
+                   get lastIndex(){ gets++; return stored; },
+                   set lastIndex(v){ sets++; stored = v; },
+                   exec: function(s){
+                     var i = this.lastIndex;
+                     if (i >= 2) return null;
+                     this.lastIndex = i + 1;
+                     return { length: 1, 0: s[i], index: i };
+                   }
+                 };
+                 var out = RegExp.prototype[Symbol.replace].call(rx, 'ab', 'X');
+                 return out + '|' + gets + ',' + sets + ',' + stored;
+                 })()"#
+            ),
+            "XX|3,3,2"
+        );
+        // A custom exec returning a primitive still raises the same TypeError.
+        assert!(matches!(
+            run("var r = /a/g; r.exec = function(){ return 1; }; 'a'.replace(r, 'x')"),
+            Err(e) if e.kind == ErrorKind::TypeError
+        ));
+    }
+
+    #[test]
+    fn protocol_matches_update_legacy_statics() {
+        assert_eq!(
+            legacy_slots(
+                "'zabw'.replace(/(a)(b)/, 'X');",
+                &[
+                    "input",
+                    "lastMatch",
+                    "lastParen",
+                    "leftContext",
+                    "rightContext",
+                    "$1",
+                    "$2"
+                ]
+            ),
+            "zabw|ab|b|z|w|a|b"
+        );
+        assert_eq!(
+            legacy_slots(
+                "'zabw'.replaceAll(/(a)(b)/g, 'X');",
+                &["lastMatch", "$1", "$2"]
+            ),
+            "ab|a|b"
+        );
+        assert_eq!(legacy_slots("'a1b2'.match(/\\d/g);", &["lastMatch"]), "2");
+        assert_eq!(legacy_slots("'a1b2'.split(/\\d/);", &["lastMatch"]), "2");
+        // A failed match inside a protocol leaves the previous statics intact.
+        assert_eq!(
+            legacy_slots(
+                "/(a)(b)/.exec('zabw'); 'zzz'.match(/\\d/g);",
+                &["lastMatch", "$1", "$2", "input"]
+            ),
+            "ab|a|b|zabw"
+        );
+    }
+
+    #[test]
+    fn non_global_match_returns_the_result_array() {
+        assert_eq!(
+            text(
+                r#"(function(){
+                 var m = 'x2024-12'.match(/(?<y>\d{4})/d);
+                 return [Array.isArray(m), m.index, m.input, m.groups.y, m.indices[1][0]].join('|');
+                 })()"#
+            ),
+            "true|1|x2024-12|2024|1"
         );
     }
 }
