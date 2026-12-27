@@ -5804,6 +5804,7 @@ impl Builder<'_> {
                         flags: parsed,
                         compiled,
                         constructor,
+                        object_addr: object.as_any().addr(),
                     },
                 );
                 define_properties(self, object, properties)?;

@@ -618,6 +618,24 @@ dead RegExp objects (every `split` creates a splitter RegExp), so the table
 grows without bound and lookups walk large maps; reaping dead entries like
 `generators`/`array_iter_data` do is the next slice.
 
+**Landed 2026-12-27 (follow-up, dead RegExp state reaping):** `RegExpState` gains
+`object_addr: usize` (recorded in `regexp_initialize` and the snapshot builder
+via `object.as_any().addr()`, `0` = never pruned). `AgentRoots::reap_dead_regexps`
+retains entries whose address is absent from the collection's swept-address
+list and is wired into the sweep block under `has_regexps` (which also triggers
+the `swept_addrs` sort), mirroring `reap_dead_generators`. Tests
+`dead_regexps_are_reaped_while_a_live_one_keeps_its_state` (incl. `split`'s
+per-call splitter states and `compile`'s in-place state) and
+`a_regexp_held_by_a_root_scope_is_not_reaped`. Reported JS microbench rows
+(200k iters, min of 4): new_regexp -52%, named_replace -51%, legacy -49%,
+named_split -46%, named -34%, split_cap -28%, split -13%, flags -11%; memory
+~12x lower on a loop building 200k unique RegExps. **Octane `regexp` row on the
+VM (interleaved, 3 rounds): score 129/131/131 -> 144/144/150 (median 131 ->
+144, +9.9%), wall median 13.89 s -> 12.20 s (-12.2%).** Caveat inherited from
+iterator/generator reaping: an incremental collection returns only the slices
+swept in that call, so a state whose object was swept in an earlier slice is
+dropped on the next full collection.
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

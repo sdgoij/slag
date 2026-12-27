@@ -1522,6 +1522,30 @@ impl AgentRoots {
         });
     }
 
+    /// Drop the states of RegExp instances whose object the sweep reclaimed.
+    /// Without this every `new RegExp` (and every `split`'s sticky splitter)
+    /// leaves an entry behind forever — its source string and constructor stay
+    /// rooted by the table's trace — so both the map and the traced root set
+    /// grow with the number of RegExp objects ever created. The sweep's
+    /// address list is the mark's result, so a RegExp still reachable from the
+    /// traced roots (including a `RootScope` around a Rust local) is never
+    /// pruned, and an entry with no recorded object address stays (no box
+    /// lives at address 0).
+    fn reap_dead_regexps(&self, dead: &[usize]) {
+        if dead.is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.regexp_data.try_borrow_mut() else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        map.retain(|_, state| {
+            state.object_addr == 0 || dead.binary_search(&state.object_addr).is_err()
+        });
+    }
+
     fn new() -> AgentRoots {
         AgentRoots {
             live_registry: std::cell::Cell::new(std::ptr::null()),
@@ -5057,7 +5081,22 @@ impl Agent {
                                 .is_ok_and(|map| !map.is_empty())
                     }
             });
-        if has_iterators || has_generators {
+        let has_regexps = self
+            .roots
+            .regexp_data
+            .try_borrow()
+            .is_ok_and(|map| !map.is_empty())
+            || live.iter().any(|&agent_roots| {
+                agent_roots != self_roots
+                    // SAFETY: as above.
+                    && unsafe {
+                        (&*agent_roots)
+                            .regexp_data
+                            .try_borrow()
+                            .is_ok_and(|map| !map.is_empty())
+                    }
+            });
+        if has_iterators || has_generators || has_regexps {
             swept_addrs.sort_unstable();
         }
         if has_iterators {
@@ -5075,6 +5114,15 @@ impl Agent {
                 if agent_roots != self_roots {
                     // SAFETY: as above.
                     unsafe { (&*agent_roots).reap_dead_generators(&swept_addrs) };
+                }
+            }
+        }
+        if has_regexps {
+            self.roots.reap_dead_regexps(&swept_addrs);
+            for &agent_roots in &live {
+                if agent_roots != self_roots {
+                    // SAFETY: as above.
+                    unsafe { (&*agent_roots).reap_dead_regexps(&swept_addrs) };
                 }
             }
         }
@@ -5936,5 +5984,96 @@ mod tests {
             ptr
         };
         assert!(!is_live_agent(ptr), "drop must unregister");
+    }
+
+    #[test]
+    fn dead_regexps_are_reaped_while_a_live_one_keeps_its_state() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let baseline = agent.roots.regexp_data.borrow().len();
+        agent
+            .run_script(
+                "globalThis.keep = /keep-me/g;\n\
+                 (function () {\n\
+                     for (var i = 0; i < 200; i++) { new RegExp('dead' + i, 'g'); }\n\
+                 })();",
+            )
+            .unwrap();
+        let grown = agent.roots.regexp_data.borrow().len();
+        assert_eq!(
+            grown,
+            baseline + 1 + 200,
+            "each new RegExp registers its own state"
+        );
+        agent
+            .run_script(
+                "(function () {\n\
+                     for (var i = 0; i < 50; i++) { 'a b'.split(/\\s+/g); }\n\
+                 })();",
+            )
+            .unwrap();
+        let after_split = agent.roots.regexp_data.borrow().len();
+        assert!(
+            after_split >= grown + 50,
+            "split's per-call sticky splitters register states too ({grown} -> {after_split})"
+        );
+        agent.collect_garbage();
+        let after = agent.roots.regexp_data.borrow().len();
+        assert_eq!(
+            after,
+            baseline + 1,
+            "only the live regexp's state survives the collection ({after_split} -> {after})"
+        );
+        assert_eq!(
+            agent
+                .run_script(
+                    "keep.source === 'keep-me' && keep.flags === 'g' && \
+                     keep.exec('xx keep-me yy')[0] === 'keep-me'"
+                )
+                .unwrap(),
+            Value::Boolean(true),
+            "the surviving regexp still matches through its state"
+        );
+        // `compile` replaces the state in place, still keyed by the same
+        // object's address, so the recompiled regexp is not reaped either.
+        agent.run_script("keep.compile('other', 'g');").unwrap();
+        agent.collect_garbage();
+        assert_eq!(
+            agent
+                .run_script("keep.exec('an other word')[0] === 'other'")
+                .unwrap(),
+            Value::Boolean(true),
+            "a recompiled regexp keeps its replaced state across a collection"
+        );
+        assert_eq!(
+            agent.roots.regexp_data.borrow().len(),
+            baseline + 1,
+            "no stale entry is left behind by compile"
+        );
+    }
+
+    #[test]
+    fn a_regexp_held_by_a_root_scope_is_not_reaped() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let value = agent.run_script("(/rust-held/g)").unwrap();
+        let ValueKind::Object(object) = value.kind() else {
+            panic!("the script must return the regexp object");
+        };
+        let id = object.id();
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(value);
+        agent.collect_garbage();
+        let state = agent
+            .regexp_state(id)
+            .expect("a rooted regexp's state survives the collection");
+        assert_eq!(state.source.to_string_lossy(), "rust-held");
+        assert!(state.flags.g);
+        drop(roots);
+        agent.collect_garbage();
+        assert!(
+            agent.regexp_state(id).is_none(),
+            "once unrooted and swept, the state is reaped"
+        );
     }
 }

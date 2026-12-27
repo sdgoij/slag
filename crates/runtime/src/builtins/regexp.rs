@@ -62,6 +62,12 @@ pub struct RegExpState {
     /// The NewTarget that allocated this instance (spec [[RegExpConstructor]]);
     /// RegExp.prototype.compile brand-checks it against %RegExp%.
     pub constructor: Value,
+    /// The address of the RegExp object this state belongs to. The object is
+    /// not otherwise referenced from here, so the state outlives it; the
+    /// collection's swept-address list is compared against this to drop the
+    /// state once the object is gone (see `AgentRoots::reap_dead_regexps`).
+    /// `0` means "no recorded object" and is never pruned (no box lives at 0).
+    pub object_addr: usize,
 }
 
 impl Trace for RegExpState {
@@ -159,6 +165,7 @@ pub fn regexp_initialize(
             flags: parsed_flags,
             compiled,
             constructor,
+            object_addr: object.as_any().addr(),
         },
     );
     set_last_index(object, 0.0)?;
