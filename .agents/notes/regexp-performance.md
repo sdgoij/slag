@@ -503,6 +503,28 @@ this fix; wall 36.5 s -> 24.6 s.** The next profile hot spots are
 `SmallStack<Task, 8>::push` (17.3%), GC trace (5.1%), `Agent::regexp_state`
 (4.7%), `JsString::from_utf8` (4.6%), malloc (4.2%).
 
+**Landed 2026-12-26 (follow-up, AST task-stack cost):** `Task` was 72 bytes,
+`Choice` 96 and `SmallStack<Task, 8>` 608 bytes, and
+`SmallStack::push`/`pop`/`as_slice` were out of line across CGUs. Changes:
+`#[inline]` on the `SmallStack` small methods with `push` split into an inline
+fast path and an `#[inline(never)] push_slow` spill helper; `Task`'s repeat
+variants (`GreedyRepeat`, `LazyRepeat`, `RepeatIterDone`, `LazyIterate`) now
+carry `repeat: &'a Node` (the compiled `Node::Repeat`) and read
+inner/owned/min/max/greedy through `repeat_fields`; `FastShrink` carries
+`Rc<FastShrinkState>` (atom, consumed `Vec`, entry_pos, owned, min, base_mark)
+plus the changing `level`, created once per `greedy_simple` invocation (same
+single allocation the old `consumed: Rc<[usize]>` made). Sizes: `Task` 72 ->
+32, `Choice` 96 -> 56, `SmallStack<Task, 8>` 608 -> 288, pinned by
+`task_and_choice_layout_is_pinned`. Tests `fast_shrink_state_is_shared_across_rearms`
+and the P7 alloc rows unchanged (166 / 101). Scratch A/B (forced AST, 5 rounds,
+min): `real_url_2k` 114.1 us -> 72.2 us (-37%), `path_a4star_b_20`
+15.5 us -> 9.7 us (-37%), `nested_plus_30` 106 us -> 62 us (-41%),
+`nested_alt_40_fail` 173 us -> 92 us (-47%), `caps_two_short_cap` -24%,
+`alt_rep_short_cap` -27%, `look_head_repeat_fail_ab20` 1.82 ms -> 1.04 ms
+(-43%), `anchor_50k` -25%, `lit_abc_short_cap` -33%. **Octane `regexp` row on
+the VM (interleaved, 2 rounds): score 68.2/68.8 -> 70.6/70.6, wall 24.0 s ->
+23.4 s.**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

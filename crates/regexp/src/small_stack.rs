@@ -19,6 +19,7 @@ pub(crate) struct SmallStack<T, const N: usize> {
 }
 
 impl<T, const N: usize> SmallStack<T, N> {
+    #[inline]
     pub(crate) const fn new() -> Self {
         Self {
             inline: [const { MaybeUninit::uninit() }; N],
@@ -27,10 +28,12 @@ impl<T, const N: usize> SmallStack<T, N> {
         }
     }
 
+    #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
+    #[inline]
     pub(crate) fn as_slice(&self) -> &[T] {
         if self.spill.is_empty() {
             // SAFETY: `inline[..len]` holds the initialized entries.
@@ -40,13 +43,21 @@ impl<T, const N: usize> SmallStack<T, N> {
         }
     }
 
+    #[inline]
     pub(crate) fn push(&mut self, value: T) {
+        if self.spill.is_empty() && self.len < N {
+            self.inline[self.len].write(value);
+            self.len += 1;
+            return;
+        }
+        self.push_slow(value);
+    }
+
+    /// The spill path of [`push`](Self::push): kept out of line so the inline
+    /// fast path above stays small at every call site.
+    #[inline(never)]
+    fn push_slow(&mut self, value: T) {
         if self.spill.is_empty() {
-            if self.len < N {
-                self.inline[self.len].write(value);
-                self.len += 1;
-                return;
-            }
             // The inline slots are full: move them into the spill, which is
             // where every later push goes.
             self.spill.reserve(N + 1);
@@ -60,6 +71,7 @@ impl<T, const N: usize> SmallStack<T, N> {
         self.len += 1;
     }
 
+    #[inline]
     pub(crate) fn pop(&mut self) -> Option<T> {
         if self.len == 0 {
             return None;
@@ -74,6 +86,7 @@ impl<T, const N: usize> SmallStack<T, N> {
         }
     }
 
+    #[inline]
     pub(crate) fn truncate(&mut self, len: usize) {
         if len >= self.len {
             return;
@@ -97,11 +110,13 @@ impl<T, const N: usize> SmallStack<T, N> {
         self.len = len;
     }
 
+    #[inline]
     pub(crate) fn clear(&mut self) {
         self.truncate(0);
         self.spill.clear();
     }
 
+    #[inline]
     pub(crate) fn extend_from_slice(&mut self, values: &[T])
     where
         T: Clone,

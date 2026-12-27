@@ -468,8 +468,24 @@ impl Caps {
     }
 }
 
+/// The shared, per-invocation state of a simple-repeat shrink chain: created
+/// once by `greedy_simple`, held by the live `FastShrink` task/choice and every
+/// re-arm. Keeping it behind one `Rc` keeps the `FastShrink` task variant
+/// small (only the `Rc` and the changing `level`), and replaces the old
+/// `Rc<[usize]>` slice with a single allocation of the same count.
+struct FastShrinkState<'a> {
+    atom: &'a Node,
+    consumed: Vec<usize>,
+    entry_pos: usize,
+    owned: &'a [usize],
+    min: u32,
+    base_mark: usize,
+}
+
 /// What the matcher is currently working toward: the forward path. Popped
 /// LIFO; an empty stack is a successful full match at the current position.
+/// Repeat tasks carry a reference to the compiled `Node::Repeat` and read its
+/// fields from it, so they stay small on the task stack.
 #[derive(Clone)]
 enum Task<'a> {
     /// Match this node, then pop.
@@ -480,30 +496,14 @@ enum Task<'a> {
     /// Close a capture: record (start, pos) normalized, then pop.
     CaptureClose { index: usize, start: usize },
     /// Greedy repeat with `count` iterations done: try one more.
-    GreedyRepeat {
-        node: &'a Node,
-        owned: &'a [usize],
-        min: u32,
-        max: Option<u32>,
-        count: u32,
-    },
+    GreedyRepeat { repeat: &'a Node, count: u32 },
     /// Lazy repeat with `count` iterations done: try the continuation first
     /// (when count >= min), else iterate.
-    LazyRepeat {
-        node: &'a Node,
-        owned: &'a [usize],
-        min: u32,
-        max: Option<u32>,
-        count: u32,
-    },
+    LazyRepeat { repeat: &'a Node, count: u32 },
     /// A repeat iteration just completed (it started at `iter_start`; `count`
     /// iterations preceded it): enforce the empty-iteration rule, then loop.
     RepeatIterDone {
-        node: &'a Node,
-        owned: &'a [usize],
-        min: u32,
-        max: Option<u32>,
-        greedy: bool,
+        repeat: &'a Node,
         count: u32,
         iter_start: usize,
     },
@@ -520,13 +520,7 @@ enum Task<'a> {
     RepeatDone { min: u32, count: u32 },
     /// Resumed by a lazy repeat's continuation-failure choice: try one
     /// iteration.
-    LazyIterate {
-        node: &'a Node,
-        owned: &'a [usize],
-        min: u32,
-        max: Option<u32>,
-        count: u32,
-    },
+    LazyIterate { repeat: &'a Node, count: u32 },
     /// Resumed by a lookaround's guard choice: the sub-match failed (a
     /// negative assertion turns that into success).
     AssertFailed {
@@ -542,14 +536,24 @@ enum Task<'a> {
     /// failed at `level` iterations: shrink to `level - 1`, record the
     /// iteration's captures, and re-arm the choice for the next shrink.
     FastShrink {
-        atom: &'a Node,
-        consumed: std::rc::Rc<[usize]>,
-        entry_pos: usize,
-        owned: &'a [usize],
-        min: u32,
-        base_mark: usize,
+        state: std::rc::Rc<FastShrinkState<'a>>,
         level: usize,
     },
+}
+
+/// Destructure a compiled `Node::Repeat` carried by a repeat task.
+#[inline]
+fn repeat_fields(node: &Node) -> (&Node, &[usize], u32, Option<u32>, bool) {
+    match node {
+        Node::Repeat {
+            node: inner,
+            min,
+            max,
+            greedy,
+            owned_captures,
+        } => (&**inner, owned_captures.as_slice(), *min, *max, *greedy),
+        _ => unreachable!("repeat task holds a Node::Repeat"),
+    }
 }
 
 /// A choice point: the forward path to resume from if the current attempt
@@ -873,18 +877,13 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     .set(index, (start.min(self.pos), start.max(self.pos)));
                 true
             }
-            Task::GreedyRepeat {
-                node,
-                owned,
-                min,
-                max,
-                count,
-            } => {
+            Task::GreedyRepeat { repeat, count } => {
+                let (inner, owned, min, max, _) = repeat_fields(repeat);
                 if max.is_some_and(|m| count >= m) {
                     // No more iterations allowed; the repeat is done with
                     // `count` iterations.
                     count >= min
-                } else if let Some(simple) = simple_atom(node) {
+                } else if let Some(simple) = simple_atom(inner) {
                     if self
                         .memo
                         .contains_key(&(simple as *const Node as usize, self.pos))
@@ -905,35 +904,20 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     self.push_choice(Task::RepeatDone { min, count });
                     self.caps.clear_owned(owned);
                     self.tasks.push(Task::RepeatIterDone {
-                        node,
-                        owned,
-                        min,
-                        max,
-                        greedy: true,
+                        repeat,
                         count,
                         iter_start: start,
                     });
-                    self.tasks.push(Task::Node(node));
+                    self.tasks.push(Task::Node(inner));
                     true
                 }
             }
-            Task::LazyRepeat {
-                node,
-                owned,
-                min,
-                max,
-                count,
-            } => {
+            Task::LazyRepeat { repeat, count } => {
+                let (inner, owned, min, max, _) = repeat_fields(repeat);
                 if count >= min {
                     // Try the continuation below; on failure the choice
                     // resumes with one iteration.
-                    self.push_choice(Task::LazyIterate {
-                        node,
-                        owned,
-                        min,
-                        max,
-                        count,
-                    });
+                    self.push_choice(Task::LazyIterate { repeat, count });
                     true
                 } else if max.is_some_and(|m| count >= m) {
                     false
@@ -941,27 +925,20 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     self.caps.clear_owned(owned);
                     let start = self.pos;
                     self.tasks.push(Task::RepeatIterDone {
-                        node,
-                        owned,
-                        min,
-                        max,
-                        greedy: false,
+                        repeat,
                         count,
                         iter_start: start,
                     });
-                    self.tasks.push(Task::Node(node));
+                    self.tasks.push(Task::Node(inner));
                     true
                 }
             }
             Task::RepeatIterDone {
-                node,
-                owned,
-                min,
-                max,
-                greedy,
+                repeat,
                 count,
                 iter_start,
             } => {
+                let (_, _, min, _, greedy) = repeat_fields(repeat);
                 // An iteration that made no progress terminates the loop: a
                 // greedy repeat must not spin on empty matches once the
                 // minimum is satisfied (spec RepeatMatcher step 2.b).
@@ -985,18 +962,12 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     };
                     let next = if greedy {
                         Task::GreedyRepeat {
-                            node,
-                            owned,
-                            min,
-                            max,
+                            repeat,
                             count: next_count,
                         }
                     } else {
                         Task::LazyRepeat {
-                            node,
-                            owned,
-                            min,
-                            max,
+                            repeat,
                             count: next_count,
                         }
                     };
@@ -1028,28 +999,19 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 }
             }
             Task::RepeatDone { min, count } => count >= min,
-            Task::LazyIterate {
-                node,
-                owned,
-                min,
-                max,
-                count,
-            } => {
+            Task::LazyIterate { repeat, count } => {
+                let (inner, owned, _, max, _) = repeat_fields(repeat);
                 if max.is_some_and(|m| count >= m) {
                     false
                 } else {
                     self.caps.clear_owned(owned);
                     let start = self.pos;
                     self.tasks.push(Task::RepeatIterDone {
-                        node,
-                        owned,
-                        min,
-                        max,
-                        greedy: false,
+                        repeat,
                         count,
                         iter_start: start,
                     });
-                    self.tasks.push(Task::Node(node));
+                    self.tasks.push(Task::Node(inner));
                     true
                 }
             }
@@ -1066,17 +1028,10 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 self.pos = advance(self.pos, self.dir, len);
                 true
             }
-            Task::FastShrink {
-                atom,
-                consumed,
-                entry_pos,
-                owned,
-                min,
-                base_mark,
-                level,
-            } => {
+            Task::FastShrink { state, level } => {
                 // The continuation at `level` iterations failed; shrink to
                 // `level - 1` (no lower level below the minimum exists).
+                let min = state.min;
                 if (level as u32) <= min {
                     // This shrink chain is exhausted: the pending slot (if any)
                     // was not re-armed, so return it to the pool.
@@ -1086,16 +1041,18 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     // continuation's acceptance is capture-independent) and no
                     // `{2,}`-or-tighter enclosing repeat (the continuation is
                     // acceptance-equivalent at every re-entry).
+                    let atom = state.atom;
                     if self.backref_free && self.memo_safe.contains(&(atom as *const Node as usize))
                     {
                         self.memo
-                            .insert((atom as *const Node as usize, entry_pos), ());
+                            .insert((atom as *const Node as usize, state.entry_pos), ());
                     }
                     return false;
                 }
                 let level = level - 1;
+                let consumed = &state.consumed;
                 let pos = if level == 0 {
-                    entry_pos
+                    state.entry_pos
                 } else {
                     consumed[level]
                 };
@@ -1108,7 +1065,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         consumed[level - 1].min(consumed[level]),
                         consumed[level - 1].max(consumed[level]),
                     );
-                    for &index in owned {
+                    for &index in state.owned {
                         self.caps.set(index, span);
                     }
                 }
@@ -1118,15 +1075,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 // the repeat (the restored tasks minus the popped FastShrink
                 // task), so reuse it without a copy. Fall back to snapshotting
                 // defensively if no pending slot exists.
-                let resume = Task::FastShrink {
-                    atom,
-                    consumed,
-                    entry_pos,
-                    owned,
-                    min,
-                    base_mark,
-                    level,
-                };
+                let base_mark = state.base_mark;
+                let resume = Task::FastShrink { state, level };
                 if let Some(slot) = self.pending_cont_slot.take() {
                     #[cfg(test)]
                     FAST_SHRINK_SLOT_REUSES.with(|count| count.set(count.get() + 1));
@@ -1242,27 +1192,16 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 self.tasks.push(Task::SeqElem(&alts[0], 0));
                 true
             }
-            Node::Repeat {
-                node,
-                min,
-                max,
-                greedy,
-                owned_captures,
-            } => {
-                let task = if *greedy {
+            Node::Repeat { .. } => {
+                let (_, _, _, _, greedy) = repeat_fields(node);
+                let task = if greedy {
                     Task::GreedyRepeat {
-                        node,
-                        owned: owned_captures,
-                        min: *min,
-                        max: *max,
+                        repeat: node,
                         count: 0,
                     }
                 } else {
                     Task::LazyRepeat {
-                        node,
-                        owned: owned_captures,
-                        min: *min,
-                        max: *max,
+                        repeat: node,
                         count: 0,
                     }
                 };
@@ -1438,17 +1377,19 @@ impl<'a, 'i> Matcher<'a, 'i> {
             // capture write so backtracking restores it.
             let base_mark = self.caps.mark();
             self.set_fast_captures(owned, &consumed, cur);
-            let consumed: std::rc::Rc<[usize]> = std::rc::Rc::from(consumed.as_slice());
+            let state = std::rc::Rc::new(FastShrinkState {
+                atom,
+                consumed,
+                entry_pos,
+                owned,
+                min,
+                base_mark,
+            });
             self.push_choice_at(
                 cur,
                 base_mark,
                 Task::FastShrink {
-                    atom,
-                    consumed,
-                    entry_pos,
-                    owned,
-                    min,
-                    base_mark,
+                    state,
                     level: cnt as usize,
                 },
             );
@@ -2971,5 +2912,65 @@ mod tests {
                 .prefilter,
             None
         );
+    }
+
+    #[test]
+    fn task_and_choice_layout_is_pinned() {
+        // The task stack is pushed/popped on every AST node step; keep the
+        // per-entry frame from silently growing back after the repeat-task and
+        // FastShrink-state shrink.
+        assert!(std::mem::size_of::<Task<'static>>() <= 32);
+        assert!(std::mem::size_of::<Option<Task<'static>>>() <= 32);
+        assert!(std::mem::size_of::<Choice<'static>>() <= 56);
+        assert!(std::mem::size_of::<SmallStack<Task<'static>, TASK_STACK_INLINE>>() <= 288);
+        assert!(std::mem::size_of::<SmallStack<Choice<'static>, CHOICE_STACK_INLINE>>() <= 256);
+    }
+
+    #[test]
+    fn fast_shrink_state_is_shared_across_rearms() {
+        let re = crate::compile(&units("a*b"), flags("")).unwrap();
+        let Node::Sequence(parts) = &re.program else {
+            panic!("a*b should compile to a sequence");
+        };
+        let repeat = &parts[0];
+        let (inner, owned, min, max, _) = repeat_fields(repeat);
+        let simple = simple_atom(inner).unwrap();
+        let input = units("aaa");
+        let mut matcher = Matcher::new(&re, &input);
+        assert!(matcher.greedy_simple(simple, owned, min, max, 0));
+        assert_eq!(matcher.pos, 3);
+        let choice = matcher.choices.as_slice().last().expect("shrink choice");
+        assert_eq!(choice.pos, 3);
+        let Some(Task::FastShrink { state, level }) = &choice.resume else {
+            panic!("greedy_simple did not arm a FastShrink task");
+        };
+        assert_eq!(*level, 3);
+        assert_eq!(state.consumed, [0, 1, 2]);
+        assert_eq!(state.entry_pos, 0);
+        assert_eq!(state.min, 0);
+        assert_eq!(state.base_mark, 0);
+        assert!(std::ptr::eq(state.atom, simple));
+
+        // Backtracking restores the FastShrink task; dispatching it shrinks to
+        // level 2 and re-arms a choice sharing the same state allocation (no
+        // new Rc, no copied consumed vector).
+        let state_ptr = std::rc::Rc::as_ptr(state);
+        assert!(matcher.backtrack());
+        let task = matcher.tasks.pop().expect("restored FastShrink task");
+        assert!(matcher.dispatch(task));
+        assert_eq!(matcher.pos, 2);
+        let choice = matcher.choices.as_slice().last().expect("shrink re-arm");
+        assert_eq!(choice.pos, 2);
+        let Some(Task::FastShrink {
+            state: next_state,
+            level: next_level,
+        }) = &choice.resume
+        else {
+            panic!("re-arm did not produce a FastShrink task");
+        };
+        assert_eq!(*next_level, 2);
+        assert!(std::ptr::eq(std::rc::Rc::as_ptr(next_state), state_ptr));
+        assert_eq!(next_state.consumed, [0, 1, 2]);
+        matcher.assert_cont_slots_consistent();
     }
 }
