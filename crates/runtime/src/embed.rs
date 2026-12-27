@@ -8580,6 +8580,58 @@ local;
     }
 
     #[test]
+    fn restored_functions_keep_the_name_of_the_module_they_were_declared_in() {
+        let mut writer = Context::new().unwrap();
+        writer
+            .eval(
+                "delete globalThis.console; \
+                 delete globalThis.setTimeout; delete globalThis.setInterval; \
+                 delete globalThis.clearTimeout; delete globalThis.clearInterval;",
+            )
+            .unwrap();
+        let module = writer
+            .compile_module(
+                "src/main.js",
+                Some("src/main.js"),
+                "export function boom() { throw new Error('boom'); }",
+            )
+            .unwrap();
+        writer.register_module("src/main.js", &module).unwrap();
+        writer.instantiate_module(&module).unwrap();
+        writer.evaluate_module(&module).unwrap();
+        let namespace = writer
+            .module_namespace(&module, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        writer.set_global("namespace", namespace).unwrap();
+        writer
+            .eval("globalThis.boom = namespace.boom; delete globalThis.namespace;")
+            .unwrap();
+
+        let modules = writer.loaded_modules().unwrap();
+        let blob = writer.write_snapshot_with_modules(&modules).unwrap();
+
+        let mut reader = Context::new().unwrap();
+        let restored = reader.read_snapshot_with_modules(&blob).unwrap();
+        for module in &restored {
+            if let Some(name) = module.name() {
+                reader.register_module(&name, module).unwrap();
+            }
+        }
+        reader
+            .eval("try { boom(); } catch (error) { globalThis.stack = error.stack; }")
+            .unwrap();
+        let stack = reader
+            .eval("globalThis.stack")
+            .unwrap()
+            .as_string()
+            .unwrap_or_default();
+        assert!(
+            stack.contains("boom (src/main.js:"),
+            "the restored stack names the declaring module: {stack}"
+        );
+    }
+
+    #[test]
     fn requested_exports_lists_imported_and_reexported_names() {
         let mut context = Context::new().unwrap();
         let module = context

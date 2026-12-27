@@ -193,6 +193,7 @@ use crux::value::{Value, ValueKind};
 
 use crate::agent::Agent;
 use crate::builtins::array_buffer::BufferState;
+use crate::context::ScriptOrModule;
 use crate::env::{
     Binding, DeclarativeEnv, EnvRecord, EnvRef, FunctionEnv, ModuleEnv, ThisBindingStatus,
 };
@@ -541,6 +542,10 @@ enum Record {
     Function {
         grammar: Grammar,
         source: Vec<u16>,
+        /// The resource name of the script or module the function was declared
+        /// in, when it had one: a restored function keeps the name its stack
+        /// frames and dynamic-import referrers report.
+        declaring: Option<Vec<u16>>,
         strict: bool,
         environment: u32,
         home: u32,
@@ -1125,6 +1130,7 @@ pub fn decode_slot(
     let mut builder = Builder {
         agent,
         realm,
+        scripts: HashMap::new(),
         externals,
         host,
         records: &records,
@@ -3024,6 +3030,7 @@ fn write_record(
                         &function,
                         grammar,
                         &source,
+                        declaring_code_name(agent, &function),
                         strict,
                         environment,
                         carried,
@@ -3041,6 +3048,7 @@ fn write_record(
                     &function,
                     Grammar::Arrow,
                     &source,
+                    declaring_code_name(agent, &function),
                     strict,
                     environment,
                     Carried::Arrow(Some(class)),
@@ -3058,6 +3066,7 @@ fn write_record(
                     &function,
                     Grammar::Class,
                     &source,
+                    declaring_code_name(agent, &function),
                     true,
                     environment,
                     Carried::Class {
@@ -3545,6 +3554,19 @@ fn write_module(
     Ok(())
 }
 
+/// The resource name of the script or module a function was declared in, when
+/// it had one: what stack frames and dynamic-import referrers report.
+fn declaring_code_name(agent: &Agent, function: &Handle<Function>) -> Option<JsString> {
+    let record = agent.ecma_function(&function.id())?;
+    match record.declaring_script_or_module.as_ref()? {
+        ScriptOrModule::Module(module) => module.name.clone(),
+        ScriptOrModule::Script(script) => script
+            .name
+            .clone()
+            .filter(|name| !name.to_string_lossy().is_empty()),
+    }
+}
+
 /// Write a JavaScript function as the source text it can be rebuilt from, its
 /// [[Strict]], the environment chain it closed over, and its object part — the
 /// same prototype/extensible/properties triple an object gets, because a
@@ -3561,6 +3583,7 @@ fn write_function(
     function: &Handle<Function>,
     grammar: Grammar,
     source: &JsString,
+    declaring: Option<JsString>,
     strict: bool,
     environment: Option<EnvRef>,
     carried: Carried,
@@ -3614,6 +3637,13 @@ fn write_function(
         }
     }
     write_units(body, source.as_slice());
+    match &declaring {
+        Some(name) => {
+            body.push(1);
+            write_units(body, name.as_slice());
+        }
+        None => body.push(0),
+    }
     write_u32(
         body,
         prototype_serial(realm, &function.object_handle(), serials)?,
@@ -4266,6 +4296,11 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
                 (NO_REF, Vec::new(), Vec::new())
             };
             let source = reader.units().ok_or(DecodeError::Truncated)?;
+            let declaring = if reader.u8().ok_or(DecodeError::Truncated)? == 1 {
+                Some(reader.units().ok_or(DecodeError::Truncated)?)
+            } else {
+                None
+            };
             let proto = reader.u32().ok_or(DecodeError::Truncated)?;
             let extensible = reader.u8().ok_or(DecodeError::Truncated)? != 0;
             let deferred = reader.u8().ok_or(DecodeError::Truncated)? != 0;
@@ -4278,6 +4313,7 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
             Ok(Record::Function {
                 grammar,
                 source,
+                declaring,
                 strict,
                 environment,
                 home,
@@ -4711,6 +4747,9 @@ fn read_bindings(reader: &mut Reader<'_>) -> Result<Vec<CarriedBinding>, DecodeE
 struct Builder<'a> {
     agent: &'a mut Agent,
     realm: &'a Handle<Realm>,
+    /// One name-only script record per declaring resource name restored so
+    /// far, shared by the functions that name it.
+    scripts: HashMap<Vec<u16>, Handle<crate::script::ScriptRecord>>,
     /// The host's external-reference table, which a host pointer record is
     /// resolved against.
     externals: &'a [usize],
@@ -5216,6 +5255,7 @@ impl Builder<'_> {
             Record::Function {
                 grammar,
                 source,
+                declaring,
                 strict,
                 environment: environment_serial,
                 home,
@@ -5356,6 +5396,29 @@ impl Builder<'_> {
                     && let Some(mut data) = self.agent.ecma_function_mut(&function.id())
                 {
                     data.prototype_pending = false;
+                }
+                if let Some(name) = declaring {
+                    let script = match self.scripts.get(name) {
+                        Some(script) => *script,
+                        None => {
+                            let created = crate::script::named_script_record(
+                                *self.realm,
+                                JsString::from_utf16(name),
+                            )
+                            .map_err(|error| {
+                                DecodeError::UnrebuildableFunction(format!(
+                                    "its declaring script could not be rebuilt: {error}"
+                                ))
+                            })?;
+                            self.pins.push(crux::heap::pin_handle(created));
+                            self.scripts.insert(name.clone(), created);
+                            created
+                        }
+                    };
+                    if let Some(mut data) = self.agent.ecma_function_mut(&function.id()) {
+                        data.declaring_script_or_module =
+                            Some(crate::context::ScriptOrModule::Script(script));
+                    }
                 }
                 Built::Value(Value::Function(function))
             }

@@ -52,6 +52,24 @@ impl Trace for ScriptRecord {
     }
 }
 
+/// A script record that carries only a host resource name, for a function
+/// restored from a snapshot whose declaring module or script is not itself a
+/// carried record: stack traces and dynamic-import referrers read the name
+/// from here, and an empty program is all the source it needs.
+pub(crate) fn named_script_record(
+    realm: Handle<Realm>,
+    name: JsString,
+) -> Result<Handle<ScriptRecord>, JsError> {
+    let code = parser::parse_script("")?;
+    Ok(Handle::new(ScriptRecord {
+        realm,
+        code,
+        source: JsString::from_utf8(""),
+        name: Some(name),
+        jsx: false,
+    }))
+}
+
 /// ParseScript (spec 16.1.5): parse `source` as a Script and wrap it in a
 /// Script Record. Early errors surface here as a SyntaxError.
 pub fn parse_script(
