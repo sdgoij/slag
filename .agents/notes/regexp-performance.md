@@ -605,6 +605,19 @@ named_replace -44%, named_split -55%, legacy-row -14%; unaffected rows within
 noise. **Octane `regexp` row on the VM (interleaved, 2 rounds): score
 113/116 -> 126/126, wall 15.2-15.9 s -> 14.05 s.**
 
+**Landed 2026-12-26 (follow-up, IdMap hashing):** the next profile put
+`regexp_match_parts` (inlined `IdMap<RegExpState>` lookup) at 7.35% self.
+`IdentityHasher` returned the raw sequential u64 id, so hashbrown's top-7-bit
+SIMD fingerprint was always 0 and every occupied slot in a probe group was
+key-compared across the ~100-byte `RegExpState` stride. `IdentityHasher` now
+applies splitmix64's finalizer (shared `mix64`/`fold_bytes` with `MixHasher`).
+Test `identity_hasher_spreads_sequential_ids`. **Octane `regexp` row on the VM
+(interleaved, 2 rounds): score 126/126 -> 134/134, wall 13.93/13.94 s ->
+13.49 s.** Discovered along the way: `regexp_data` never removes entries of
+dead RegExp objects (every `split` creates a splitter RegExp), so the table
+grows without bound and lookups walk large maps; reaping dead entries like
+`generators`/`array_iter_data` do is the next slice.
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

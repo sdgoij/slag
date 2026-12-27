@@ -61,12 +61,48 @@ pub type SetEntry = Option<Value>;
 pub type KeyedIndex =
     std::collections::HashMap<u64, usize, std::hash::BuildHasherDefault<MixHasher>>;
 
+/// splitmix64's finalizer: a handful of instructions that spread both ends of
+/// the word. hashbrown takes its bucket index from the low bits and its 7-bit
+/// SIMD control-byte fingerprint from the top 7 bits, so a key that is
+/// sequential in the low bits (small ids) or has zero low bits (an f64's bit
+/// pattern) must have its *high* bits mixed too — otherwise every occupied
+/// bucket in a probe group carries the same fingerprint and the SIMD filter
+/// matches everything.
+#[inline]
+fn mix64(i: u64) -> u64 {
+    let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Fold an arbitrary byte string into a running hash, deterministically and
+/// order-sensitively: 8-byte chunks go through [`mix64`] in sequence, then any
+/// tail is zero-padded to a word and mixed the same way. Used by the byte-
+/// oriented `Hasher::write` path; `Hash` for the u64/usize/u32 keys calls the
+/// typed writers directly.
+#[inline]
+fn fold_bytes(mut acc: u64, bytes: &[u8]) -> u64 {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        acc = mix64(acc ^ u64::from_ne_bytes(*chunk));
+    }
+    if !rem.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..rem.len()].copy_from_slice(rem);
+        acc = mix64(acc ^ u64::from_ne_bytes(buf));
+    }
+    acc
+}
+
 /// A cheap avalanche hasher for the already-64-bit key words of
-/// [`KeyedIndex`]. Std's SipHash costs ~20ns per Map/Set operation for no
-/// distribution benefit (the word is already a hash), but the raw word cannot
-/// be used directly: a small integer's f64 bit pattern has all-zero low bits,
-/// so identity hashing would cluster every numeric key into one bucket.
-/// splitmix64's finalizer is a handful of instructions and spreads both.
+/// [`KeyedIndex`] and the identity ids of [`IdMap`]. Std's SipHash costs ~20ns
+/// per Map/Set operation for no extra distribution benefit, but the raw word
+/// cannot be used directly: a small integer's f64 bit pattern has all-zero low
+/// bits, and a small sequential id has all-zero high bits (hashbrown's 7-bit
+/// fingerprint), so identity hashing would cluster keys or defeat the probe
+/// filter. splitmix64's finalizer is a handful of instructions and spreads
+/// both. Not cryptographic, and not a DoS barrier for untrusted keys.
 #[derive(Default)]
 pub struct MixHasher(u64);
 
@@ -75,17 +111,10 @@ impl std::hash::Hasher for MixHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        let mut buf = [0u8; 8];
-        for (dst, src) in buf.iter_mut().zip(bytes) {
-            *dst = *src;
-        }
-        self.write_u64(u64::from_ne_bytes(buf));
+        self.0 = fold_bytes(self.0, bytes);
     }
     fn write_u64(&mut self, i: u64) {
-        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.0 = z ^ (z >> 31);
+        self.0 = mix64(self.0 ^ i);
     }
     fn write_u32(&mut self, i: u32) {
         self.write_u64(i as u64);
@@ -174,11 +203,20 @@ pub(crate) fn preserve_weak_target(value: &Value) {
 /// The surrounding agent: the execution context stack, the job queues, and
 /// the Agent Record fields of spec 9.7.
 #[derive(Debug)]
-/// A no-op hasher for the identity-keyed tables: the keys are already-
-/// unique u64 ids (function/object identity), so hashing them with SipHash
-/// — std's default — costs ~20ns per `Call` for zero distribution benefit.
-/// The HashMap still probes and compares keys, so collisions are handled
-/// exactly as before.
+/// The hasher of the identity-keyed tables: the keys are already-unique u64
+/// ids (function/object identity) from a sequential counter, so std's SipHash
+/// costs ~20ns per `Call` for no distribution benefit. The raw id cannot be
+/// used as the hash either: hashbrown's bucket index uses the low bits and its
+/// 7-bit SIMD control-byte fingerprint uses the top bits, which are all zero
+/// for small sequential ids, so every occupied slot in a probe group would
+/// share a fingerprint and a lookup would compare keys across the whole group
+/// (an `IdMap` value for `RegExpState` is ~100 bytes, so that is a lot of
+/// stride). This hasher applies splitmix64's finalizer (see [`MixHasher`]) so
+/// both ends spread; equal inputs still hash equal, and keys are still
+/// compared exactly on match.
+///
+/// This is a non-cryptographic mix for engine-assigned keys, not a DoS barrier
+/// for attacker-controlled input.
 #[derive(Default)]
 pub struct IdentityHasher(u64);
 
@@ -187,30 +225,27 @@ impl std::hash::Hasher for IdentityHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        let mut buf = [0u8; 8];
-        for (dst, src) in buf.iter_mut().zip(bytes) {
-            *dst = *src;
-        }
-        self.0 = u64::from_ne_bytes(buf);
+        self.0 = fold_bytes(self.0, bytes);
     }
     fn write_u64(&mut self, i: u64) {
-        self.0 = i;
+        self.0 = mix64(self.0 ^ i);
     }
     fn write_u32(&mut self, i: u32) {
-        self.0 = i as u64;
+        self.write_u64(i as u64);
     }
     fn write_usize(&mut self, i: usize) {
-        self.0 = i as u64;
+        self.write_u64(i as u64);
     }
 }
 
 /// An id-keyed state map: the key is an object's or a function's identity — a
 /// sequential `u64` from the id counter — so the default SipHash is pure
-/// overhead on every lookup.
+/// overhead on every lookup. [`IdentityHasher`] adds a cheap splitmix64 mix
+/// so small sequential ids spread across hashbrown's bucket index and 7-bit
+/// probe fingerprint (see [`MixHasher`] for why the raw id is not enough).
 ///
-/// Do NOT use this for a key that is not already well distributed: a map whose
-/// key is a raw `f64::to_bits()` (numbers below 1 have low bits clear) needs
-/// real mixing, which `IdentityHasher` does not do.
+/// The mix is non-cryptographic: do not use this map for a key derived from
+/// untrusted input (a collision-finding DoS would be cheap).
 ///
 /// The function-record table (`ecma_functions`) is NOT one of these: it is a
 /// dense slab indexed by the id (`crate::function::FunctionTable`), because
@@ -5837,6 +5872,52 @@ mod tests {
             .run_script("globalThis.marker === 'alive' && globalThis.keep(7).nested.v === 7")
             .unwrap();
         assert_eq!(ok.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn identity_hasher_spreads_sequential_ids() {
+        use std::hash::Hasher;
+
+        let hash_u64 = |i: u64| {
+            let mut hasher = IdentityHasher::default();
+            hasher.write_u64(i);
+            hasher.finish()
+        };
+        let mut fingerprints = std::collections::HashSet::new();
+        let mut buckets = std::collections::HashSet::new();
+        for i in 0..1000u64 {
+            let h = hash_u64(i);
+            // hashbrown's 7-bit control-byte fingerprint and its bucket index
+            // (the low bits, before the table-width mask) must both vary for
+            // small sequential ids.
+            fingerprints.insert((h >> (u64::BITS - 7)) as u8);
+            buckets.insert(h as u16);
+        }
+        assert!(
+            fingerprints.len() > 100,
+            "sequential ids collapsed to {} fingerprints",
+            fingerprints.len()
+        );
+        assert!(
+            buckets.len() > 500,
+            "sequential ids collapsed to {} low-bit buckets",
+            buckets.len()
+        );
+        assert_eq!(hash_u64(5), hash_u64(5), "equal keys must hash equal");
+        assert_ne!(hash_u64(5), hash_u64(6));
+
+        // The typed writers agree on the same numeric value.
+        let mut u32_hasher = IdentityHasher::default();
+        u32_hasher.write_u32(5);
+        let mut usize_hasher = IdentityHasher::default();
+        usize_hasher.write_usize(5);
+        assert_eq!(hash_u64(5), u32_hasher.finish());
+        assert_eq!(hash_u64(5), usize_hasher.finish());
+
+        // `write` of the same little/native-endian 8 bytes agrees too.
+        let mut bytes_hasher = IdentityHasher::default();
+        bytes_hasher.write(&5u64.to_ne_bytes());
+        assert_eq!(hash_u64(5), bytes_hasher.finish());
     }
 
     #[test]
