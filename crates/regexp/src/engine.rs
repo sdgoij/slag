@@ -488,8 +488,6 @@ struct FastShrinkState<'a> {
 /// fields from it, so they stay small on the task stack.
 #[derive(Clone)]
 enum Task<'a> {
-    /// Match this node, then pop.
-    Node(&'a Node),
     /// Match nodes[i..] of a sequence (right-to-left when matching
     /// backward), then pop.
     SeqElem(&'a [Node], usize),
@@ -745,14 +743,24 @@ impl<'a, 'i> Matcher<'a, 'i> {
     fn match_at(&mut self, start: usize) -> Option<usize> {
         self.pos = start;
         self.dir = 1;
-        self.steps = 0;
+        self.steps = 1;
         self.tasks.clear();
         self.clear_choices();
         // rollback(0) restores every capture to its initial None: the trail
         // entries chain back to the untouched state.
         self.caps.rollback(0);
-        self.tasks.push(Task::Node(&self.re.program));
-        self.run()
+        if self.steps > self.step_limit {
+            self.exhausted = true;
+            return None;
+        }
+        let re = self.re;
+        if self.step_node(&re.program) {
+            self.run()
+        } else if self.exhausted || !self.backtrack() {
+            None
+        } else {
+            self.run()
+        }
     }
 
     fn run(&mut self) -> Option<usize> {
@@ -859,7 +867,6 @@ impl<'a, 'i> Matcher<'a, 'i> {
     /// structural dead end; the caller then backtracks.
     fn dispatch(&mut self, task: Task<'a>) -> bool {
         match task {
-            Task::Node(node) => self.step_node(node),
             Task::SeqElem(nodes, mut index) => {
                 while index < nodes.len() {
                     // In reverse direction the terms match right-to-left.
@@ -875,12 +882,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         self.tasks.push(Task::SeqElem(nodes, index + 1));
                         return self.step_node(node);
                     }
-                    self.steps += 1;
-                    if self.steps > self.step_limit {
-                        self.exhausted = true;
-                        return false;
-                    }
-                    if !self.step_node(node) {
+                    if !self.step_inline_node(node) {
                         return false;
                     }
                     index += 1;
@@ -925,8 +927,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         count,
                         iter_start: start,
                     });
-                    self.tasks.push(Task::Node(inner));
-                    true
+                    self.step_node(inner)
                 }
             }
             Task::LazyRepeat { repeat, count } => {
@@ -946,8 +947,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         count,
                         iter_start: start,
                     });
-                    self.tasks.push(Task::Node(inner));
-                    true
+                    self.step_node(inner)
                 }
             }
             Task::RepeatIterDone {
@@ -1028,8 +1028,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         count,
                         iter_start: start,
                     });
-                    self.tasks.push(Task::Node(inner));
-                    true
+                    self.step_node(inner)
                 }
             }
             Task::AssertFailed {
@@ -1109,6 +1108,32 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 true
             }
         }
+    }
+
+    /// Advance through a sequence whose elements all execute inline.
+    fn run_inline_sequence(&mut self, nodes: &'a [Node]) -> bool {
+        for index in 0..nodes.len() {
+            // In reverse direction the terms match right-to-left.
+            let node_index = if self.dir > 0 {
+                index
+            } else {
+                nodes.len() - 1 - index
+            };
+            if !self.step_inline_node(&nodes[node_index]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Execute one inline node with its share of the attempt budget.
+    fn step_inline_node(&mut self, node: &'a Node) -> bool {
+        self.steps += 1;
+        if self.steps > self.step_limit {
+            self.exhausted = true;
+            return false;
+        }
+        self.step_node(node)
     }
 
     /// Execute one node: structural nodes push follow-up tasks; atomic nodes
@@ -1199,8 +1224,12 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 }
             }
             Node::Sequence(nodes) => {
-                self.tasks.push(Task::SeqElem(nodes, 0));
-                true
+                if nodes.iter().all(is_inline_node) {
+                    self.run_inline_sequence(nodes)
+                } else {
+                    self.tasks.push(Task::SeqElem(nodes, 0));
+                    true
+                }
             }
             Node::Alternate(alts) => {
                 for alt in alts.iter().skip(1).rev() {
@@ -1227,16 +1256,27 @@ impl<'a, 'i> Matcher<'a, 'i> {
             }
             Node::Capture { index, node } => {
                 let start = self.pos;
-                // Record the capture as empty before the body runs so a
-                // backreference inside it sees the (pos, pos) span (spec
-                // CaptureMatcher).
-                self.caps.set(*index, (start, start));
-                self.tasks.push(Task::CaptureClose {
-                    index: *index,
-                    start,
-                });
-                self.tasks.push(Task::Node(node));
-                true
+                if is_inline_node(node) {
+                    // Inline bodies never read captures and never push tasks or
+                    // choices, so the span can be committed immediately;
+                    // backtracking rolls captures back to the mark before it.
+                    if !self.step_node(node) {
+                        return false;
+                    }
+                    self.caps
+                        .set(*index, (start.min(self.pos), start.max(self.pos)));
+                    true
+                } else {
+                    // Record the capture as empty before the body runs so a
+                    // backreference inside it sees the (pos, pos) span (spec
+                    // CaptureMatcher).
+                    self.caps.set(*index, (start, start));
+                    self.tasks.push(Task::CaptureClose {
+                        index: *index,
+                        start,
+                    });
+                    self.step_node(node)
+                }
             }
             Node::Backref { indices, fold } => {
                 // A duplicate name resolves to the last of its groups that
@@ -1305,9 +1345,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
             mark,
             cut,
         });
-        self.tasks.push(Task::Node(node));
         self.dir = sub_dir;
-        true
+        self.step_node(node)
     }
 
     /// Pop the top choice point and restore its forward path; returns false
@@ -1559,18 +1598,21 @@ fn is_linear_atom(node: &Node) -> bool {
 }
 
 /// Whether `step_node` runs the node without pushing tasks or choices, so the
-/// sequence runner can execute it inline instead of through the task stack.
+/// sequence runner and the inline capture path can execute it directly.
 fn is_inline_node(node: &Node) -> bool {
-    matches!(
-        node,
+    match node {
         Node::Empty
-            | Node::Char { .. }
-            | Node::Any { .. }
-            | Node::Start { .. }
-            | Node::End { .. }
-            | Node::WordBoundary { .. }
-            | Node::NotWordBoundary { .. }
-    ) || matches!(node, Node::Class(class) if class.strings.is_empty())
+        | Node::Char { .. }
+        | Node::Any { .. }
+        | Node::Start { .. }
+        | Node::End { .. }
+        | Node::WordBoundary { .. }
+        | Node::NotWordBoundary { .. } => true,
+        Node::Class(class) => class.strings.is_empty(),
+        Node::Sequence(nodes) => nodes.iter().all(is_inline_node),
+        Node::Capture { node, .. } => is_inline_node(node),
+        _ => false,
+    }
 }
 
 /// The public entry: match the program at `start`, returning capture spans in
@@ -2982,6 +3024,104 @@ mod tests {
         matcher.step_limit = 2;
         assert_eq!(matcher.match_at(0), None);
         assert!(matcher.exhausted());
+    }
+
+    #[test]
+    fn inline_capture_bodies_run_without_tasks() {
+        fn dispatch_seq(
+            pattern: &str,
+            input_text: &str,
+            expected_pos: usize,
+            groups: &[(usize, Option<(usize, usize)>)],
+        ) {
+            let re = crate::compile(&units(pattern), flags("")).unwrap();
+            let input = units(input_text);
+            let Node::Sequence(nodes) = &re.program else {
+                panic!("{pattern} should compile to a sequence");
+            };
+            let mut matcher = Matcher::new(&re, &input);
+            matcher.tasks.clear();
+            assert!(matcher.dispatch(Task::SeqElem(nodes, 0)), "{pattern}");
+            assert_eq!(matcher.pos, expected_pos, "{pattern}");
+            assert_eq!(
+                matcher.tasks.len(),
+                0,
+                "inline capture pushed tasks: {pattern}"
+            );
+            assert!(
+                matcher.choices.as_slice().is_empty(),
+                "inline capture pushed choices: {pattern}"
+            );
+            for &(index, span) in groups {
+                assert_eq!(matcher.caps.values[index], span, "{pattern}");
+            }
+        }
+        dispatch_seq("(ab)c", "abc", 3, &[(1, Some((0, 2)))]);
+        dispatch_seq("((a))b", "ab", 2, &[(1, Some((0, 1))), (2, Some((0, 1)))]);
+
+        type Case<'a> = (&'a str, &'a str, Option<Vec<Option<(usize, usize)>>>);
+        let cases: &[Case] = &[
+            ("(ab)c", "abc", Some(vec![Some((0, 3)), Some((0, 2))])),
+            (
+                "((a))b",
+                "ab",
+                Some(vec![Some((0, 2)), Some((0, 1)), Some((0, 1))]),
+            ),
+            // Reverse direction: the lookbehind body runs right-to-left.
+            ("(?<=(ab))c", "abc", Some(vec![Some((2, 3)), Some((0, 2))])),
+            ("(ab)c", "abx", None),
+        ];
+        for &(pattern, input_text, ref expected) in cases {
+            let re = crate::compile(&units(pattern), flags("")).unwrap();
+            let input = units(input_text);
+            let start = if pattern.starts_with("(?<=") { 2 } else { 0 };
+            assert_eq!(
+                exec(&re, &input, start),
+                *expected,
+                "/{pattern}/ on {input_text:?} at {start}"
+            );
+        }
+        let re = crate::compile(&units("(ab)c"), flags("")).unwrap();
+        let input = units("abc");
+        let mut matcher = Matcher::new(&re, &input);
+        assert_eq!(matcher.match_at(0), Some(3));
+        assert_eq!(matcher.caps.values[1], Some((0, 2)));
+        assert_eq!(matcher.tasks.len(), 0);
+        assert!(matcher.choices.as_slice().is_empty());
+    }
+
+    #[test]
+    fn structural_capture_bodies_backtrack_and_preserve_spans() {
+        type Case<'a> = (&'a str, &'a str, Option<Vec<Option<(usize, usize)>>>);
+        let cases: &[Case] = &[
+            ("(a+)b", "aaab", Some(vec![Some((0, 4)), Some((0, 3))])),
+            (
+                "(a+)(a+)b",
+                "aaab",
+                Some(vec![Some((0, 4)), Some((0, 2)), Some((2, 3))]),
+            ),
+            ("(a|bc)d", "bcd", Some(vec![Some((0, 3)), Some((0, 2))])),
+            ("(a|ab)c", "abc", Some(vec![Some((0, 3)), Some((0, 2))])),
+            (
+                "((a+))b",
+                "aaab",
+                Some(vec![Some((0, 4)), Some((0, 3)), Some((0, 3))]),
+            ),
+            ("(a+)b", "aaac", None),
+            // A backreference inside a structural capture body sees the
+            // pre-set empty capture (spec CaptureMatcher).
+            ("(a\\1)", "a", Some(vec![Some((0, 1)), Some((0, 1))])),
+            ("(\\1a)", "a", Some(vec![Some((0, 1)), Some((0, 1))])),
+        ];
+        for &(pattern, input_text, ref expected) in cases {
+            let re = crate::compile(&units(pattern), flags("")).unwrap();
+            let input = units(input_text);
+            assert_eq!(
+                exec(&re, &input, 0),
+                *expected,
+                "/{pattern}/ on {input_text:?}"
+            );
+        }
     }
 
     #[test]

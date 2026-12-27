@@ -652,6 +652,23 @@ Tests `sequence_runner_matches_literals_mixed_nodes_and_lookbehind`,
 `regexp` row on the VM (interleaved, 3 rounds): score 129/148/147 -> 166/167/174
 (median 147 -> 167, +13.6%); wall median 12.03 s -> 10.78 s (-10.4%).**
 
+**Landed 2026-12-27 (follow-up, no Task::Node and inline capture bodies):** the
+rt7 profile (`perf annotate` of `step_node`, 11.36% self) showed ~8.2% of the
+whole profile in the `Node::Capture` arm pushing `Task::CaptureClose` (5.08%)
+and `Task::Node(inner)` (3.16%), and ~3.94% in `match_at`'s per-attempt root
+`Task::Node` push. Removed `Task::Node`; `GreedyRepeat` non-simple,
+`LazyRepeat`, `LazyIterate`, `assert_start` and `Capture` now call `step_node`
+directly, and `match_at` runs the root program directly (counted step, budget
+check, then `backtrack`/`run` on failure). `is_inline_node` recurses through
+`Capture` and all-inline `Sequence`; a capture with an inline body matches it
+and commits the normalized span once (no pre-set, no `CaptureClose`, sound
+because inline nodes read no captures and push no tasks/choices), `Sequence`
+runs `run_inline_sequence` when every element is inline, and `step_inline_node`
+counts each element's budget step. Tests `inline_capture_bodies_run_without_tasks`,
+`structural_capture_bodies_backtrack_and_preserve_spans`. **Octane `regexp` row
+on the VM (interleaved, 3 rounds): score 172/169/167 -> 183/182/173 (median 169
+-> 182, +7.7%); wall median 10.39 s -> 10.13 s (-2.5%), min 10.29 s -> 9.66 s.**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.
