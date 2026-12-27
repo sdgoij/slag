@@ -1531,7 +1531,7 @@ impl AgentRoots {
     /// traced roots (including a `RootScope` around a Rust local) is never
     /// pruned, and an entry with no recorded object address stays (no box
     /// lives at address 0).
-    fn reap_dead_regexps(&self, dead: &[usize]) {
+    fn reap_dead_regexps(&self, dead: &[usize], dead_sorted: bool) {
         if dead.is_empty() {
             return;
         }
@@ -1541,8 +1541,34 @@ impl AgentRoots {
         if map.is_empty() {
             return;
         }
+        if dead_sorted {
+            map.retain(|_, state| {
+                state.object_addr == 0 || dead.binary_search(&state.object_addr).is_err()
+            });
+            return;
+        }
+        // The swept list is unsorted when only regexp states exist. Sorting
+        // the (smaller) state-address list and probing it for each swept
+        // address avoids sorting the whole sweep for a modest table.
+        let mut targets: Vec<usize> = map
+            .values()
+            .map(|state| state.object_addr)
+            .filter(|&addr| addr != 0)
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let mut dead_targets: Vec<usize> = dead
+            .iter()
+            .copied()
+            .filter(|addr| targets.binary_search(addr).is_ok())
+            .collect();
+        if dead_targets.is_empty() {
+            return;
+        }
+        dead_targets.sort_unstable();
+        dead_targets.dedup();
         map.retain(|_, state| {
-            state.object_addr == 0 || dead.binary_search(&state.object_addr).is_err()
+            state.object_addr == 0 || dead_targets.binary_search(&state.object_addr).is_err()
         });
     }
 
@@ -5050,8 +5076,8 @@ impl Agent {
         // in a Rust stack local (the scan's job) is never pruned. The iterated
         // array was marked live through the map this cycle and is reclaimed on
         // the next one. The sweep's address list is arena order, not sorted;
-        // sort it only when an iterator table exists (the common no-iterator
-        // collection skips the work).
+        // sort it only when a reaper needs binary search over it (iterator or
+        // generator tables, or regexp states that outnumber the swept list).
         let has_iterators = self
             .roots
             .array_iter_data
@@ -5086,22 +5112,30 @@ impl Agent {
                                 .is_ok_and(|map| !map.is_empty())
                     }
             });
-        let has_regexps = self
+        let regexp_states = self
             .roots
             .regexp_data
             .try_borrow()
-            .is_ok_and(|map| !map.is_empty())
-            || live.iter().any(|&agent_roots| {
-                agent_roots != self_roots
+            .map_or(0, |map| map.len())
+            + live
+                .iter()
+                .filter(|&&agent_roots| agent_roots != self_roots)
+                .map(|&agent_roots| {
                     // SAFETY: as above.
-                    && unsafe {
+                    unsafe {
                         (&*agent_roots)
                             .regexp_data
                             .try_borrow()
-                            .is_ok_and(|map| !map.is_empty())
+                            .map_or(0, |map| map.len())
                     }
-            });
-        if has_iterators || has_generators || has_regexps {
+                })
+                .sum::<usize>();
+        let has_regexps = regexp_states > 0;
+        let mut dead_sorted = has_iterators || has_generators;
+        if !dead_sorted && has_regexps && regexp_states > swept_addrs.len() {
+            dead_sorted = true;
+        }
+        if dead_sorted {
             swept_addrs.sort_unstable();
         }
         if has_iterators {
@@ -5123,11 +5157,11 @@ impl Agent {
             }
         }
         if has_regexps {
-            self.roots.reap_dead_regexps(&swept_addrs);
+            self.roots.reap_dead_regexps(&swept_addrs, dead_sorted);
             for &agent_roots in &live {
                 if agent_roots != self_roots {
                     // SAFETY: as above.
-                    unsafe { (&*agent_roots).reap_dead_regexps(&swept_addrs) };
+                    unsafe { (&*agent_roots).reap_dead_regexps(&swept_addrs, dead_sorted) };
                 }
             }
         }
@@ -6088,6 +6122,50 @@ mod tests {
             ptr
         };
         assert!(!is_live_agent(ptr), "drop must unregister");
+    }
+
+    #[test]
+    fn reap_dead_regexps_sorted_and_unsorted_sweeps_keep_the_same_states() {
+        let flags = regexp::Flags::none();
+        let compiled = std::rc::Rc::new(regexp::compile(&[b'a' as u16], flags).unwrap());
+        let make_state = |object_addr: usize| crate::builtins::regexp::RegExpState {
+            source: JsString::from_utf8("a"),
+            flags_text: String::new(),
+            flags,
+            compiled: std::rc::Rc::clone(&compiled),
+            constructor: Value::Undefined,
+            object_addr,
+        };
+        // Unsorted sweep list with gaps, including an address not in the map.
+        let dead = [0x5000usize, 0x1000, 0x9000, 0x3000];
+        let layout = [
+            (1u64, 0usize),
+            (2, 0x1000),
+            (3, 0x2000),
+            (4, 0x3000),
+            (5, 0x4000),
+            (6, 0x5000),
+            (7, 0x7000),
+        ];
+        let expected = [1u64, 3, 5, 7];
+        for dead_sorted in [true, false] {
+            let agent = Agent::new();
+            for &(id, addr) in &layout {
+                agent.register_regexp(id, make_state(addr));
+            }
+            agent.roots.reap_dead_regexps(&[], dead_sorted);
+            assert_eq!(agent.roots.regexp_data.borrow().len(), layout.len());
+            let mut sweep = dead.to_vec();
+            if dead_sorted {
+                sweep.sort_unstable();
+            }
+            agent.roots.reap_dead_regexps(&sweep, dead_sorted);
+            let map = agent.roots.regexp_data.borrow();
+            let mut ids: Vec<u64> = map.keys().copied().collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "dead_sorted={dead_sorted}");
+            assert_eq!(map[&1].object_addr, 0);
+        }
     }
 
     #[test]
