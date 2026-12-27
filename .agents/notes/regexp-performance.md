@@ -636,6 +636,22 @@ iterator/generator reaping: an incremental collection returns only the slices
 swept in that call, so a state whose object was swept in an earlier slice is
 dropped on the next full collection.
 
+**Landed 2026-12-27 (follow-up, AST sequence runner without per-element tasks):**
+instruction-level annotation of the `match_at` profile (`perf annotate`, no
+DWARF) put ~66% of `match_at` self samples on the 32-byte `Task` push into the
+inline task stack, with the `Task::SeqElem` handler alone at ~42%: every
+sequence element pushed `SeqElem(nodes, i+1)` and `Node(&nodes[i])` and popped
+again. `Task::SeqElem` now loops over the sequence: inline nodes (`Empty`,
+`Char`, `Any`, `Start`, `End`, boundaries, `Class` without string members) run
+directly via `step_node` with one counted step each and no task pushes, and a
+structural node pushes the remaining `SeqElem` then calls `step_node`
+immediately instead of pushing `Task::Node`; `run` returns `None` right away
+when a dispatch result is `exhausted`, so a budget stop never backtracks.
+Tests `sequence_runner_matches_literals_mixed_nodes_and_lookbehind`,
+`sequence_runner_runs_inline_nodes_without_tasks_and_stops_on_budget`. **Octane
+`regexp` row on the VM (interleaved, 3 rounds): score 129/148/147 -> 166/167/174
+(median 147 -> 167, +13.6%); wall median 12.03 s -> 10.78 s (-10.4%).**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

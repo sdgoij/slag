@@ -769,8 +769,11 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 Some(task) => task,
                 None => return Some(self.pos),
             };
-            if !self.dispatch(task) && !self.backtrack() {
-                return None;
+            if !self.dispatch(task) {
+                // A budget stop must not backtrack; it ends the attempt.
+                if self.exhausted || !self.backtrack() {
+                    return None;
+                }
             }
         }
     }
@@ -857,16 +860,30 @@ impl<'a, 'i> Matcher<'a, 'i> {
     fn dispatch(&mut self, task: Task<'a>) -> bool {
         match task {
             Task::Node(node) => self.step_node(node),
-            Task::SeqElem(nodes, index) => {
-                if index < nodes.len() {
+            Task::SeqElem(nodes, mut index) => {
+                while index < nodes.len() {
                     // In reverse direction the terms match right-to-left.
                     let node_index = if self.dir > 0 {
                         index
                     } else {
                         nodes.len() - 1 - index
                     };
-                    self.tasks.push(Task::SeqElem(nodes, index + 1));
-                    self.tasks.push(Task::Node(&nodes[node_index]));
+                    let node = &nodes[node_index];
+                    if !is_inline_node(node) {
+                        // The continuation below resumes after this node; the
+                        // structural node itself runs now.
+                        self.tasks.push(Task::SeqElem(nodes, index + 1));
+                        return self.step_node(node);
+                    }
+                    self.steps += 1;
+                    if self.steps > self.step_limit {
+                        self.exhausted = true;
+                        return false;
+                    }
+                    if !self.step_node(node) {
+                        return false;
+                    }
+                    index += 1;
                 }
                 true
             }
@@ -1539,6 +1556,21 @@ fn simple_atom(node: &Node) -> Option<&Node> {
 fn is_linear_atom(node: &Node) -> bool {
     matches!(node, Node::Char { .. } | Node::Any { .. })
         || matches!(node, Node::Class(class) if class.strings.is_empty())
+}
+
+/// Whether `step_node` runs the node without pushing tasks or choices, so the
+/// sequence runner can execute it inline instead of through the task stack.
+fn is_inline_node(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Empty
+            | Node::Char { .. }
+            | Node::Any { .. }
+            | Node::Start { .. }
+            | Node::End { .. }
+            | Node::WordBoundary { .. }
+            | Node::NotWordBoundary { .. }
+    ) || matches!(node, Node::Class(class) if class.strings.is_empty())
 }
 
 /// The public entry: match the program at `start`, returning capture spans in
@@ -2868,6 +2900,88 @@ mod tests {
             saw_pending_on_exit,
             "budget sweep never stopped between backtrack and FastShrink"
         );
+    }
+
+    #[test]
+    fn sequence_runner_matches_literals_mixed_nodes_and_lookbehind() {
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            usize,
+            Option<Vec<Option<(usize, usize)>>>,
+        );
+        let cases: &[Case] = &[
+            // Literal-heavy sequence: every element is inline.
+            ("abcdefgh", "", "abcdefgh", 0, Some(vec![Some((0, 8))])),
+            ("abcdefgh", "", "abcxefgh", 0, None),
+            // Mixed inline and structural elements: captures, repeats,
+            // classes, and nested sequences.
+            (
+                "(a+)(b[c-e]*)d",
+                "",
+                "aaabcccd",
+                0,
+                Some(vec![Some((0, 8)), Some((0, 3)), Some((3, 7))]),
+            ),
+            (
+                "(?:ab(?:cd)?)+e",
+                "",
+                "abcdabe",
+                0,
+                Some(vec![Some((0, 7))]),
+            ),
+            // Ignore-case and Unicode modes.
+            ("(ab)+c", "i", "xx", 0, None),
+            (
+                "(ab)+c",
+                "i",
+                "ABabc",
+                0,
+                Some(vec![Some((0, 5)), Some((2, 4))]),
+            ),
+            (
+                "a\u{1F600}b",
+                "u",
+                "a\u{1F600}b",
+                0,
+                Some(vec![Some((0, 4))]),
+            ),
+            // Reverse direction: the lookbehind body runs right-to-left.
+            ("(?<=abc)d", "", "abcd", 3, Some(vec![Some((3, 4))])),
+            ("(?<!abc)d", "", "abcd", 3, None),
+        ];
+        for &(pattern, flag_text, input_text, start, ref expected) in cases {
+            let re = crate::compile(&units(pattern), flags(flag_text)).unwrap();
+            let input = units(input_text);
+            assert_eq!(
+                exec(&re, &input, start),
+                *expected,
+                "/{pattern}/{flag_text} on {input_text:?} at {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_runner_runs_inline_nodes_without_tasks_and_stops_on_budget() {
+        let re = crate::compile(&units("abc"), flags("")).unwrap();
+        let input = units("abc");
+        let Node::Sequence(nodes) = &re.program else {
+            panic!("abc should compile to a sequence");
+        };
+        let mut matcher = Matcher::new(&re, &input);
+        matcher.tasks.clear();
+        assert!(matcher.dispatch(Task::SeqElem(nodes, 0)));
+        assert_eq!(matcher.pos, 3);
+        assert_eq!(matcher.tasks.len(), 0, "inline elements pushed tasks");
+        assert!(matcher.choices.as_slice().is_empty());
+
+        // A budget stop inside the inline loop ends the attempt immediately
+        // and reports exhaustion.
+        let mut matcher = Matcher::new(&re, &input);
+        matcher.step_limit = 2;
+        assert_eq!(matcher.match_at(0), None);
+        assert!(matcher.exhausted());
     }
 
     #[test]
