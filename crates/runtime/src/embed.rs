@@ -1252,6 +1252,38 @@ impl Context {
         }
     }
 
+    /// The module records this realm has loaded, keyed by the specifier that
+    /// resolved them, ordered by specifier and de-duplicated by record
+    /// identity. [`write_snapshot_with_modules`](Self::write_snapshot_with_modules)
+    /// takes this list to carry a realm's module graph; the order is
+    /// deterministic, so identical graphs write identical blobs.
+    pub fn loaded_modules(&self) -> Result<Vec<JsModule>, String> {
+        let realm = self
+            .agent
+            .current_realm()
+            .map_err(|error| error.to_string())?;
+        let entries: Vec<(String, Handle<SourceTextModule>)> = realm
+            .loaded_modules
+            .borrow()
+            .iter()
+            .map(|(key, module)| (key.to_string_lossy(), *module))
+            .collect();
+        let mut entries = entries;
+        entries.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.as_any().addr().cmp(&right.1.as_any().addr()))
+        });
+        let mut seen = std::collections::HashSet::new();
+        let mut modules = Vec::with_capacity(entries.len());
+        for (_, module) in entries {
+            if seen.insert(module.as_any().addr()) {
+                modules.push(JsModule::new(module));
+            }
+        }
+        Ok(modules)
+    }
+
     /// Restore a blob written by [`Context::write_snapshot_with_modules`] onto
     /// this realm: its global state is applied and the module records the blob
     /// carries are rebuilt and handed back in the order they were written. A
@@ -4383,6 +4415,16 @@ pub enum ModuleSourceKind {
     Bytes,
 }
 
+/// What a module's import and re-export declarations ask a specifier to
+/// provide: the names it imports (`"default"` for a default import), in source
+/// order without duplicates, and whether it uses a whole-module form (a
+/// namespace import or a star export) the names cannot spell out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RequestedExports {
+    pub names: Vec<String>,
+    pub whole_module: bool,
+}
+
 /// A module record (`v8::Module`). The record is not a language value, so this
 /// box holds a pin: a host handle over the record has nothing else rooting it.
 pub struct JsModule {
@@ -4457,6 +4499,53 @@ impl JsModule {
     /// was written under; this is the key a host registers it by.
     pub fn name(&self) -> Option<String> {
         self.module.name.as_ref().map(|name| name.to_string_lossy())
+    }
+
+    /// The export names this module requests from `specifier`, from its
+    /// import and re-export declarations. A host that builds a stub module for
+    /// a host-provided specifier reads the named exports it must declare here;
+    /// `whole_module` reports a form that consumes more than named exports
+    /// (`import * as ns`, `export * from`, `export * as ns from`).
+    pub fn requested_exports(&self, specifier: &str) -> RequestedExports {
+        let mut out = RequestedExports::default();
+        let matches = |request: &JsString| request.to_string_lossy() == specifier;
+        let export_name = |name: &syntax::ast::ExportName| match name {
+            syntax::ast::ExportName::Ident(id) => crux::lookup(*id).to_string_lossy(),
+            syntax::ast::ExportName::Str(text) => String::from_utf16_lossy(text),
+        };
+        for (request, entry, _phase) in &self.module.import_entries {
+            if !matches(request) {
+                continue;
+            }
+            match entry {
+                syntax::ast::ImportEntry::Default { .. } => out.names.push("default".to_owned()),
+                syntax::ast::ImportEntry::Named { imported, .. } => {
+                    out.names.push(export_name(imported))
+                }
+                syntax::ast::ImportEntry::Namespace { .. } => out.whole_module = true,
+            }
+        }
+        for export in &self.module.indirect_export_entries {
+            if export.module_request.as_ref().is_some_and(matches) {
+                match &export.import_name {
+                    Some(name) => out.names.push(export_name(name)),
+                    None => out.whole_module = true,
+                }
+            }
+        }
+        for export in &self.module.star_export_entries {
+            if export.module_request.as_ref().is_some_and(matches) {
+                out.whole_module = true;
+            }
+        }
+        for export in &self.module.local_export_entries {
+            if export.module_request.as_ref().is_some_and(matches) {
+                out.whole_module = true;
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.names.retain(|name| seen.insert(name.clone()));
+        out
     }
 
     /// The record's identity hash (`Module::GetIdentityHash`): the address its
@@ -8386,5 +8475,141 @@ local;
         let mut other = Context::new().unwrap();
         let error = other.read_snapshot(&blob).unwrap_err();
         assert!(error.contains("read_snapshot_with_modules"), "{error}");
+    }
+
+    #[test]
+    fn loaded_modules_are_ordered_and_carry_non_js_kinds_through_snapshots() {
+        let mut writer = Context::new().unwrap();
+        writer
+            .eval(
+                "delete globalThis.console; \
+                 delete globalThis.setTimeout; delete globalThis.setInterval; \
+                 delete globalThis.clearTimeout; delete globalThis.clearInterval;",
+            )
+            .unwrap();
+        writer.add_module_source("data.json", br#"{"n": 7}"#, ModuleSourceKind::Json);
+        writer.add_module_source("note.txt", b"not javascript", ModuleSourceKind::Text);
+        writer.add_module_source("blob.bin", &[0u8, 1, 2], ModuleSourceKind::Bytes);
+        let entry = writer
+            .compile_module(
+                "entry.js",
+                Some("entry.js"),
+                "import data from 'data.json';\n\
+                 import note from 'note.txt';\n\
+                 import bytes from 'blob.bin';\n\
+                 export const summary = [data.n, note, bytes.length];",
+            )
+            .unwrap();
+        writer.register_module("entry.js", &entry).unwrap();
+        writer.instantiate_module(&entry).unwrap();
+        writer.evaluate_module(&entry).unwrap();
+
+        let modules = writer.loaded_modules().unwrap();
+        let names: Vec<Option<String>> = modules.iter().map(JsModule::name).collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("blob.bin".to_owned()),
+                Some("data.json".to_owned()),
+                Some("entry.js".to_owned()),
+                Some("note.txt".to_owned()),
+            ],
+            "loaded modules are ordered by specifier"
+        );
+        let blob = writer.write_snapshot_with_modules(&modules).unwrap();
+
+        let mut reader = Context::new().unwrap();
+        let restored = reader.read_snapshot_with_modules(&blob).unwrap();
+        assert_eq!(restored.len(), 4, "every loaded module came back");
+        assert_eq!(
+            restored.iter().map(JsModule::name).collect::<Vec<_>>(),
+            names,
+            "restored modules keep their order and names"
+        );
+        assert!(
+            restored
+                .iter()
+                .all(|module| module.status() == crate::api::ModuleStatus::Evaluated),
+            "restored modules are still evaluated"
+        );
+        for module in &restored {
+            if let Some(name) = module.name() {
+                reader.register_module(&name, module).unwrap();
+            }
+        }
+        let restored_entry = &restored[2];
+        let namespace = reader
+            .module_namespace(restored_entry, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        reader.set_global("namespace", namespace).unwrap();
+        assert_eq!(
+            reader
+                .eval("JSON.stringify(namespace.summary)")
+                .unwrap()
+                .as_string()
+                .as_deref(),
+            Some("[7,\"not javascript\",3]"),
+            "the JSON, text and bytes default exports survive the snapshot"
+        );
+
+        // A module linked after the restore resolves the restored text and
+        // bytes records through the registry, so their kinds were carried too.
+        let probe = reader
+            .compile_module(
+                "probe.js",
+                Some("probe.js"),
+                "import note from 'note.txt';\n\
+                 import bytes from 'blob.bin';\n\
+                 export const seen = [note, bytes.length];",
+            )
+            .unwrap();
+        reader.instantiate_module(&probe).unwrap();
+        reader.evaluate_module(&probe).unwrap();
+        let namespace = reader
+            .module_namespace(&probe, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        reader.set_global("probe", namespace).unwrap();
+        assert_eq!(
+            reader
+                .eval("JSON.stringify(probe.seen)")
+                .unwrap()
+                .as_string()
+                .as_deref(),
+            Some("[\"not javascript\",3]")
+        );
+    }
+
+    #[test]
+    fn requested_exports_lists_imported_and_reexported_names() {
+        let mut context = Context::new().unwrap();
+        let module = context
+            .compile_module(
+                "probe.js",
+                Some("probe.js"),
+                "import def, { a, b as c } from 'host_mod';\n\
+                 import * as ns from 'other';\n\
+                 export { d } from 'host_mod';\n\
+                 export * from 'other';\n\
+                 export * as stars from 'other';\n\
+                 export const used = [def, a, c, ns];",
+            )
+            .unwrap();
+        assert_eq!(
+            module.requested_exports("host_mod"),
+            RequestedExports {
+                names: vec![
+                    "default".to_owned(),
+                    "a".to_owned(),
+                    "b".to_owned(),
+                    "d".to_owned()
+                ],
+                whole_module: false,
+            }
+        );
+        assert!(module.requested_exports("other").whole_module);
+        assert_eq!(
+            module.requested_exports("missing"),
+            RequestedExports::default()
+        );
     }
 }

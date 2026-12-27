@@ -316,9 +316,27 @@ pub fn parse_module(
     source: &JsString,
     attributes: &[(AttributeKey, JsString)],
 ) -> Result<Handle<SourceTextModule>, JsError> {
+    let kind = module_kind(agent, specifier, attributes);
+    parse_module_of_kind(agent, specifier, name, source, kind)
+}
+
+/// Parse a module as `kind`, the form a snapshot restore needs: the kind a
+/// record was written under is not recoverable from its specifier alone (a
+/// text or bytes module has no extension convention).
+///
+/// # Errors
+///
+/// Returns the parser's or validator's error for a source `kind` requires to
+/// be valid (a JSON module's JSON, a JavaScript module's syntax).
+pub(crate) fn parse_module_of_kind(
+    agent: &mut Agent,
+    specifier: &JsString,
+    name: Option<&JsString>,
+    source: &JsString,
+    kind: ModuleKind,
+) -> Result<Handle<SourceTextModule>, JsError> {
     let realm = agent.current_realm()?;
     crate::expr::bump_template_parse_generation();
-    let kind = module_kind(agent, specifier, attributes);
     let code = {
         let text = || {
             agent
@@ -658,6 +676,28 @@ pub(crate) enum ModuleKind {
     Json,
     Text,
     Bytes,
+}
+
+impl ModuleKind {
+    /// The byte this kind is written under in a module snapshot record.
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            ModuleKind::Js => 0,
+            ModuleKind::Json => 1,
+            ModuleKind::Text => 2,
+            ModuleKind::Bytes => 3,
+        }
+    }
+
+    pub(crate) fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(ModuleKind::Js),
+            1 => Some(ModuleKind::Json),
+            2 => Some(ModuleKind::Text),
+            3 => Some(ModuleKind::Bytes),
+            _ => None,
+        }
+    }
 }
 
 fn module_kind(

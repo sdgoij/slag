@@ -377,6 +377,8 @@ pub enum DecodeError {
     BadGrammar(u8),
     /// A module record's status byte is not one this format's.
     BadModuleStatus(u8),
+    /// A module record's kind byte is not one this format's.
+    BadModuleKind(u8),
     /// An object record's private-element kind byte is not one this format's.
     BadPrivateElement(u8),
     /// A blob carries a host callback and the load supplied no callbacks.
@@ -438,6 +440,12 @@ impl std::fmt::Display for DecodeError {
                 write!(
                     f,
                     "snapshot module status byte {byte} is not one of this format's"
+                )
+            }
+            Self::BadModuleKind(byte) => {
+                write!(
+                    f,
+                    "snapshot module kind byte {byte} is not one of this format's"
                 )
             }
             Self::BadPrivateElement(byte) => {
@@ -584,6 +592,9 @@ enum Record {
         /// The export names a synthetic module's host declared, `None` for a
         /// source text module.
         synthetic: Option<Vec<Vec<u16>>>,
+        /// The module kind (JavaScript, JSON, text, bytes) the record was
+        /// parsed as; a restored record must be parsed as the same kind.
+        kind: u8,
         status: u8,
         environment: u32,
         error: u32,
@@ -3521,6 +3532,7 @@ fn write_module(
         }
         None => body.push(0),
     }
+    body.push(module.kind.byte());
     body.push(module.status.borrow().byte());
     match *module.environment.borrow() {
         Some(environment) => write_u32(body, env_serial(realm, environment, serials)?),
@@ -4454,6 +4466,10 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
             } else {
                 None
             };
+            let kind = reader.u8().ok_or(DecodeError::Truncated)?;
+            if crate::module::ModuleKind::from_byte(kind).is_none() {
+                return Err(DecodeError::BadModuleKind(kind));
+            }
             let status = reader.u8().ok_or(DecodeError::Truncated)?;
             if crate::module::ModuleStatus::from_byte(status).is_none() {
                 return Err(DecodeError::BadModuleStatus(status));
@@ -4464,6 +4480,7 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
                 name,
                 source,
                 synthetic,
+                kind,
                 status,
                 environment,
                 error,
@@ -5346,6 +5363,7 @@ impl Builder<'_> {
                 name,
                 source,
                 synthetic,
+                kind,
                 status,
                 environment,
                 error,
@@ -5378,13 +5396,15 @@ impl Builder<'_> {
                     None => {
                         let source = JsString::from_utf16(source);
                         let specifier = name.clone().unwrap_or_else(|| JsString::from_utf8(""));
+                        let kind = crate::module::ModuleKind::from_byte(*kind)
+                            .ok_or(DecodeError::BadModuleKind(*kind))?;
                         self.agent.push_bootstrap_context(realm);
-                        let compiled = crate::module::parse_module(
+                        let compiled = crate::module::parse_module_of_kind(
                             self.agent,
                             &specifier,
                             name.as_ref(),
                             &source,
-                            &[],
+                            kind,
                         );
                         self.agent.roots.execution_context_stack.pop();
                         compiled.map_err(|error| {
