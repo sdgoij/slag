@@ -757,6 +757,37 @@ either bound). Tests `more_than_64_small_regexp_patterns_are_cached`,
 the VM (interleaved, 3 rounds): score 211/201/212 -> 237/231/237 (median 211 ->
 237, +12.3%); wall median 9.73 s -> 8.73 s (-10.3%).**
 
+**Landed 2026-12-27 (follow-up, plain @@replace fast path):** in
+`symbol_replace`'s second phase each hit built the matched `JsString`, a
+captures `Vec<Value>`, the named-groups object and the `get_substitution_public`
+result, then `substring` every gap and the tail — even for a non-functional
+literal replacement with no `$`, where GetSubstitution is just that text. A
+`plain_replacement` path on intrinsic `Spans` hits extracts only the matched
+span and position, skips those materials, appends gaps/replacement directly from
+the source slice, and pre-reserves the output for an empty plain replacement
+(output bounded by input). Custom `exec` results keep the generic-Get path and
+`$` templates keep `get_substitution_public`; the general path also appends
+gaps/tail directly from the source slice. Tests
+`replace_plain_literal_skips_match_materialization`,
+`replace_plain_literal_still_uses_the_generic_custom_exec_path`. Octane `regexp`
+row on the VM (3 interleaved rounds): rt18 mean 226.7 / 9.05 s vs rt19 mean
+227.3 / 9.08 s — flat within noise (rt19 won 2 of 3 pairs).
+
+**Landed 2026-12-27 (follow-up, alternation viability filtering):** the
+frame-pointer call graph showed 87% of `push_choice_at` samples from
+`step_node`'s `Node::Alternate` arm, which snapshotted a choice for every
+alternative beyond the first even when that alternative's leading literal or
+class could not match the current character. `step_node`'s Alternate arm now
+filters alternatives by their first-executed atom (forward `alt.first()`, reverse
+`alt.last()`; only `Char` and string-free `Class` are decided, all other kinds
+conservative), pushes choices only for viable alternatives beyond the first in
+reverse order, and runs the first viable alternative directly via
+`run_sequence_from` (counting its dispatch step). Test
+`alternation_filters_nonviable_leading_atoms`; alloc row
+`P7 lookahead-under-repeat` 101 -> 59 per call. Octane `regexp` row (3
+interleaved rounds): rt19 246/239/250 vs rt20 243/243/243 — flat on the row
+(within noise); kept for the removed choices/attempts.
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

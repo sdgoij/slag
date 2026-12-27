@@ -1293,6 +1293,40 @@ impl<'a, 'i> Matcher<'a, 'i> {
         self.step_node(node)
     }
 
+    /// Whether an alternative can match at the current position and direction.
+    /// Only a leading literal char or string-free class can prove an immediate
+    /// failure; any other leading node is treated as viable (never skipped).
+    fn alternative_viable(&self, alt: &[Node]) -> bool {
+        let first = if self.dir > 0 {
+            alt.first()
+        } else {
+            alt.last()
+        };
+        let Some(node) = first else {
+            return true;
+        };
+        match node {
+            Node::Char { cp, fold } => {
+                let Some((c, _)) = read_char_dir(&self.ctx, self.pos, self.dir) else {
+                    return false;
+                };
+                let c = if *fold {
+                    canonicalize(self.ctx.unicode, c)
+                } else {
+                    c
+                };
+                c == *cp
+            }
+            Node::Class(class) if class.strings.is_empty() => {
+                let Some((c, _)) = read_char_dir(&self.ctx, self.pos, self.dir) else {
+                    return false;
+                };
+                class_matches(&self.ctx, class, self.pos, c, self.dir)
+            }
+            _ => true,
+        }
+    }
+
     /// Execute one node: structural nodes push follow-up tasks; atomic nodes
     /// consume input and report success or failure.
     fn step_node(&mut self, node: &'a Node) -> bool {
@@ -1384,11 +1418,23 @@ impl<'a, 'i> Matcher<'a, 'i> {
             }
             Node::Sequence(nodes) => self.run_sequence_from(nodes, 0),
             Node::Alternate(alts) => {
-                for alt in alts.iter().skip(1).rev() {
-                    self.push_choice(Task::SeqElem(alt, 0));
+                let Some(first) = alts.iter().position(|alt| self.alternative_viable(alt)) else {
+                    return false;
+                };
+                for alt in alts[first + 1..].iter().rev() {
+                    if self.alternative_viable(alt) {
+                        self.push_choice(Task::SeqElem(alt, 0));
+                    }
                 }
-                self.tasks.push(Task::SeqElem(&alts[0], 0));
-                true
+                // The old path pushed the first alternative as a task so the
+                // run-loop head counted its dispatch step; count it here to
+                // keep the budget accounting comparable.
+                self.steps += 1;
+                if self.steps > self.step_limit {
+                    self.exhausted = true;
+                    return false;
+                }
+                self.run_sequence_from(&alts[first], 0)
             }
             Node::Repeat { .. } => {
                 let (_, _, _, _, greedy) = repeat_fields(node);
@@ -3223,6 +3269,114 @@ mod tests {
             Task::CaptureClose { index: 1, start: 1 }
         ));
         assert!(matches!(tasks[1], Task::GreedyRepeat { .. }));
+    }
+
+    #[test]
+    fn alternation_filters_nonviable_leading_atoms() {
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            Option<Vec<Option<(usize, usize)>>>,
+        );
+        let cases: &[Case] = &[
+            (
+                "(ab|bc|cd)",
+                "",
+                "ab",
+                Some(vec![Some((0, 2)), Some((0, 2))]),
+            ),
+            (
+                "(ab|bc|cd)",
+                "",
+                "cd",
+                Some(vec![Some((0, 2)), Some((0, 2))]),
+            ),
+            (
+                "([a-c]x|dx|y)",
+                "",
+                "ax",
+                Some(vec![Some((0, 2)), Some((0, 2))]),
+            ),
+            (
+                "([a-c]x|dx|y)",
+                "",
+                "dx",
+                Some(vec![Some((0, 2)), Some((0, 2))]),
+            ),
+            (
+                "([a-c]x|dx|y)",
+                "",
+                "y",
+                Some(vec![Some((0, 1)), Some((0, 1))]),
+            ),
+            ("([a-c]x|dx|y)", "", "zx", None),
+            ("([a-c]x|dx|y)", "", "d", None),
+            ("(ab|CD)", "i", "cd", Some(vec![Some((0, 2)), Some((0, 2))])),
+            ("(k|x)", "i", "K", Some(vec![Some((0, 1)), Some((0, 1))])),
+            ("(k|x)", "i", "x", Some(vec![Some((0, 1)), Some((0, 1))])),
+            ("(^a|b)", "", "b", Some(vec![Some((0, 1)), Some((0, 1))])),
+            ("(a?|b)", "", "", Some(vec![Some((0, 0)), Some((0, 0))])),
+            ("(a?|b)", "", "c", Some(vec![Some((0, 0)), Some((0, 0))])),
+            (
+                "((a)|b)",
+                "",
+                "b",
+                Some(vec![Some((0, 1)), Some((0, 1)), None]),
+            ),
+            ("(\\ba|b)", "", "b", Some(vec![Some((0, 1)), Some((0, 1))])),
+            ("(|a)", "", "a", Some(vec![Some((0, 0)), Some((0, 0))])),
+            (
+                "(\u{1F600}|a)",
+                "u",
+                "\u{1F600}",
+                Some(vec![Some((0, 2)), Some((0, 2))]),
+            ),
+        ];
+        for &(pattern, flag_text, input_text, ref expected) in cases {
+            let re = crate::compile(&units(pattern), flags(flag_text)).unwrap();
+            let input = units(input_text);
+            assert_eq!(
+                exec(&re, &input, 0),
+                *expected,
+                "/{pattern}/{flag_text} on {input_text:?}"
+            );
+        }
+
+        // Search skips nonviable alternatives at a later starting position.
+        let re = crate::compile(&units("(ab|bc|cd)"), flags("")).unwrap();
+        assert_eq!(search_end(&re, &units("xcd"), 0), Some((1, 3)));
+
+        // The filter drops choices for nonviable leading atoms and runs the
+        // first viable alternative directly.
+        let re = crate::compile(&units("ab|bc|cd"), flags("")).unwrap();
+        let input = units("cd");
+        let mut matcher = Matcher::new(&re, &input);
+        matcher.tasks.clear();
+        assert!(matcher.step_node(&re.program));
+        assert_eq!(matcher.pos, 2);
+        assert_eq!(matcher.tasks.len(), 0);
+        assert!(
+            matcher.choices.as_slice().is_empty(),
+            "nonviable alternatives pushed choices"
+        );
+
+        // Reverse direction: the leading (first-executed) node is alt.last().
+        let re = crate::compile(&units("(?<=(ab|cd))$"), flags("")).unwrap();
+        assert_eq!(
+            exec(&re, &units("cd"), 2),
+            Some(vec![Some((2, 2)), Some((0, 2))])
+        );
+        assert_eq!(
+            exec(&re, &units("ab"), 2),
+            Some(vec![Some((2, 2)), Some((0, 2))])
+        );
+        assert_eq!(exec(&re, &units("xb"), 2), None);
+        let re = crate::compile(&units("(?<=(\u{1F600}|a))$"), flags("u")).unwrap();
+        assert_eq!(
+            exec(&re, &units("\u{1F600}"), 2),
+            Some(vec![Some((2, 2)), Some((0, 2))])
+        );
     }
 
     #[test]
