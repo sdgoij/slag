@@ -2496,6 +2496,10 @@ pub struct Agent {
     /// is shared (see `compile_regexp`).
     pub(crate) compiled_regexps:
         std::collections::HashMap<Vec<u16>, Vec<(regexp::Flags, std::rc::Rc<regexp::Regex>)>>,
+    /// UTF-16 units across the distinct source keys in `compiled_regexps`
+    /// (one count per key, not per flags variant), bounded by
+    /// `MAX_CACHED_PATTERN_UNITS`.
+    pub(crate) compiled_regexp_units: usize,
     /// [[ErrorData]] markers of Error instances, keyed by object identity
     /// (spec 20.5.4: `Error.isError` and the `[object Error]` tag need it).
     pub error_data: std::collections::HashSet<u64>,
@@ -3254,6 +3258,7 @@ impl Agent {
             intl_segmenter_data: std::collections::HashMap::new(),
             intl_duration_format_data: std::collections::HashMap::new(),
             compiled_regexps: std::collections::HashMap::new(),
+            compiled_regexp_units: 0,
             error_data: std::collections::HashSet::new(),
             #[cfg(feature = "wasm")]
             wasm_modules: std::collections::HashMap::new(),
@@ -5521,10 +5526,15 @@ pub fn evaluate(source: &str) -> Result<Value, JsError> {
 
 /// Bounds on the compiled-regexp cache. A live `RegExp` object already keeps
 /// its own program alive; the cache only extends it after the object dies, so
-/// capping the entries (and the source length, since the program's size tracks
-/// the source) keeps a script that builds many distinct patterns from pinning
-/// them.
-const MAX_CACHED_REGEXPS: usize = 64;
+/// bounding the cache keeps a script that builds many distinct patterns from
+/// pinning them. Two limits apply: an entry cap (`MAX_CACHED_REGEXPS`) and a
+/// total source budget (`MAX_CACHED_PATTERN_UNITS`, UTF-16 units across the
+/// distinct source keys). The entry cap lets a page with many literal patterns
+/// reuse compiled programs; the units budget keeps the retained source and
+/// programs bounded when the patterns are long, and a single source longer
+/// than `MAX_CACHED_PATTERN_LEN` is never cached.
+const MAX_CACHED_REGEXPS: usize = 512;
+const MAX_CACHED_PATTERN_UNITS: usize = 32_768;
 const MAX_CACHED_PATTERN_LEN: usize = 1024;
 
 impl Agent {
@@ -5548,8 +5558,13 @@ impl Agent {
         );
         let already_known = self.compiled_regexps.contains_key(pattern);
         if pattern.len() <= MAX_CACHED_PATTERN_LEN
-            && (already_known || self.compiled_regexps.len() < MAX_CACHED_REGEXPS)
+            && (already_known
+                || (self.compiled_regexps.len() < MAX_CACHED_REGEXPS
+                    && self.compiled_regexp_units + pattern.len() <= MAX_CACHED_PATTERN_UNITS))
         {
+            if !already_known {
+                self.compiled_regexp_units += pattern.len();
+            }
             self.compiled_regexps
                 .entry(pattern.to_vec())
                 .or_default()
@@ -5695,17 +5710,35 @@ mod tests {
         assert!(!std::rc::Rc::ptr_eq(&first, &other));
     }
 
+    /// A distinct, valid regexp source of `len` UTF-16 units whose last four
+    /// units encode `index` in hex (`len >= 4`).
+    fn regexp_pattern(index: usize, len: usize) -> Vec<u16> {
+        assert!(len >= 4);
+        let mut pattern = vec![b'a' as u16; len];
+        let hex = b"0123456789abcdef";
+        let start = len - 4;
+        pattern[start] = hex[(index >> 12) & 0xF] as u16;
+        pattern[start + 1] = hex[(index >> 8) & 0xF] as u16;
+        pattern[start + 2] = hex[(index >> 4) & 0xF] as u16;
+        pattern[start + 3] = hex[index & 0xF] as u16;
+        pattern
+    }
+
     #[test]
     fn compiled_regexp_cache_is_bounded() {
         let mut agent = Agent::new();
         let none = regexp::Flags::none();
         let first_source = [b'a' as u16];
         let first = agent.compile_regexp(&first_source, none).unwrap();
-        for index in 0..MAX_CACHED_REGEXPS {
-            let pattern = vec![b'b' as u16; index + 1];
+        // Fill the remaining entry slots with distinct small patterns so the
+        // entry cap, not the units budget, closes the cache.
+        for index in 0..MAX_CACHED_REGEXPS - 1 {
+            let pattern = regexp_pattern(index, 4);
             agent.compile_regexp(&pattern, none).unwrap();
         }
-        // The source cap is full, so a new source is compiled but not retained.
+        assert_eq!(agent.compiled_regexps.len(), MAX_CACHED_REGEXPS);
+        assert!(agent.compiled_regexp_units <= MAX_CACHED_PATTERN_UNITS);
+        // The entry cap is full, so a new source is compiled but not retained.
         let extra = [b'z' as u16, b'z' as u16];
         let extra_first = agent.compile_regexp(&extra, none).unwrap();
         let extra_second = agent.compile_regexp(&extra, none).unwrap();
@@ -5713,6 +5746,77 @@ mod tests {
         // A source cached before the cap still hits.
         let first_again = agent.compile_regexp(&first_source, none).unwrap();
         assert!(std::rc::Rc::ptr_eq(&first, &first_again));
+        // A new flags variant of a known key is appended even at the entry cap.
+        let mut global = none;
+        global.g = true;
+        let global_first = agent.compile_regexp(&first_source, global).unwrap();
+        let global_second = agent.compile_regexp(&first_source, global).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&global_first, &global_second));
+        assert_eq!(agent.compiled_regexps.len(), MAX_CACHED_REGEXPS);
+    }
+
+    #[test]
+    fn more_than_64_small_regexp_patterns_are_cached() {
+        let mut agent = Agent::new();
+        let none = regexp::Flags::none();
+        let count = 100usize;
+        assert!(count > 64);
+        let mut cached = Vec::with_capacity(count);
+        for index in 0..count {
+            let pattern = regexp_pattern(index, 4 + index % 5);
+            let first = agent.compile_regexp(&pattern, none).unwrap();
+            let second = agent.compile_regexp(&pattern, none).unwrap();
+            assert!(
+                std::rc::Rc::ptr_eq(&first, &second),
+                "small pattern {index} must be served from the cache"
+            );
+            cached.push((pattern, first));
+        }
+        assert_eq!(agent.compiled_regexps.len(), count);
+        let cached_units: usize = agent.compiled_regexps.keys().map(Vec::len).sum();
+        assert_eq!(agent.compiled_regexp_units, cached_units);
+        assert!(cached_units <= MAX_CACHED_PATTERN_UNITS);
+        for (pattern, first) in cached {
+            let again = agent.compile_regexp(&pattern, none).unwrap();
+            assert!(std::rc::Rc::ptr_eq(&first, &again));
+        }
+    }
+
+    #[test]
+    fn regexp_cache_units_budget_bounds_many_long_patterns() {
+        let mut agent = Agent::new();
+        let none = regexp::Flags::none();
+        let pattern_len = 128;
+        let entries_at_budget = MAX_CACHED_PATTERN_UNITS / pattern_len;
+        assert!(entries_at_budget < MAX_CACHED_REGEXPS);
+        let first_pattern = regexp_pattern(0, pattern_len);
+        let first = agent.compile_regexp(&first_pattern, none).unwrap();
+        for index in 1..entries_at_budget {
+            let pattern = regexp_pattern(index, pattern_len);
+            agent.compile_regexp(&pattern, none).unwrap();
+        }
+        assert_eq!(agent.compiled_regexp_units, MAX_CACHED_PATTERN_UNITS);
+        assert_eq!(agent.compiled_regexps.len(), entries_at_budget);
+        assert!(agent.compiled_regexps.len() < MAX_CACHED_REGEXPS);
+
+        // A new key past the units budget compiles but is not retained.
+        let extra = regexp_pattern(entries_at_budget, pattern_len);
+        let extra_first = agent.compile_regexp(&extra, none).unwrap();
+        let extra_second = agent.compile_regexp(&extra, none).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&extra_first, &extra_second));
+        assert_eq!(agent.compiled_regexp_units, MAX_CACHED_PATTERN_UNITS);
+        assert_eq!(agent.compiled_regexps.len(), entries_at_budget);
+
+        // A key cached before the budget filled still hits, and a new flags
+        // variant for it is still appended without growing the unit budget.
+        let first_again = agent.compile_regexp(&first_pattern, none).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &first_again));
+        let mut global = none;
+        global.g = true;
+        let global_first = agent.compile_regexp(&first_pattern, global).unwrap();
+        let global_second = agent.compile_regexp(&first_pattern, global).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&global_first, &global_second));
+        assert_eq!(agent.compiled_regexp_units, MAX_CACHED_PATTERN_UNITS);
     }
 
     #[test]

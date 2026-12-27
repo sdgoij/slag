@@ -745,6 +745,18 @@ rows unchanged (26 / 101). **Octane `regexp` row on the VM (interleaved, 3
 rounds): score 214/197/211 -> 218/221/221 (median 211 -> 221, +4.7%); wall
 9.62/10.23/9.66 s -> 9.32/9.30/9.32 s (median 9.66 -> 9.32 s, -3.5%).**
 
+**Landed 2026-12-27 (follow-up, compiled-regexp cache budget):** a frame-pointer
+call graph of the row showed the Agent's compiled-regexp cache capped at 64
+entries while the row evaluates 127 distinct regex literals: overflow patterns
+recompiled on every evaluation and their `Node` trees were freed by
+`reap_dead_regexps`/GC. `MAX_CACHED_REGEXPS` is now 512 with a
+`MAX_CACHED_PATTERN_UNITS = 32_768` total source budget tracked in
+`compiled_regexp_units` (distinct keys only; flags variants still append at
+either bound). Tests `more_than_64_small_regexp_patterns_are_cached`,
+`regexp_cache_units_budget_bounds_many_long_patterns`. **Octane `regexp` row on
+the VM (interleaved, 3 rounds): score 211/201/212 -> 237/231/237 (median 211 ->
+237, +12.3%); wall median 9.73 s -> 8.73 s (-10.3%).**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.
