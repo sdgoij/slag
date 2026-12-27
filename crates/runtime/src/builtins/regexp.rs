@@ -18,7 +18,7 @@ use crux::value::{Value, ValueKind, is_callable, is_constructor};
 
 use crate::agent::Agent;
 use crate::context::{as_object, get_property_key};
-use crate::realm::Realm;
+use crate::realm::{LegacySpans, Realm};
 
 const REGEXP: &str = "%RegExp%";
 const REGEXP_PROTO: &str = "%RegExp.prototype%";
@@ -252,7 +252,8 @@ enum LegacySlot {
 
 /// GetLegacyRegExpStaticProperty (spec B.2.5.2.1): only %RegExp% itself
 /// (SameValue) may read the legacy slots; a slot no match has written reads
-/// as *undefined*.
+/// as *undefined*. The derived slots materialize their substring from the
+/// last match's recorded source and spans here, on the read itself.
 fn legacy_static_getter(
     agent: &mut Agent,
     this: &Value,
@@ -269,16 +270,48 @@ fn legacy_static_getter(
             "RegExp legacy accessor called on a non-%RegExp% receiver".into(),
         ));
     }
-    let legacy = realm.regexp_legacy.borrow();
-    Ok(match slot {
-        LegacySlot::Input => legacy.input,
-        LegacySlot::LastMatch => legacy.last_match,
-        LegacySlot::LastParen => legacy.last_paren,
-        LegacySlot::LeftContext => legacy.left_context,
-        LegacySlot::RightContext => legacy.right_context,
-        LegacySlot::Capture(index) => legacy.captures[index],
+    if let LegacySlot::Input = slot {
+        return Ok(realm
+            .regexp_legacy
+            .borrow()
+            .input
+            .unwrap_or(Value::Undefined));
     }
-    .unwrap_or(Value::Undefined))
+    // Copy the `Copy` description out and drop the cell borrow before any
+    // allocation: a collection during `Handle::new` traces the cell, and the
+    // source string must stay reachable from the realm while the new string is
+    // allocated.
+    let (source, spans, capturing_groups) = {
+        let legacy = realm.regexp_legacy.borrow();
+        (legacy.source, legacy.spans, legacy.capturing_groups)
+    };
+    let Some(source) = source else {
+        return Ok(Value::Undefined);
+    };
+    let ValueKind::String(source_text) = source.kind() else {
+        return Ok(Value::Undefined);
+    };
+    let span = match slot {
+        LegacySlot::Input => unreachable!("handled above"),
+        LegacySlot::LastMatch => Some(spans.whole),
+        LegacySlot::LastParen => {
+            if capturing_groups == 0 {
+                None
+            } else {
+                spans.last_paren
+            }
+        }
+        LegacySlot::LeftContext => Some((0, spans.whole.0)),
+        LegacySlot::RightContext => Some((spans.whole.1, source_text.len())),
+        LegacySlot::Capture(index) => spans.captures.get(index).copied().flatten(),
+    };
+    let text = match span {
+        Some((from, to)) => substring(&source_text, from, to),
+        None => JsString::from_utf8(""),
+    };
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(source_text);
+    Ok(Value::String(Handle::new(text)))
 }
 
 /// SetLegacyRegExpStaticProperty (spec B.2.5.2.2): the same receiver check as
@@ -299,7 +332,11 @@ fn legacy_input_setter(agent: &mut Agent, this: &Value, value: &Value) -> Result
     }
     let string = crate::context::to_string(agent, value)?;
     let string = Value::String(Handle::new(string));
+    // Only the input slot changes; the source the derived slots index stays
+    // the last successful match's string.
     realm.regexp_legacy.borrow_mut().input = Some(string);
+    // The realm is old and the string is young; record the edge explicitly.
+    crux::heap::write_barrier_box(&*realm);
     Ok(Value::Undefined)
 }
 
@@ -492,9 +529,15 @@ fn regexp_builtin_exec(
     };
     match regexp_builtin_match(&obj, last_index, &compiled, flags, string)? {
         Some(matched) => {
-            update_legacy_statics(agent, string, &compiled, &matched)?;
+            // One boxed copy of the input string is shared by the legacy
+            // statics' `input`/`source` and the result array's `input`
+            // property, so a successful exec boxes it once, not three times.
+            let input = Value::String(Handle::new(string.clone()));
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(input);
+            update_legacy_statics(agent, input, &compiled, &matched)?;
             Ok(Some(regexp_match_array(
-                agent, string, &compiled, flags, &matched,
+                agent, string, input, &compiled, flags, &matched,
             )?))
         }
         None => Ok(None),
@@ -503,66 +546,51 @@ fn regexp_builtin_exec(
 
 /// Refresh Annex B.2.5.2's legacy statics after a successful
 /// RegExpBuiltinExec. The update rule is implementation-defined; this follows
-/// V8: every slot is overwritten, `$1`..`$9` (and `lastParen`, which is the
-/// value of the *last* group) read `""` for a group that did not
+/// V8: every derived slot is overwritten, `$1`..`$9` (and `lastParen`, which
+/// is the value of the *last* group) read `""` for a group that did not
 /// participate, and a failed match leaves the previous state intact.
+///
+/// Only spans and the shared input string are recorded: the derived strings
+/// are materialized lazily by [`legacy_static_getter`], so a match that never
+/// reads a legacy slot allocates none of them (and boxes no string besides the
+/// shared input).
 fn update_legacy_statics(
     agent: &mut Agent,
-    string: &JsString,
+    input: Value,
     compiled: &regexp::Regex,
     matched: &MatchSpans,
 ) -> Result<(), JsError> {
-    let (start, end) = matched
+    let whole = matched
         .captures
         .first()
         .copied()
         .flatten()
         .unwrap_or((matched.index, matched.index));
-    let capture = |index: usize| {
-        matched
-            .captures
-            .get(index)
-            .copied()
-            .flatten()
-            .map(|(from, to)| substring(string, from, to))
-            .unwrap_or_else(|| JsString::from_utf8(""))
-    };
-    // Every value is built (and thus allocation-complete) before the cell is
-    // borrowed: the realm's Trace skips a mutably-borrowed cell, so a
-    // collection during an assignment would not see a slot already written.
-    // Each box is also rooted as it is built: the next `Handle::new` allocates
-    // and would otherwise sweep the unrooted ones (precise-root mode).
-    let mut roots = crux::heap::RootScope::new();
-    let input = Value::String(Handle::new(string.clone()));
-    roots.root_value(input);
-    let last_match = Value::String(Handle::new(capture(0)));
-    roots.root_value(last_match);
-    let last_paren = Value::String(Handle::new(if compiled.capturing_groups == 0 {
-        JsString::from_utf8("")
-    } else {
-        capture(compiled.capturing_groups)
-    }));
-    roots.root_value(last_paren);
-    let left_context = Value::String(Handle::new(substring(string, 0, start)));
-    roots.root_value(left_context);
-    let right_context = Value::String(Handle::new(substring(string, end, string.len())));
-    roots.root_value(right_context);
     let mut captures = [None; 9];
     for (index, slot) in captures.iter_mut().enumerate() {
-        *slot = Some(Value::String(Handle::new(capture(index + 1))));
-        if let Some(value) = *slot {
-            roots.root_value(value);
-        }
+        *slot = matched.captures.get(index + 1).copied().flatten();
     }
+    let last_paren = if compiled.capturing_groups == 0 {
+        None
+    } else {
+        matched
+            .captures
+            .get(compiled.capturing_groups)
+            .copied()
+            .flatten()
+    };
     let realm = agent.current_realm()?;
-    let mut legacy = realm.regexp_legacy.borrow_mut();
-    legacy.input = Some(input);
-    legacy.last_match = Some(last_match);
-    legacy.last_paren = Some(last_paren);
-    legacy.left_context = Some(left_context);
-    legacy.right_context = Some(right_context);
-    legacy.captures = captures;
-    drop(legacy);
+    {
+        let mut legacy = realm.regexp_legacy.borrow_mut();
+        legacy.input = Some(input);
+        legacy.source = Some(input);
+        legacy.spans = LegacySpans {
+            whole,
+            captures,
+            last_paren,
+        };
+        legacy.capturing_groups = compiled.capturing_groups;
+    }
     // The realm is old and the statics are young; record the edge explicitly
     // (the cell is traced every cycle, but the barrier verifier requires the
     // old holder to be remembered).
@@ -690,10 +718,14 @@ fn regexp_exec_protocol<M>(
     Ok(Some((last_index, matched)))
 }
 
-/// The match result array (spec 22.2.7.2 step 13 onward).
+/// The match result array (spec 22.2.7.2 step 13 onward). `input` is the
+/// shared `Value::String` for the array's `input` property (and, via
+/// [`update_legacy_statics`], the legacy statics' source): the caller roots it
+/// for the duration of this call.
 fn regexp_match_array(
     agent: &mut Agent,
     string: &JsString,
+    input: Value,
     compiled: &regexp::Regex,
     flags: regexp::Flags,
     matched: &MatchSpans,
@@ -708,7 +740,7 @@ fn regexp_match_array(
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(array);
     array.create_data_property_key(&match_index_key(), Value::Number(last_index as f64))?;
-    array.create_data_property_key(&input_key(), Value::String(Handle::new(string.clone())))?;
+    array.create_data_property_key(&input_key(), input)?;
     // The `groups` object (only when the pattern has any GroupName). Keys
     // appear in source order; a duplicate name reports the last of its
     // groups that matched.
@@ -2447,5 +2479,135 @@ mod tests {
         assert!(bool("/(?<=a)b/.test('ab')"));
         assert!(!bool("/(?<!a)b/.test('ab')"));
         assert_eq!(text("'aaa'.match(/a+/g).length === 1 ? 'y' : 'n'"), "y");
+    }
+
+    /// Evaluate `RegExp.<slot>` for each slot after running `prefix`.
+    fn legacy_slots(prefix: &str, slots: &[&str]) -> String {
+        let list = slots
+            .iter()
+            .map(|slot| format!("RegExp.{slot}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        text(&format!("{prefix}[{list}].map(String).join('|')"))
+    }
+
+    #[test]
+    fn legacy_regexp_statics_materialize_from_the_last_match() {
+        // Before any successful match every legacy slot reads `undefined`.
+        assert_eq!(
+            legacy_slots(
+                "",
+                &[
+                    "input",
+                    "lastMatch",
+                    "lastParen",
+                    "leftContext",
+                    "rightContext",
+                    "$1",
+                    "$9",
+                ]
+            ),
+            "undefined|undefined|undefined|undefined|undefined|undefined|undefined"
+        );
+        // A match with captures materializes each slot from the recorded
+        // source and spans; groups the last match did not have read `""`.
+        assert_eq!(
+            legacy_slots(
+                "/(a)(b)/.exec('zabw');",
+                &[
+                    "input",
+                    "lastMatch",
+                    "lastParen",
+                    "leftContext",
+                    "rightContext",
+                    "$1",
+                    "$2",
+                    "$3",
+                    "$9",
+                ]
+            ),
+            "zabw|ab|b|z|w|a|b||"
+        );
+        // A non-participating group reads `""`; so does `lastParen` when the
+        // last group did not participate.
+        assert_eq!(
+            legacy_slots(
+                "/a(x)?/.exec('ab');",
+                &["lastMatch", "lastParen", "$1", "$2"]
+            ),
+            "a|||"
+        );
+        // A pattern with no groups has `lastParen` == `""`.
+        assert_eq!(
+            legacy_slots("/ab/.exec('zabw');", &["lastMatch", "lastParen", "$1"]),
+            "ab||"
+        );
+        // `$9` is group 9 while `lastParen` is the final group, even past the
+        // ninth group.
+        assert_eq!(
+            legacy_slots(
+                "/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/.exec('abcdefghij');",
+                &["lastParen", "$9", "$1"]
+            ),
+            "j|i|a"
+        );
+    }
+
+    #[test]
+    fn legacy_regexp_statics_ignore_failed_matches_and_input_writes() {
+        // A failed match leaves the previous statics intact.
+        assert_eq!(
+            legacy_slots(
+                "/(a)(b)/.exec('zabw'); /(q)/.exec('zzz');",
+                &[
+                    "input",
+                    "lastMatch",
+                    "lastParen",
+                    "leftContext",
+                    "rightContext",
+                    "$1",
+                    "$2",
+                    "$3",
+                ]
+            ),
+            "zabw|ab|b|z|w|a|b|"
+        );
+        // The setter changes only `input`; the derived slots keep indexing the
+        // last match's original source string.
+        assert_eq!(
+            legacy_slots(
+                "/(a)(b)/.exec('zabw'); RegExp.input = 'changed';",
+                &["input", "lastMatch", "leftContext", "rightContext", "$1"]
+            ),
+            "changed|ab|z|w|a"
+        );
+        // An input write before any match leaves the derived slots undefined.
+        assert_eq!(
+            legacy_slots(
+                "RegExp.input = 'pre';",
+                &["input", "lastMatch", "lastParen", "$1"]
+            ),
+            "pre|undefined|undefined|undefined"
+        );
+    }
+
+    #[test]
+    fn legacy_regexp_statics_track_successive_matches() {
+        assert_eq!(
+            legacy_slots(
+                "/(a)(b)/.exec('zabw'); /(c)(d)/.exec('xcdy');",
+                &[
+                    "input",
+                    "lastMatch",
+                    "lastParen",
+                    "leftContext",
+                    "rightContext",
+                    "$1",
+                    "$2",
+                    "$3",
+                ]
+            ),
+            "xcdy|cd|d|x|y|c|d|"
+        );
     }
 }

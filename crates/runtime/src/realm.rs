@@ -99,29 +99,47 @@ impl PromiseHooks {
 
 /// Annex B.2.5.2's legacy `RegExp` match state. The spec leaves the update
 /// rule implementation-defined; this follows V8 — every successful
-/// RegExpBuiltinExec overwrites all slots, a failed match leaves them intact,
-/// and the `$1`..`$9` slots are `""` for a group that did not participate.
-/// `None` is a slot that was never written (reads as `undefined`).
+/// RegExpBuiltinExec overwrites the derived slots, a failed match leaves them
+/// intact, and the `$1`..`$9` slots are `""` for a group that did not
+/// participate. A slot no match has written yet reads `undefined`.
+///
+/// The derived strings are lazy: a successful match records its input string
+/// once ([`Self::source`]) and the code-unit spans into it ([`Self::spans`]),
+/// and the getters materialize only the slot actually read. [`Self::input`] is
+/// the one slot the `RegExp.input` setter writes, and it does not move the
+/// spans' source.
 #[derive(Debug, Default)]
 pub struct RegExpLegacy {
+    /// The `RegExp.input` slot value (set by a successful match and by the
+    /// `RegExp.input` setter, which changes only this slot).
     pub input: Option<Value>,
-    pub last_match: Option<Value>,
-    pub last_paren: Option<Value>,
-    pub left_context: Option<Value>,
-    pub right_context: Option<Value>,
-    pub captures: [Option<Value>; 9],
+    /// The `Value::String` of the last successful match's input: the one
+    /// string the spans index into. Traced; `None` until a match succeeds.
+    pub source: Option<Value>,
+    /// The code-unit spans of the last successful match (meaningful only when
+    /// [`Self::source`] is `Some`).
+    pub spans: LegacySpans,
+    /// Capture-group count of the pattern that produced the last match.
+    pub capturing_groups: usize,
+}
+
+/// The code-unit spans of the last successful match (see [`RegExpLegacy`]).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LegacySpans {
+    /// Group 0's span (`lastMatch`); `(index, index)` when the engine reported
+    /// no group 0, which also yields `""` and puts `leftContext`/`rightContext`
+    /// on either side of the match index as the eager code did.
+    pub whole: (usize, usize),
+    /// Groups 1..=9 (`$1`..`$9`); index 0 is group 1. `None` reads as `""`.
+    pub captures: [Option<(usize, usize)>; 9],
+    /// The last capture group's span (`lastParen`); `None` reads as `""`.
+    pub last_paren: Option<(usize, usize)>,
 }
 
 impl Trace for RegExpLegacy {
     fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
         self.input.trace(visit);
-        self.last_match.trace(visit);
-        self.last_paren.trace(visit);
-        self.left_context.trace(visit);
-        self.right_context.trace(visit);
-        for capture in &self.captures {
-            capture.trace(visit);
-        }
+        self.source.trace(visit);
     }
 }
 

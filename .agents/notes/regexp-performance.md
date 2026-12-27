@@ -547,6 +547,26 @@ groups -11%. **Octane `regexp` row on the VM (interleaved, 2 rounds): score
 legacy statics (still 14 `Handle::new` + trace per successful match), match
 result array construction.
 
+**Landed 2026-12-26 (follow-up, lazy Annex B legacy statics):**
+`update_legacy_statics` boxed ~14 `JsString` handles + a `RootScope` +
+`write_barrier_box` on every successful exec (`Gc<JsString>::new` 3.8%, GC
+trace 5.4%, malloc 3.3%). `RegExpLegacy` (`realm.rs`) now stores only
+`input: Option<Value>`, `source: Option<Value>` (the last match's input
+string, traced), `spans: LegacySpans` (whole span, `$1`..`$9`, `last_paren`)
+and `capturing_groups`; the update allocates nothing. `legacy_static_getter`
+materializes only the requested slot (substring of `source` from the span) on
+read; `input` stays the setter's slot and the derived slots keep indexing the
+old source after `RegExp.input = x`. `regexp_builtin_exec` builds
+`Value::String(Handle::new(string.clone()))` once and shares it between the
+legacy `input`/`source` and the result array's `input` property (one boxed
+input per successful exec instead of three). Tests:
+`legacy_regexp_statics_materialize_from_the_last_match`,
+`legacy_regexp_statics_ignore_failed_matches_and_input_writes`,
+`legacy_regexp_statics_track_successive_matches`. JS microbench (R1 vs this,
+min of 4): exec -12%, replace -16%, global exec -25%, split -35%, named -28%,
+split_cap -31%, legacy-row -19%. **Octane `regexp` row on the VM (interleaved,
+2 rounds): score 91.7/92.2 -> 118/118, wall 18.9 s -> 14.9 s.**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.
