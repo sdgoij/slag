@@ -412,6 +412,26 @@ backtracking-heavy shapes.
 **Measurement:** `tests/perf.rs` pathological `a*a*a*a*b`, `(a+)+b` with memo,
 and the AST-forced runs.
 
+**Landed 2026-12-26:** `Choice.cont` is a slot id into a per-`Matcher`
+continuation-slot pool (`cont_inline: [Vec<Task>; 4]`, `cont_arena`, `cont_free`)
+instead of an `Rc<[Task]>` allocated per choice; `push_choice_at` copies the
+forward stack into a free slot (reusing its capacity). `backtrack` copies the
+slot out before freeing it; `truncate_choices`/`clear_choices` release the
+slots of dropped choices (lookaround `AssertDone` and `match_at` reset).
+`Task::FastShrink` drops its `cont` field: a backtrack whose resume is
+`FastShrink` hands the choice's slot over in `pending_cont_slot` (released on
+the `level <= min` early return and on attempt reset), and the shrink re-arm
+reuses that slot without a copy. Tests: `choice_continuation_slots_are_pooled_and_released`
+(with a test-only slot invariant, shrink-chain reuse counter, and a
+step-limit sweep covering the pending-slot release) plus harness rows
+`allocs: P7 /(a+)+b/ fail n=30` 711 -> 166 allocs/call and
+`allocs: P7 lookahead-under-repeat` 26,409 -> 101. Scratch A/B (P6/HEAD vs this,
+5-sample min, interleaved, forced AST): lookahead-under-repeat fail ab20
+3.81 ms -> 1.83 ms (-52%), `(a+)+b` n=50 326 us -> 271 us (-17%), `(?:(a)|b)*c`
+fail n=40 248 us -> 172 us (-31%), `(a|b)+c` 242 us -> 157 us (-35%), `.*foo`
+1k fail 25.2 ms -> 23.6 ms (-6%), `a*a*a*a*b` n=20 16.5 us -> 15.5 us (-6%);
+`cap1_10k_exec` measured bimodal on this host (base 39-76 us, new steady 38-40 us).
+
 ### P8. Compile-time class resolution and cheaper fold/prefilter
 
 **Problem:** F, above.

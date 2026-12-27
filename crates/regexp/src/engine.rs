@@ -457,21 +457,22 @@ enum Task<'a> {
         owned: &'a [usize],
         min: u32,
         base_mark: usize,
-        cont: std::rc::Rc<[Task<'a>]>,
         level: usize,
     },
 }
 
 /// A choice point: the forward path to resume from if the current attempt
-/// fails. The continuation below the choice (`cont`, shared via `Rc` — it is
-/// stable while a repeat's iterations run) is restored, then `resume` (if
+/// fails. The continuation below the choice is held in a pooled slot of the
+/// matcher's continuation arena (slot id `cont`); reusing the buffer avoids an
+/// allocator round-trip on every choice. It is restored, then `resume` (if
 /// any) runs on top of it. A bare stack length is not enough: the forward
 /// path consumes continuation frames below the choice before it is popped,
 /// so the exact stack content at the choice point is needed.
 struct Choice<'a> {
     pos: usize,
     mark: usize,
-    cont: std::rc::Rc<[Task<'a>]>,
+    /// Id of the continuation buffer in the matcher's slot pool.
+    cont: usize,
     resume: Option<Task<'a>>,
 }
 
@@ -482,6 +483,21 @@ const TASK_STACK_INLINE: usize = 8;
 
 /// Inline backtrack-point capacity (see `TASK_STACK_INLINE`).
 const CHOICE_STACK_INLINE: usize = 4;
+
+/// Inline continuation-slot capacity, matched to the inline choice stack so a
+/// match whose choices never spill needs no heap slot buffers.
+const CONT_SLOTS_INLINE: usize = CHOICE_STACK_INLINE;
+
+/// Inline free-list capacity: same size as the inline choice stack, so freeing
+/// the choices of a match that never spilled its choices does not spill the
+/// free list either.
+const CONT_FREE_INLINE: usize = CHOICE_STACK_INLINE;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of `FastShrink` re-arms that reused a pending slot.
+    static FAST_SHRINK_SLOT_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The explicit-stack backtracking matcher.
 struct Matcher<'a, 'i> {
@@ -494,6 +510,24 @@ struct Matcher<'a, 'i> {
     /// The backtrack points: inline up to [`CHOICE_STACK_INLINE`], so a short
     /// backtracking match does not grow a `Vec` from empty.
     choices: SmallStack<Choice<'a>, CHOICE_STACK_INLINE>,
+    /// Pooled continuation buffers for live choices, indexed by the slot id
+    /// stored in [`Choice::cont`]. The first [`CONT_SLOTS_INLINE`] slots live
+    /// here inline; later slots spill to `cont_arena`. A slot's `Vec` keeps
+    /// its capacity across uses, and the pool lives as long as the `Matcher`
+    /// (shared across a search's position attempts), so backtracking reuses
+    /// slots instead of allocating a snapshot per choice.
+    cont_inline: [Vec<Task<'a>>; CONT_SLOTS_INLINE],
+    cont_arena: Vec<Vec<Task<'a>>>,
+    /// Number of slots ever created: `cont_inline` first, then `cont_arena`.
+    cont_slots: usize,
+    /// Slot ids currently unused (pushed when a choice is popped or dropped).
+    cont_free: SmallStack<usize, CONT_FREE_INLINE>,
+    /// Slot kept alive across a `FastShrink` re-arm: when backtrack restores a
+    /// choice whose resume is `FastShrink`, the slot still holds exactly the
+    /// restored continuation, so the shrink re-arm reuses it instead of
+    /// freeing and re-copying. Consumed by the `FastShrink` dispatch, released
+    /// on its early exit, or cleared when a new attempt starts.
+    pending_cont_slot: Option<usize>,
     pos: usize,
     dir: i32,
     /// Whether the pattern contains no backreferences. When true, a
@@ -558,6 +592,11 @@ impl<'a, 'i> Matcher<'a, 'i> {
             caps,
             tasks: SmallStack::new(),
             choices: SmallStack::new(),
+            cont_inline: std::array::from_fn(|_| Vec::new()),
+            cont_arena: Vec::new(),
+            cont_slots: 0,
+            cont_free: SmallStack::new(),
+            pending_cont_slot: None,
             pos: 0,
             dir: 1,
             steps: 0,
@@ -571,6 +610,41 @@ impl<'a, 'i> Matcher<'a, 'i> {
         self.exhausted
     }
 
+    /// Test-only: every continuation slot is live in exactly one choice, on
+    /// the free list, or pending for a `FastShrink` re-arm (no leak, no double
+    /// release, no live/free alias).
+    #[cfg(test)]
+    fn assert_cont_slots_consistent(&self) {
+        assert_eq!(
+            self.cont_arena.len(),
+            self.cont_slots.saturating_sub(CONT_SLOTS_INLINE)
+        );
+        let mut seen = vec![false; self.cont_slots];
+        for choice in self.choices.as_slice() {
+            assert!(choice.cont < self.cont_slots);
+            assert!(
+                !seen[choice.cont],
+                "slot {} used by two choices",
+                choice.cont
+            );
+            seen[choice.cont] = true;
+        }
+        for &slot in self.cont_free.as_slice() {
+            assert!(slot < self.cont_slots);
+            assert!(!seen[slot], "slot {slot} is both live and free");
+            seen[slot] = true;
+        }
+        if let Some(slot) = self.pending_cont_slot {
+            assert!(slot < self.cont_slots);
+            assert!(
+                !seen[slot],
+                "pending slot {slot} is also live in a choice or on the free list"
+            );
+            seen[slot] = true;
+        }
+        assert!(seen.iter().all(|&accounted| accounted), "slot leaked");
+    }
+
     /// Match the whole program from `start`, resetting all matcher state
     /// (the search loop reuses one `Matcher` across position attempts).
     fn match_at(&mut self, start: usize) -> Option<usize> {
@@ -578,7 +652,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
         self.dir = 1;
         self.steps = 0;
         self.tasks.clear();
-        self.choices.clear();
+        self.clear_choices();
         // rollback(0) restores every capture to its initial None: the trail
         // entries chain back to the untouched state.
         self.caps.rollback(0);
@@ -606,15 +680,81 @@ impl<'a, 'i> Matcher<'a, 'i> {
         }
     }
 
-    /// Record a choice point: snapshot the current forward path and run
-    /// `resume` on top of it when the choice is restored.
+    /// Record a choice point: snapshot the current forward path into a pooled
+    /// continuation slot and run `resume` on top of it when the choice is
+    /// restored.
     fn push_choice(&mut self, resume: Task<'a>) {
+        let pos = self.pos;
+        let mark = self.caps.mark();
+        self.push_choice_at(pos, mark, resume);
+    }
+
+    /// Record a choice point at an explicit position and capture mark (the
+    /// simple-repeat fast path restores a mark taken before its capture
+    /// writes, and a shrink re-arm restores the original position).
+    fn push_choice_at(&mut self, pos: usize, mark: usize, resume: Task<'a>) {
+        let cont = self.snapshot_cont();
         self.choices.push(Choice {
-            pos: self.pos,
-            mark: self.caps.mark(),
-            cont: std::rc::Rc::from(self.tasks.as_slice()),
+            pos,
+            mark,
+            cont,
             resume: Some(resume),
         });
+    }
+
+    /// Copy the current forward path into a pooled slot and return its id. A
+    /// free slot's buffer is reused with its capacity; a new slot is carved
+    /// only when every slot is in use.
+    fn snapshot_cont(&mut self) -> usize {
+        debug_assert!(self.pending_cont_slot.is_none());
+        let slot = match self.cont_free.pop() {
+            Some(slot) => slot,
+            None => {
+                let slot = self.cont_slots;
+                self.cont_slots += 1;
+                if slot >= CONT_SLOTS_INLINE {
+                    self.cont_arena.push(Vec::new());
+                }
+                slot
+            }
+        };
+        let buffer = if slot < CONT_SLOTS_INLINE {
+            &mut self.cont_inline[slot]
+        } else {
+            &mut self.cont_arena[slot - CONT_SLOTS_INLINE]
+        };
+        buffer.clear();
+        buffer.extend_from_slice(self.tasks.as_slice());
+        slot
+    }
+
+    /// Return the continuation slots of choices from `len` up to the free list,
+    /// then drop those choices. Every path that discards choices without
+    /// popping them goes through here so no slot leaks.
+    fn truncate_choices(&mut self, len: usize) {
+        if len >= self.choices.len() {
+            return;
+        }
+        for choice in &self.choices.as_slice()[len..] {
+            self.cont_free.push(choice.cont);
+        }
+        self.choices.truncate(len);
+    }
+
+    /// Return a leftover pending continuation slot to the free list. Normally
+    /// consumed by the `FastShrink` dispatch or its early exit; a budget stop
+    /// between backtrack and dispatch can leave one set until the next attempt.
+    fn release_pending_cont(&mut self) {
+        if let Some(slot) = self.pending_cont_slot.take() {
+            self.cont_free.push(slot);
+        }
+    }
+
+    /// Drop every choice, returning its continuation slot (and any leftover
+    /// pending slot) to the free list.
+    fn clear_choices(&mut self) {
+        self.release_pending_cont();
+        self.truncate_choices(0);
     }
 
     /// Execute one task. Returns false only for an atomic failure or a
@@ -785,14 +925,14 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     // The sub-match succeeded but the assertion is negated:
                     // fail, discarding the sub-match's choices and captures.
                     self.caps.rollback(mark);
-                    self.choices.truncate(cut);
+                    self.truncate_choices(cut);
                     false
                 } else {
                     // Positive assertion: commit to this sub-match path
                     // (captures persist), reset the position, and drop the
                     // sub-match's choice points.
                     self.pos = start;
-                    self.choices.truncate(cut);
+                    self.truncate_choices(cut);
                     true
                 }
             }
@@ -842,12 +982,14 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 owned,
                 min,
                 base_mark,
-                cont,
                 level,
             } => {
                 // The continuation at `level` iterations failed; shrink to
                 // `level - 1` (no lower level below the minimum exists).
                 if (level as u32) <= min {
+                    // This shrink chain is exhausted: the pending slot (if any)
+                    // was not re-armed, so return it to the pool.
+                    self.release_pending_cont();
                     // Every shrink level is dead. Memoize the exhaustion only
                     // when it is sound for all re-entries: no backrefs (the
                     // continuation's acceptance is capture-independent) and no
@@ -879,22 +1021,33 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         self.caps.set(index, span);
                     }
                 }
-                // Re-arm the shrink choice for the next failure.
-                self.choices.push(Choice {
-                    pos,
-                    mark: base_mark,
-                    cont: cont.clone(),
-                    resume: Some(Task::FastShrink {
-                        atom,
-                        consumed: consumed.clone(),
-                        entry_pos,
-                        owned,
-                        min,
-                        base_mark,
-                        cont,
-                        level,
-                    }),
-                });
+                // Re-arm the shrink choice for the next failure. A backtrack
+                // of this choice restores the chain with `pending_cont_slot`
+                // set: the slot already holds exactly the continuation below
+                // the repeat (the restored tasks minus the popped FastShrink
+                // task), so reuse it without a copy. Fall back to snapshotting
+                // defensively if no pending slot exists.
+                let resume = Task::FastShrink {
+                    atom,
+                    consumed,
+                    entry_pos,
+                    owned,
+                    min,
+                    base_mark,
+                    level,
+                };
+                if let Some(slot) = self.pending_cont_slot.take() {
+                    #[cfg(test)]
+                    FAST_SHRINK_SLOT_REUSES.with(|count| count.set(count.get() + 1));
+                    self.choices.push(Choice {
+                        pos,
+                        mark: base_mark,
+                        cont: slot,
+                        resume: Some(resume),
+                    });
+                } else {
+                    self.push_choice_at(pos, base_mark, resume);
+                }
                 true
             }
         }
@@ -1119,11 +1272,29 @@ impl<'a, 'i> Matcher<'a, 'i> {
         self.pos = choice.pos;
         self.caps.rollback(choice.mark);
         // Reuse the task buffer (the continuation is shallow, so this rarely
-        // allocates after the first restore).
+        // allocates after the first restore). Copy the slot out before it is
+        // released or handed off to a shrink re-arm.
+        let saved = if choice.cont < CONT_SLOTS_INLINE {
+            &self.cont_inline[choice.cont]
+        } else {
+            &self.cont_arena[choice.cont - CONT_SLOTS_INLINE]
+        };
         self.tasks.clear();
-        self.tasks.extend_from_slice(&choice.cont);
-        if let Some(resume) = choice.resume {
-            self.tasks.push(resume);
+        self.tasks.extend_from_slice(saved);
+        match choice.resume {
+            Some(resume) => {
+                if matches!(&resume, Task::FastShrink { .. }) {
+                    // Keep the slot: the restored tasks are its contents and
+                    // the next dispatch is the FastShrink re-arm, which reuses
+                    // the slot instead of freeing and re-copying it.
+                    debug_assert!(self.pending_cont_slot.is_none());
+                    self.pending_cont_slot = Some(choice.cont);
+                } else {
+                    self.cont_free.push(choice.cont);
+                }
+                self.tasks.push(resume);
+            }
+            None => self.cont_free.push(choice.cont),
         }
         true
     }
@@ -1131,11 +1302,11 @@ impl<'a, 'i> Matcher<'a, 'i> {
     /// The simple-atom repeat fast path: a greedy repeat of a literal, dot,
     /// character class (without `\q` string members), or a linear sequence
     /// of them — possibly wrapped in captures — consumes iteratively, then
-    /// records one choice per shrink level, all sharing the continuation
-    /// snapshot (which is stable while the repeat runs). This avoids a
-    /// choice (and its continuation clone) per consumed character, which
-    /// dominates on multi-megabyte inputs (the generated property-escape
-    /// fixtures build ~2M-unit match strings).
+    /// records one choice per shrink level, all restoring the same
+    /// continuation snapshot (which is stable while the repeat runs). This
+    /// avoids a choice (and its continuation copy) per consumed character,
+    /// which dominates on multi-megabyte inputs (the generated
+    /// property-escape fixtures build ~2M-unit match strings).
     fn greedy_simple(
         &mut self,
         atom: &'a Node,
@@ -1177,22 +1348,19 @@ impl<'a, 'i> Matcher<'a, 'i> {
             let base_mark = self.caps.mark();
             self.set_fast_captures(owned, &consumed, cur);
             let consumed: std::rc::Rc<[usize]> = std::rc::Rc::from(consumed.as_slice());
-            let cont: std::rc::Rc<[Task<'a>]> = std::rc::Rc::from(self.tasks.as_slice());
-            self.choices.push(Choice {
-                pos: cur,
-                mark: base_mark,
-                cont: cont.clone(),
-                resume: Some(Task::FastShrink {
+            self.push_choice_at(
+                cur,
+                base_mark,
+                Task::FastShrink {
                     atom,
-                    consumed: consumed.clone(),
+                    consumed,
                     entry_pos,
                     owned,
                     min,
                     base_mark,
-                    cont,
                     level: cnt as usize,
-                }),
-            });
+                },
+            );
         } else {
             self.set_fast_captures(owned, &consumed, cur);
         }
@@ -1224,6 +1392,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
 
     /// The endpoint a simple atom matches at `pos`, or None. Only called
     /// with atoms admitted by `simple_atom` (deterministic, consuming).
+    #[inline]
     fn simple_end(&mut self, atom: &Node, pos: usize) -> Option<usize> {
         match atom {
             Node::Char { cp, fold } => {
@@ -2374,6 +2543,137 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn choice_continuation_slots_are_pooled_and_released() {
+        type Case<'a> = (&'a str, &'a str, &'a str, Option<(usize, usize)>);
+        let cases: &[Case] = &[
+            ("(a+)+b", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None),
+            ("a*a*a*a*b", "", "aaaaaaaaaaaaaaaa!", None),
+            // A positive lookahead inside a repeat truncates its sub-match's
+            // choice points (and releases their slots) on every iteration,
+            // including sub-matches with alternation or greedy-simple shrink
+            // choices.
+            ("(?:(?=(?:a|b)+)[ab])+z", "", "abababz", Some((0, 7))),
+            ("(?:(?=(?:a|b)+)[ab])+z", "", "abababab", None),
+            ("(?:(?=a+)a)+b", "", "aaaaab", Some((0, 6))),
+            ("(?:(?=a+)a)+b", "", "aaaaac", None),
+            // The truncation must release only the lookahead's choices and
+            // keep the enclosing `a*` choice below `cut` alive.
+            ("a*(?=(?:b|c)+)b+c", "", "aabbbc", Some((0, 6))),
+            // Greedy-simple shrink chains: the re-arm reuses the pending
+            // slot, and the early `min` exit releases it.
+            ("a*b", "", "aaa", None),
+            ("a{2,}b", "", "aaa", None),
+            ("a*a", "", "aaa", Some((0, 3))),
+            (".*foo", "", "xxxxxxxxxxxxxxxxxxxx", None),
+        ];
+        for &(pattern, flag_text, input_text, expected) in cases {
+            let re = crate::compile(&units(pattern), flags(flag_text)).unwrap();
+            let input = units(input_text);
+            let ctx = format!("/{pattern}/{flag_text} on {input_text:?}");
+            assert_eq!(
+                exec(&re, &input, 0).and_then(|m| m[0]),
+                expected,
+                "AST exec {ctx}"
+            );
+            assert_eq!(
+                exec_end(&re, &input, 0),
+                expected.map(|(_, end)| end),
+                "AST exec_end {ctx}"
+            );
+            assert_eq!(search_end(&re, &input, 0), expected, "AST search_end {ctx}");
+            assert_eq!(
+                re.search_end_at(&input, 0),
+                expected,
+                "dispatch search_end_at {ctx}"
+            );
+            assert_eq!(
+                re.exec_at(&input, 0).and_then(|m| m[0]),
+                expected,
+                "dispatch exec_at {ctx}"
+            );
+            if let Some(program) = crate::vm::compile_program(&re.program) {
+                assert_eq!(
+                    crate::vm::exec(&re, &program, &input, 0).and_then(|m| m[0]),
+                    expected,
+                    "VM exec {ctx}"
+                );
+                assert_eq!(
+                    crate::vm::search_end(&re, &program, &input, 0),
+                    expected,
+                    "VM search_end {ctx}"
+                );
+            }
+            // Stress one reused Matcher across repeated attempts: every slot
+            // must be live or free exactly once after each attempt, and the
+            // pool must not grow once its high-water mark is reached.
+            let mut matcher = Matcher::new(&re, &input);
+            let mut slot_count = None;
+            for round in 0..64 {
+                assert_eq!(
+                    matcher.match_at(0),
+                    expected.map(|(_, end)| end),
+                    "reused matcher round {round} {ctx}"
+                );
+                matcher.assert_cont_slots_consistent();
+                let len = matcher.cont_slots;
+                if let Some(expected_len) = slot_count {
+                    assert_eq!(len, expected_len, "slot pool grew on retry {ctx}");
+                } else {
+                    slot_count = Some(len);
+                }
+            }
+            assert!(
+                matcher.cont_slots > 0,
+                "case should exercise continuation slots: {ctx}"
+            );
+        }
+
+        // Prove the shrink chains actually take the pending-slot reuse path
+        // (rather than the defensive snapshot fallback) and that both exits
+        // leave the invariant intact.
+        FAST_SHRINK_SLOT_REUSES.with(|count| count.set(0));
+        for &(pattern, input_text, expected_end) in &[
+            ("a*b", "aaa", None),
+            ("a{2,}b", "aaa", None),
+            ("a*a", "aaa", Some(3)),
+            (".*foo", "xxxxxxxxxxxxxxxxxxxx", None),
+        ] {
+            let re = crate::compile(&units(pattern), flags("")).unwrap();
+            let input = units(input_text);
+            let mut matcher = Matcher::new(&re, &input);
+            assert_eq!(matcher.match_at(0), expected_end, "shrink /{pattern}/");
+            matcher.assert_cont_slots_consistent();
+        }
+        assert!(
+            FAST_SHRINK_SLOT_REUSES.with(|count| count.get()) > 0,
+            "shrink chain never reused a pending continuation slot"
+        );
+
+        // A budget stop between the backtrack and the FastShrink dispatch can
+        // leave a pending slot set. Sweeping small step limits finds such a
+        // stop; the invariant must accept the pending slot and the next
+        // attempt must release it before replaying.
+        let re = crate::compile(&units("a*b"), flags("")).unwrap();
+        let input = units("aaaa");
+        let mut saw_pending_on_exit = false;
+        for limit in 1..=200u64 {
+            let mut matcher = Matcher::new(&re, &input);
+            matcher.step_limit = limit;
+            assert_eq!(matcher.match_at(0), None);
+            matcher.assert_cont_slots_consistent();
+            saw_pending_on_exit |= matcher.pending_cont_slot.is_some();
+            matcher.step_limit = 5_000_000;
+            assert_eq!(matcher.match_at(0), None);
+            matcher.assert_cont_slots_consistent();
+            assert!(matcher.pending_cont_slot.is_none());
+        }
+        assert!(
+            saw_pending_on_exit,
+            "budget sweep never stopped between backtrack and FastShrink"
+        );
     }
 
     #[test]

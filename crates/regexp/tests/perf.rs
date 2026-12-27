@@ -449,4 +449,36 @@ fn perf() {
             assert_eq!(alt_allocs, 0.0, "VM alternation repeat should not allocate");
         }
     }
+
+    // P7: pooled continuation slots. `(a+)+b` failing at n=30 stays on the AST
+    // engine in every mode; it allocated one `Rc<[Task]>` per choice before
+    // pooling (measured 711 allocs/call) and now allocates only the pooled
+    // slot buffers and the per-invocation `consumed` snapshot (measured 166).
+    {
+        let nested = re("(a+)+b", "");
+        let input: Vec<u16> = "a".repeat(30).encode_utf16().collect();
+        let nested_allocs = count_allocs("allocs: P7 /(a+)+b/ fail n=30", || {
+            assert!(nested.search_end_at(&input, 0).is_none());
+        });
+        assert!(
+            nested_allocs < 400.0,
+            "AST nested-repeat choices should reuse pooled continuations"
+        );
+    }
+
+    // P7: a lookahead inside a repeat truncates its sub-match's choices on
+    // every iteration. Before pooling, every truncated choice had allocated
+    // its own continuation snapshot (measured 26,409 allocs/call for the
+    // failing ab*20 input); releasing the slot for reuse brings it to 101.
+    {
+        let look = re("(?:(?=(?:a|b)+)[ab])+z", "");
+        let input: Vec<u16> = "ab".repeat(20).encode_utf16().collect();
+        let look_allocs = count_allocs("allocs: P7 lookahead-under-repeat", || {
+            assert!(look.search_end_at(&input, 0).is_none());
+        });
+        assert!(
+            look_allocs < 1_000.0,
+            "truncated lookaround choices should return their slots to the pool"
+        );
+    }
 }
