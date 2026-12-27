@@ -665,7 +665,7 @@ fn eval_literal(agent: &mut Agent, literal: &Literal) -> Result<Value, JsError> 
     }
 }
 
-/// RegExpCreate (spec 22.2.4.6) from a literal; the lexer already validated
+/// RegExpCreate (spec 22.2.3.3) from a literal; the lexer already validated
 /// the pattern for early errors. A literal creates a fresh RegExp object per
 /// evaluation.
 pub(crate) fn eval_regexp_literal(
@@ -673,16 +673,7 @@ pub(crate) fn eval_regexp_literal(
     pattern: &JsString,
     flags: &JsString,
 ) -> Result<Value, JsError> {
-    let realm = agent.current_realm()?;
-    let ctor = realm
-        .intrinsics
-        .get("%RegExp%")
-        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?;
-    let args = vec![
-        Value::String(Handle::new(pattern.clone())),
-        Value::String(Handle::new(flags.clone())),
-    ];
-    crate::function::construct(agent, &ctor, &args, &ctor)
+    crate::builtins::regexp::regexp_create_literal(agent, pattern, flags)
 }
 
 /// ArrayLiteral evaluation (spec 13.2.4.1): holes advance the index, spread

@@ -95,6 +95,22 @@ fn incompatible_receiver_error() -> JsError {
     )
 }
 
+/// The `lastIndex` own data property RegExpAlloc installs on every instance.
+fn define_last_index(object: &Handle<JsObject>) -> Result<(), JsError> {
+    object.define_property_key(
+        &last_index_key(),
+        &PropertyDescriptor {
+            value: Some(Value::Number(0.0)),
+            writable: Some(true),
+            get: None,
+            set: None,
+            enumerable: Some(false),
+            configurable: Some(false),
+        },
+    )?;
+    Ok(())
+}
+
 /// spec 22.2.4.2 RegExpAlloc: OrdinaryCreateFromConstructor with the four
 /// internal slots, plus the `lastIndex` own data property.
 fn regexp_alloc(agent: &mut Agent, new_target: &Value) -> Result<Handle<JsObject>, JsError> {
@@ -121,18 +137,35 @@ fn regexp_alloc(agent: &mut Agent, new_target: &Value) -> Result<Handle<JsObject
     // the object is a Rust local across an allocating call.
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(object);
-    object.define_property_key(
-        &last_index_key(),
-        &PropertyDescriptor {
-            value: Some(Value::Number(0.0)),
-            writable: Some(true),
-            get: None,
-            set: None,
-            enumerable: Some(false),
-            configurable: Some(false),
-        },
-    )?;
+    define_last_index(&object)?;
     Ok(object)
+}
+
+/// The compile-and-register tail shared by `regexp_initialize` and literal
+/// creation: validate the flags, obtain the shared program, and record the
+/// instance state.
+fn initialize_regexp_state(
+    agent: &mut Agent,
+    object: &Handle<JsObject>,
+    pattern_text: JsString,
+    flags_text: JsString,
+    constructor: Value,
+) -> Result<(), JsError> {
+    let parsed_flags = regexp::Flags::parse(flags_text.as_slice())
+        .map_err(|e| JsError::new(ErrorKind::SyntaxError, e.message.clone()))?;
+    let compiled = agent.compile_regexp(pattern_text.as_slice(), parsed_flags)?;
+    agent.register_regexp(
+        object.id(),
+        RegExpState {
+            source: pattern_text,
+            flags_text: flags_text.to_string_lossy(),
+            flags: parsed_flags,
+            compiled,
+            constructor,
+            object_addr: object.as_any().addr(),
+        },
+    );
+    Ok(())
 }
 
 /// spec 22.2.5 RegExpInitialize: validate the flags, parse the pattern, and
@@ -154,22 +187,43 @@ pub fn regexp_initialize(
     } else {
         crate::context::to_string(agent, flags)?
     };
-    let parsed_flags = regexp::Flags::parse(flags_text.as_slice())
-        .map_err(|e| JsError::new(ErrorKind::SyntaxError, e.message.clone()))?;
-    let compiled = agent.compile_regexp(pattern_text.as_slice(), parsed_flags)?;
-    agent.register_regexp(
-        object.id(),
-        RegExpState {
-            source: pattern_text,
-            flags_text: flags_text.to_string_lossy(),
-            flags: parsed_flags,
-            compiled,
-            constructor,
-            object_addr: object.as_any().addr(),
-        },
-    );
+    initialize_regexp_state(agent, object, pattern_text, flags_text, constructor)?;
     set_last_index(object, 0.0)?;
     Ok(Value::Object(*object))
+}
+
+/// RegExpCreate (spec 22.2.3.3) for a regexp literal: allocate directly
+/// against the realm's intrinsic `%RegExp.prototype%` and initialize against
+/// its intrinsic `%RegExp%`, without the constructor funnel's user-observable
+/// `IsRegExp` and prototype Gets.
+pub(crate) fn regexp_create_literal(
+    agent: &mut Agent,
+    pattern: &JsString,
+    flags: &JsString,
+) -> Result<Value, JsError> {
+    let realm = agent.current_realm()?;
+    let ctor = realm
+        .intrinsics
+        .get(REGEXP)
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?;
+    let proto = realm
+        .intrinsics
+        .get(REGEXP_PROTO)
+        .and_then(|value| as_object(&value))
+        .ok_or_else(|| {
+            JsError::new(
+                ErrorKind::TypeError,
+                "%RegExp.prototype% is not defined".into(),
+            )
+        })?;
+    let object = JsObject::ordinary_object_create(Some(proto));
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(object);
+    define_last_index(&object)?;
+    // A fresh literal's own `lastIndex` is already 0, so no Set is needed: the
+    // own writable data property shadows the prototype and no user code runs.
+    initialize_regexp_state(agent, &object, pattern.clone(), flags.clone(), ctor)?;
+    Ok(Value::Object(object))
 }
 
 /// spec 22.2.4.1 RegExp(patternOrRegexp, flags). `new_target` is `undefined`
@@ -2592,6 +2646,57 @@ mod tests {
         assert_eq!(text("('ab').split(/(.)/).join('|')"), "|a||b|");
         assert_eq!(text("('a1b2').split(/\\d/).join(',')"), "a,b,");
         assert!(bool("('a,b'.split(',') instanceof Array)"));
+    }
+
+    #[test]
+    fn regexp_literals_create_fresh_intrinsic_instances() {
+        assert_eq!(
+            text(
+                "(function(){ \
+                 var a = /ab+c/gi, b = /ab+c/gi; \
+                 var fresh = a !== b; \
+                 var shape = a.source === 'ab+c' && a.flags === 'gi' && \
+                   a.lastIndex === 0 && b.lastIndex === 0 && \
+                   Object.getPrototypeOf(a) === RegExp.prototype && \
+                   Object.getPrototypeOf(b) === RegExp.prototype; \
+                 return [fresh, shape, a.test('ABBC'), b.test('xxabbbc')].join(','); \
+                 })()"
+            ),
+            "true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn regexp_literal_ignores_a_replaced_global_constructor() {
+        assert!(bool(
+            "(function(){ \
+             var original = RegExp; \
+             var calls = 0; \
+             globalThis.RegExp = function () { calls++; throw new Error('boom'); }; \
+             var re; \
+             try { re = /ab+c/i; } finally { globalThis.RegExp = original; } \
+             return calls === 0 && re instanceof original && re.source === 'ab+c' && \
+               re.flags === 'i' && re.lastIndex === 0 && re.test('ABBC'); \
+             })()"
+        ));
+    }
+
+    #[test]
+    fn regexp_literal_does_not_read_string_match() {
+        assert!(bool(
+            "(function(){ \
+             var reads = 0; \
+             Object.defineProperty(String.prototype, Symbol.match, { \
+               configurable: true, \
+               get() { reads++; throw new Error('boom'); } \
+             }); \
+             var re; \
+             try { re = /ab+c/g; } \
+             finally { delete String.prototype[Symbol.match]; } \
+             return reads === 0 && re.source === 'ab+c' && re.flags === 'g' && \
+               re.lastIndex === 0 && re.test('abbbc'); \
+             })()"
+        ));
     }
 
     #[test]
