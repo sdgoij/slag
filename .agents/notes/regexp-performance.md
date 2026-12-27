@@ -525,6 +525,28 @@ min): `real_url_2k` 114.1 us -> 72.2 us (-37%), `path_a4star_b_20`
 the VM (interleaved, 2 rounds): score 68.2/68.8 -> 70.6/70.6, wall 24.0 s ->
 23.4 s.**
 
+**Landed 2026-12-26 (follow-up, runtime regexp builtins):** the next profile
+put `Agent::regexp_state` at 4.9% (full `RegExpState` clone incl. the heap
+`flags_text` String, once per exec and once per flag getter) plus
+`JsString::from_utf8` 4.2%, `crux::string::lookup` 1.5%, and generic property
+lookups. Changes in `crates/runtime/src/builtins/regexp.rs` and `agent.rs`:
+`Agent::regexp_flags` / `regexp_source` (Copy / source-only accessors),
+`get_flag` instance fast path before the `%RegExp.prototype%` check,
+`regexp_builtin_exec` uses `regexp_match_parts` (`Rc<Regex>` + `Flags`) instead
+of the state clone, `read_last_index` uses `get_property_key` directly (no
+`lookup` + re-intern round trip), cached interned keys (`flags`, `exec`,
+`length`, `exec`/`source`/`constructor`/`prototype`, and the 8-entry
+spec-order flag table), key-based property reads/writes and
+`create_data_property_key`/`create_data_property_index` for capture indices,
+`regexp_exec` calls `regexp_builtin_exec` directly when `Get(R, "exec")` is
+exactly the realm's `%RegExp.prototype.exec%` intrinsic. All spec-ordered
+observable Gets remain. JS microbench (`/tmp/rxbench.js`, 200k iters, min of
+4): exec -17%, replace -26%, global exec -20%, split -21%, flags -47%, named
+groups -11%. **Octane `regexp` row on the VM (interleaved, 2 rounds): score
+69.2/69.8 -> 92.5/93.5, wall 23.6 s -> 18.6 s.** Next slices: lazy Annex B
+legacy statics (still 14 `Handle::new` + trace per successful match), match
+result array construction.
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

@@ -576,7 +576,12 @@ fn match_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value, J
     // its @@matchAll property; it is coerced by RegExpCreate instead.
     if matches!(regexp.kind(), ValueKind::Object(_) | ValueKind::Function(_)) {
         if is_regexp(agent, &regexp)? {
-            let flags = get_property(agent, &regexp, &JsString::from_utf8("flags"), regexp)?;
+            let flags = get_property_key(
+                agent,
+                &regexp,
+                &crate::builtins::regexp::flags_key(),
+                regexp,
+            )?;
             require_object_coercible(&flags)?;
             let flag_text = crate::context::to_string(agent, &flags)?;
             if !flag_text.as_slice().contains(&(b'g' as u16)) {
@@ -801,10 +806,10 @@ fn replace_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
         ValueKind::Object(_) | ValueKind::Function(_)
     ) {
         if is_regexp(agent, &search_value)? {
-            let flags = get_property(
+            let flags = get_property_key(
                 agent,
                 &search_value,
-                &JsString::from_utf8("flags"),
+                &crate::builtins::regexp::flags_key(),
                 search_value,
             )?;
             require_object_coercible(&flags)?;

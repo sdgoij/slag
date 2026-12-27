@@ -3745,6 +3745,27 @@ impl Agent {
             .map(|state| (std::rc::Rc::clone(&state.compiled), state.flags))
     }
 
+    /// The flags of a RegExp instance, when `id` is one — a `Copy` record, so
+    /// the flag getters never pay the [`Self::regexp_state`] clone.
+    pub fn regexp_flags(&self, id: u64) -> Option<regexp::Flags> {
+        self.roots
+            .regexp_data
+            .borrow()
+            .get(&id)
+            .map(|state| state.flags)
+    }
+
+    /// The source text of a RegExp instance, when `id` is one — the source
+    /// getter needs only this, not the whole [`Self::regexp_state`] clone
+    /// (which copies the heap-allocated flag text).
+    pub fn regexp_source(&self, id: u64) -> Option<JsString> {
+        self.roots
+            .regexp_data
+            .borrow()
+            .get(&id)
+            .map(|state| state.source.clone())
+    }
+
     pub(crate) fn register_regexp(&self, id: u64, state: crate::builtins::regexp::RegExpState) {
         self.roots.regexp_data.borrow_mut().insert(id, state);
     }

@@ -17,7 +17,7 @@ use crux::string::{JsString, append_units};
 use crux::value::{Value, ValueKind, is_callable, is_constructor};
 
 use crate::agent::Agent;
-use crate::context::{as_object, get_property, get_property_key};
+use crate::context::{as_object, get_property_key};
 use crate::realm::Realm;
 
 const REGEXP: &str = "%RegExp%";
@@ -80,32 +80,19 @@ fn placeholder(name: &'static str) -> NativeFn {
     })
 }
 
-/// The RegExp state of an instance; TypeError otherwise.
-fn regexp_state(agent: &Agent, value: &Value) -> Result<RegExpState, JsError> {
-    match value.kind() {
-        ValueKind::Object(obj) => match agent.regexp_state(obj.id()) {
-            Some(state) => Ok(state),
-            None => Err(JsError::new(
-                ErrorKind::TypeError,
-                "Method called on an incompatible receiver".into(),
-            )),
-        },
-        _ => Err(JsError::new(
-            ErrorKind::TypeError,
-            "Method called on an incompatible receiver".into(),
-        )),
-    }
+/// The TypeError a flag/source getter raises on a receiver with no
+/// [[OriginalFlags]] slot.
+fn incompatible_receiver_error() -> JsError {
+    JsError::new(
+        ErrorKind::TypeError,
+        "Method called on an incompatible receiver".into(),
+    )
 }
 
 /// spec 22.2.4.2 RegExpAlloc: OrdinaryCreateFromConstructor with the four
 /// internal slots, plus the `lastIndex` own data property.
 fn regexp_alloc(agent: &mut Agent, new_target: &Value) -> Result<Handle<JsObject>, JsError> {
-    let proto = get_property(
-        agent,
-        new_target,
-        &JsString::from_utf8("prototype"),
-        *new_target,
-    )?;
+    let proto = get_property_key(agent, new_target, &prototype_key(), *new_target)?;
     let proto = match as_object(&proto) {
         Some(object) => object,
         None => {
@@ -128,8 +115,8 @@ fn regexp_alloc(agent: &mut Agent, new_target: &Value) -> Result<Handle<JsObject
     // the object is a Rust local across an allocating call.
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(object);
-    object.define_property(
-        &JsString::from_utf8("lastIndex"),
+    object.define_property_key(
+        &last_index_key(),
         &PropertyDescriptor {
             value: Some(Value::Number(0.0)),
             writable: Some(true),
@@ -174,7 +161,7 @@ pub fn regexp_initialize(
             constructor,
         },
     );
-    object.set(&JsString::from_utf8("lastIndex"), Value::Number(0.0), true)?;
+    set_last_index(object, 0.0)?;
     Ok(Value::Object(*object))
 }
 
@@ -193,10 +180,10 @@ fn regexp_construct(
     if !is_construct && pattern_is_regexp && matches!(flags.kind(), ValueKind::Undefined) {
         // RegExp(regexp) as a call: the active function is %RegExp%; return
         // the same object when its constructor matches.
-        let pattern_ctor = get_property(
+        let pattern_ctor = get_property_key(
             agent,
             &pattern_or_regexp,
-            &JsString::from_utf8("constructor"),
+            &constructor_key(),
             pattern_or_regexp,
         )?;
         let active = realm.intrinsics.get(REGEXP).unwrap_or(Value::Undefined);
@@ -225,19 +212,9 @@ fn regexp_construct(
         };
         (source, flags_value)
     } else if pattern_is_regexp {
-        let source = get_property(
-            agent,
-            &pattern_or_regexp,
-            &JsString::from_utf8("source"),
-            pattern_or_regexp,
-        )?;
+        let source = get_property_key(agent, &pattern_or_regexp, &source_key(), pattern_or_regexp)?;
         let flags_value = if matches!(flags.kind(), ValueKind::Undefined) {
-            get_property(
-                agent,
-                &pattern_or_regexp,
-                &JsString::from_utf8("flags"),
-                pattern_or_regexp,
-            )?
+            get_property_key(agent, &pattern_or_regexp, &flags_key(), pattern_or_regexp)?
         } else {
             flags
         };
@@ -385,25 +362,10 @@ pub fn compile(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
     Ok(*this)
 }
 
-/// The `this` of a RegExp method: its object and its state, or the TypeError
-/// a non-RegExp receiver gets. Both lookups are the brand check.
-fn regexp_receiver(
-    agent: &Agent,
-    regexp: &Value,
-) -> Result<(Handle<JsObject>, RegExpState), JsError> {
-    let ValueKind::Object(obj) = regexp.kind() else {
-        return Err(regexp_receiver_error());
-    };
-    let Some(state) = agent.regexp_state(obj.id()) else {
-        return Err(regexp_receiver_error());
-    };
-    Ok((obj, state))
-}
-
 /// The receiver and the two fields a match needs, without the `RegExpState`
-/// clone `regexp_receiver` performs (which copies the source string and its
-/// heap-allocated flag text on every call). `test` builds no result array, so
-/// it never needs either.
+/// clone (`regexp_state` copies the source string and its heap-allocated
+/// flag text on every call). Both the brand check and the fields come from one
+/// table lookup; `test` builds no result array, so it never needs either.
 fn regexp_match_parts(
     agent: &Agent,
     regexp: &Value,
@@ -423,13 +385,48 @@ fn last_index_key() -> PropertyKey {
     PropertyKey::String(crux::string::last_index_atom())
 }
 
-/// The same name as a `JsString`, for the general paths that take one (the
-/// text comes from the intern table's memo, so it is a handle clone).
-fn key_string(key: &PropertyKey) -> JsString {
-    match key {
-        PropertyKey::String(atom) => crux::lookup(*atom),
-        _ => unreachable!("the regexp protocol only uses the lastIndex name"),
-    }
+/// The interned `exec` key: RegExpExec reads `Get(R, "exec")` on every call.
+fn exec_key() -> PropertyKey {
+    PropertyKey::String(crux::string::exec_atom())
+}
+
+/// The interned `length` key: `@@replace`/`@@split` read LengthOfArrayLike on
+/// every match result.
+fn length_key() -> PropertyKey {
+    PropertyKey::String(crux::string::length_atom())
+}
+
+/// An interned property key for a fixed builtin name, resolved once per process
+/// (the interner id is stable). The RegExp protocol touches these names on
+/// every match; encoding the text and interning it per access is fixed cost in
+/// the hottest builtin loop.
+macro_rules! cached_key {
+    ($name:ident, $text:literal) => {
+        fn $name() -> PropertyKey {
+            use std::sync::OnceLock;
+            static ATOM: OnceLock<crux::AtomId> = OnceLock::new();
+            PropertyKey::String(*ATOM.get_or_init(|| crux::string::intern_utf8($text)))
+        }
+    };
+}
+
+cached_key!(constructor_key, "constructor");
+cached_key!(prototype_key, "prototype");
+cached_key!(source_key, "source");
+cached_key!(match_index_key, "index");
+cached_key!(groups_key, "groups");
+cached_key!(indices_key, "indices");
+cached_key!(input_key, "input");
+cached_key!(value_key, "value");
+cached_key!(done_key, "done");
+
+/// The interned `flags` key: `@@replace`/`@@split`/`@@match` read
+/// `Get(rx, "flags")` on every call (and `String.prototype.replaceAll`/
+/// `matchAll` read it too).
+pub(crate) fn flags_key() -> PropertyKey {
+    use std::sync::OnceLock;
+    static ATOM: OnceLock<crux::AtomId> = OnceLock::new();
+    PropertyKey::String(*ATOM.get_or_init(|| crux::string::intern_utf8("flags")))
 }
 
 /// The value of `obj`'s OWN `lastIndex` when it is a data property. A data own
@@ -480,22 +477,25 @@ fn regexp_builtin_exec(
     regexp: &Value,
     string: &JsString,
 ) -> Result<Option<Value>, JsError> {
-    let (obj, state) = regexp_receiver(agent, regexp)?;
+    let (obj, compiled, flags) = regexp_match_parts(agent, regexp)?;
     // spec step 4 first: ToLength(Get(R, "lastIndex")). A `valueOf` may call
     // `compile()`, so the pattern and flags are re-read afterwards — the exec
     // must run the NEW program (`match-local-tolength-recompilation`). Only
-    // when that read CAN have run user code must the state be re-cloned; an
+    // when that read CAN have run user code must the program be re-fetched; an
     // own data property holding a primitive cannot recompile.
     let (last_index, user_code) = read_last_index(agent, regexp, &obj)?;
-    let state = if user_code {
-        regexp_receiver(agent, regexp)?.1
+    let (compiled, flags) = if user_code {
+        let (_, compiled, flags) = regexp_match_parts(agent, regexp)?;
+        (compiled, flags)
     } else {
-        state
+        (compiled, flags)
     };
-    match regexp_builtin_match(&obj, last_index, &state.compiled, state.flags, string)? {
+    match regexp_builtin_match(&obj, last_index, &compiled, flags, string)? {
         Some(matched) => {
-            update_legacy_statics(agent, string, &state, &matched)?;
-            Ok(Some(regexp_match_array(agent, string, &state, &matched)?))
+            update_legacy_statics(agent, string, &compiled, &matched)?;
+            Ok(Some(regexp_match_array(
+                agent, string, &compiled, flags, &matched,
+            )?))
         }
         None => Ok(None),
     }
@@ -509,7 +509,7 @@ fn regexp_builtin_exec(
 fn update_legacy_statics(
     agent: &mut Agent,
     string: &JsString,
-    state: &RegExpState,
+    compiled: &regexp::Regex,
     matched: &MatchSpans,
 ) -> Result<(), JsError> {
     let (start, end) = matched
@@ -537,10 +537,10 @@ fn update_legacy_statics(
     roots.root_value(input);
     let last_match = Value::String(Handle::new(capture(0)));
     roots.root_value(last_match);
-    let last_paren = Value::String(Handle::new(if state.compiled.capturing_groups == 0 {
+    let last_paren = Value::String(Handle::new(if compiled.capturing_groups == 0 {
         JsString::from_utf8("")
     } else {
-        capture(state.compiled.capturing_groups)
+        capture(compiled.capturing_groups)
     }));
     roots.root_value(last_paren);
     let left_context = Value::String(Handle::new(substring(string, 0, start)));
@@ -591,10 +591,7 @@ fn read_last_index(
         ),
         // No own data property: the read may resolve a getter further up the
         // chain, so take the exact [[Get]].
-        None => (
-            get_property(agent, regexp, &key_string(&key), *regexp)?,
-            true,
-        ),
+        None => (get_property_key(agent, regexp, &key, *regexp)?, true),
     };
     Ok((to_length(to_number(&value)?) as usize, user_code))
 }
@@ -697,52 +694,47 @@ fn regexp_exec_protocol<M>(
 fn regexp_match_array(
     agent: &mut Agent,
     string: &JsString,
-    state: &RegExpState,
+    compiled: &regexp::Regex,
+    flags: regexp::Flags,
     matched: &MatchSpans,
 ) -> Result<Value, JsError> {
     let result = &matched.captures;
     let last_index = matched.index;
-    let has_indices = state.flags.d;
-    let capturing_groups = state.compiled.capturing_groups;
+    let has_indices = flags.d;
+    let capturing_groups = compiled.capturing_groups;
     let array = crate::builtins::array::array_create(agent, (capturing_groups + 1) as f64)?;
     // The result array and the nested groups/indices objects are Rust locals
     // across every property define below, each of which allocates.
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(array);
-    array.create_data_property(
-        &JsString::from_utf8("index"),
-        Value::Number(last_index as f64),
-    )?;
-    array.create_data_property(
-        &JsString::from_utf8("input"),
-        Value::String(Handle::new(string.clone())),
-    )?;
+    array.create_data_property_key(&match_index_key(), Value::Number(last_index as f64))?;
+    array.create_data_property_key(&input_key(), Value::String(Handle::new(string.clone())))?;
     // The `groups` object (only when the pattern has any GroupName). Keys
     // appear in source order; a duplicate name reports the last of its
     // groups that matched.
-    let groups = if state.compiled.has_group_names {
+    let groups = if compiled.has_group_names {
         let groups_obj = JsObject::ordinary_object_create(None);
         roots.root_box(groups_obj);
         let named = groups_obj;
-        for name in &state.compiled.named_group_order {
-            let value = match last_named_span(&state.compiled, result, name) {
+        for name in &compiled.named_group_order {
+            let value = match last_named_span(compiled, result, name) {
                 Some((s, e)) => Value::String(Handle::new(substring(string, s, e))),
                 None => Value::Undefined,
             };
-            named.create_data_property(&JsString::from_utf16(&to_utf16(name)), value)?;
+            named.create_data_property_key(&PropertyKey::from_utf16(&to_utf16(name)), value)?;
         }
         Value::Object(groups_obj)
     } else {
         Value::Undefined
     };
-    array.create_data_property(&JsString::from_utf8("groups"), groups)?;
+    array.create_data_property_key(&groups_key(), groups)?;
     // Group 0 and each capture.
     for (i, capture) in result.iter().enumerate() {
         let value = match capture {
             Some((s, e)) => Value::String(Handle::new(substring(string, *s, *e))),
             None => Value::Undefined,
         };
-        array.create_data_property(&JsString::from_utf8(&i.to_string()), value)?;
+        array.create_data_property_index(i as u64, value)?;
     }
     // `d` flag: the indices array with named groups (spec MakeIndicesArray).
     if has_indices {
@@ -755,42 +747,42 @@ fn regexp_match_array(
                 None => Value::Undefined,
             };
             roots.root_value(pair);
-            indices_obj.create_data_property(&JsString::from_utf8(&i.to_string()), pair)?;
+            indices_obj.create_data_property_index(i as u64, pair)?;
         }
-        let groups_indices = if state.compiled.has_group_names {
+        let groups_indices = if compiled.has_group_names {
             let groups_indices = JsObject::ordinary_object_create(None);
             roots.root_box(groups_indices);
-            for name in &state.compiled.named_group_order {
-                let pair = match last_named_span(&state.compiled, result, name) {
+            for name in &compiled.named_group_order {
+                let pair = match last_named_span(compiled, result, name) {
                     Some((s, e)) => pair_array(agent, s, e)?,
                     None => Value::Undefined,
                 };
                 roots.root_value(pair);
                 groups_indices
-                    .create_data_property(&JsString::from_utf16(&to_utf16(name)), pair)?;
+                    .create_data_property_key(&PropertyKey::from_utf16(&to_utf16(name)), pair)?;
             }
             Value::Object(groups_indices)
         } else {
             Value::Undefined
         };
-        indices_obj.create_data_property(&JsString::from_utf8("groups"), groups_indices)?;
-        array.create_data_property(&JsString::from_utf8("indices"), Value::Object(indices_obj))?;
+        indices_obj.create_data_property_key(&groups_key(), groups_indices)?;
+        array.create_data_property_key(&indices_key(), Value::Object(indices_obj))?;
     }
     Ok(Value::Object(array))
 }
 
 fn pair_array(agent: &mut Agent, start: usize, end: usize) -> Result<Value, JsError> {
     let pair = crate::builtins::array::array_create(agent, 2.0)?;
-    pair.create_data_property(
-        &JsString::from_utf8("0"),
+    pair.create_data_property_index(
+        0,
         Value::Number(if start == usize::MAX {
             f64::NAN
         } else {
             start as f64
         }),
     )?;
-    pair.create_data_property(
-        &JsString::from_utf8("1"),
+    pair.create_data_property_index(
+        1,
         Value::Number(if end == usize::MAX {
             f64::NAN
         } else {
@@ -928,9 +920,9 @@ fn to_string_method(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<
     }
     // spec 22.2.5.10 steps 3-4: ToString(Get(R, "source")) runs to
     // completion before Get(R, "flags") — a proxy observes the order.
-    let source = get_property(agent, this, &JsString::from_utf8("source"), *this)?;
+    let source = get_property_key(agent, this, &source_key(), *this)?;
     let source_text = crate::context::to_string(agent, &source)?;
-    let flags = get_property(agent, this, &JsString::from_utf8("flags"), *this)?;
+    let flags = get_property_key(agent, this, &flags_key(), *this)?;
     let flags_text = crate::context::to_string(agent, &flags)?;
     let mut units = Vec::with_capacity(source_text.len() + flags_text.len() + 2);
     units.push(b'/' as u16);
@@ -997,6 +989,25 @@ fn escape_source(source: &JsString) -> Vec<u16> {
 
 /// The flag getters (spec 22.2.5.3-22.2.5.9, 22.2.5.14-15).
 fn get_flag(agent: &mut Agent, this: &Value, name: &str) -> Result<Value, JsError> {
+    // Fast path: a RegExp instance's flags are a Copy record, so the accessor
+    // needs neither the full `RegExpState` clone (whose `flags_text` String is
+    // a heap allocation) nor the %RegExp.prototype% identity check.
+    if let ValueKind::Object(obj) = this.kind()
+        && let Some(flags) = agent.regexp_flags(obj.id())
+    {
+        let value = match name {
+            "global" => flags.g,
+            "dotAll" => flags.s,
+            "hasIndices" => flags.d,
+            "ignoreCase" => flags.i,
+            "multiline" => flags.m,
+            "sticky" => flags.y,
+            "unicode" => flags.u,
+            "unicodeSets" => flags.v,
+            _ => return Ok(Value::Undefined),
+        };
+        return Ok(Value::Boolean(value));
+    }
     // spec: a receiver that is %RegExp.prototype% itself (no [[OriginalFlags]]
     // slot) returns undefined; any other object without the slot throws.
     if agent
@@ -1007,19 +1018,27 @@ fn get_flag(agent: &mut Agent, this: &Value, name: &str) -> Result<Value, JsErro
     {
         return Ok(Value::Undefined);
     }
-    let state = regexp_state(agent, this)?;
-    let value = match name {
-        "global" => state.flags.g,
-        "dotAll" => state.flags.s,
-        "hasIndices" => state.flags.d,
-        "ignoreCase" => state.flags.i,
-        "multiline" => state.flags.m,
-        "sticky" => state.flags.y,
-        "unicode" => state.flags.u,
-        "unicodeSets" => state.flags.v,
-        _ => return Ok(Value::Undefined),
-    };
-    Ok(Value::Boolean(value))
+    Err(incompatible_receiver_error())
+}
+
+/// The eight flag properties in spec 22.2.5.14 order paired with the letter
+/// each contributes to the `flags` string; interned once per process.
+fn flag_entries() -> &'static [(char, crux::AtomId)] {
+    use std::sync::OnceLock;
+    static ENTRIES: OnceLock<[(char, crux::AtomId); 8]> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        [
+            ('d', "hasIndices"),
+            ('g', "global"),
+            ('i', "ignoreCase"),
+            ('m', "multiline"),
+            ('s', "dotAll"),
+            ('u', "unicode"),
+            ('v', "unicodeSets"),
+            ('y', "sticky"),
+        ]
+        .map(|(flag, name)| (flag, crux::string::intern_utf8(name)))
+    })
 }
 
 /// spec 22.2.5.14 RegExp.prototype.flags.
@@ -1035,17 +1054,8 @@ fn get_flags(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
         ));
     }
     let mut text = String::new();
-    for (flag, name) in [
-        ('d', "hasIndices"),
-        ('g', "global"),
-        ('i', "ignoreCase"),
-        ('m', "multiline"),
-        ('s', "dotAll"),
-        ('u', "unicode"),
-        ('v', "unicodeSets"),
-        ('y', "sticky"),
-    ] {
-        let value = match get_property(agent, this, &JsString::from_utf8(name), *this) {
+    for &(flag, atom) in flag_entries() {
+        let value = match get_property_key(agent, this, &PropertyKey::String(atom), *this) {
             Ok(value) => value,
             // The built-in flag accessors reject receivers without
             // [[RegExpMatcher]]; %RegExp.prototype% and similar objects
@@ -1067,6 +1077,14 @@ fn get_flags(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
 
 /// spec 22.2.5.13 RegExp.prototype.source.
 fn get_source(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
+    // Fast path: an instance's source is all the getter needs; the full state
+    // clone would copy `flags_text` too.
+    if let ValueKind::Object(obj) = this.kind()
+        && let Some(source) = agent.regexp_source(obj.id())
+    {
+        let text = escape_source(&source);
+        return Ok(Value::String(Handle::new(JsString::from_utf16(&text))));
+    }
     // spec: %RegExp.prototype% itself reports "(?:)".
     if agent
         .current_realm()
@@ -1076,9 +1094,7 @@ fn get_source(agent: &mut Agent, this: &Value) -> Result<Value, JsError> {
     {
         return Ok(Value::String(Handle::new(JsString::from_utf8("(?:)"))));
     }
-    let state = regexp_state(agent, this)?;
-    let text = escape_source(&state.source);
-    Ok(Value::String(Handle::new(JsString::from_utf16(&text))))
+    Err(incompatible_receiver_error())
 }
 
 /// spec 22.2.7.1 RegExp.prototype[@@match](string).
@@ -1094,7 +1110,7 @@ fn symbol_match(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     // spec 22.2.7.4 steps 3-5: the flags come from Get(rx, "flags") (whose
     // accessor composes global/unicode/etc.); a non-global result returns
     // RegExpExec directly.
-    let flags_value = get_property(agent, this, &JsString::from_utf8("flags"), *this)?;
+    let flags_value = get_property_key(agent, this, &flags_key(), *this)?;
     let flags = crate::context::to_string(agent, &flags_value)?;
     let global = flags.as_slice().contains(&(b'g' as u16));
     if !global {
@@ -1106,7 +1122,7 @@ fn symbol_match(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     let full_unicode =
         flags.as_slice().contains(&(b'u' as u16)) || flags.as_slice().contains(&(b'v' as u16));
     let this_obj = as_object(this).unwrap();
-    this_obj.set(&JsString::from_utf8("lastIndex"), Value::Number(0.0), true)?;
+    set_last_index(&this_obj, 0.0)?;
     // The freshly-boxed match strings accumulate in a local Vec while the
     // next `regexp_exec`/`Handle::new` allocates.
     let mut roots = crux::heap::RootScope::new();
@@ -1116,24 +1132,21 @@ fn symbol_match(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
             None => break,
             Some(array) => {
                 roots.root_value(array);
-                let matched_value = get_property(agent, &array, &JsString::from_utf8("0"), array)?;
+                let matched_value =
+                    get_property_key(agent, &array, &PropertyKey::from_index(0), array)?;
                 let matched = crate::context::to_string(agent, &matched_value)?;
                 let value = Value::String(Handle::new(matched.clone()));
                 roots.root_value(value);
                 result.push(value);
                 if matched.is_empty() {
-                    let this_index = to_length(to_number(&get_property(
+                    let this_index = to_length(to_number(&get_property_key(
                         agent,
                         this,
-                        &JsString::from_utf8("lastIndex"),
+                        &last_index_key(),
                         *this,
                     )?)?) as usize;
                     let next_index = simple_advance(&string, this_index, full_unicode);
-                    this_obj.set(
-                        &JsString::from_utf8("lastIndex"),
-                        Value::Number(next_index as f64),
-                        true,
-                    )?;
+                    set_last_index(&this_obj, next_index as f64)?;
                 }
             }
         }
@@ -1143,7 +1156,7 @@ fn symbol_match(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
     }
     let array = crate::builtins::array::array_create(agent, result.len() as f64)?;
     for (i, value) in result.into_iter().enumerate() {
-        array.create_data_property(&JsString::from_utf8(&i.to_string()), value)?;
+        array.create_data_property_index(i as u64, value)?;
     }
     Ok(Value::Object(array))
 }
@@ -1168,7 +1181,7 @@ fn symbol_match_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
         .get(REGEXP)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?;
     let ctor = species_constructor(agent, this, default_ctor)?;
-    let flags_value = get_property(agent, this, &JsString::from_utf8("flags"), *this)?;
+    let flags_value = get_property_key(agent, this, &flags_key(), *this)?;
     let flags = crate::context::to_string(agent, &flags_value)?;
     let global = flags.as_slice().contains(&(b'g' as u16));
     let full_unicode =
@@ -1189,15 +1202,11 @@ fn symbol_match_all(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<V
     // propagates from matchAll itself) and cached onto the matcher, so later
     // writes to the original regexp's lastIndex do not move the iterator
     // (`this-lastindex-cached.js`).
-    let last_index = get_property(agent, this, &JsString::from_utf8("lastIndex"), *this)?;
+    let last_index = get_property_key(agent, this, &last_index_key(), *this)?;
     let last_index = to_length(to_number(&last_index)?);
-    as_object(&matcher)
-        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "matcher is not an object".into()))?
-        .set(
-            &JsString::from_utf8("lastIndex"),
-            Value::Number(last_index as f64),
-            true,
-        )?;
+    let matcher_obj = as_object(&matcher)
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "matcher is not an object".into()))?;
+    set_last_index(&matcher_obj, last_index as f64)?;
     let proto = realm
         .intrinsics
         .get(STRING_ITERATOR)
@@ -1222,20 +1231,22 @@ fn symbol_search(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Valu
         crate::context::to_string(agent, &args.first().cloned().unwrap_or(Value::Undefined))?;
     // spec 22.2.7.4: preserve and restore lastIndex around the exec; the
     // restore is skipped when the exec itself throws (match-err fixtures).
-    let previous = get_property(agent, this, &JsString::from_utf8("lastIndex"), *this)?;
+    let previous = get_property_key(agent, this, &last_index_key(), *this)?;
     let this_obj = as_object(this).unwrap();
     if !crux::ops::same_value(&previous, &Value::Number(0.0)) {
-        this_obj.set(&JsString::from_utf8("lastIndex"), Value::Number(0.0), true)?;
+        set_last_index(&this_obj, 0.0)?;
     }
     let result = regexp_exec(agent, this, &string)?;
-    let current = get_property(agent, this, &JsString::from_utf8("lastIndex"), *this)?;
+    let current = get_property_key(agent, this, &last_index_key(), *this)?;
     if !crux::ops::same_value(&current, &previous) {
-        this_obj.set(&JsString::from_utf8("lastIndex"), previous, true)?;
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(previous);
+        this_obj.set_key(&last_index_key(), previous, true)?;
     }
     match result {
         None => Ok(Value::Number(-1.0)),
         Some(array) => {
-            let index = get_property(agent, &array, &JsString::from_utf8("index"), array)?;
+            let index = get_property_key(agent, &array, &match_index_key(), array)?;
             Ok(Value::Number(to_integer_or_infinity(to_number(&index)?)))
         }
     }
@@ -1263,7 +1274,7 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         .get(REGEXP)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "%RegExp% is not defined".into()))?;
     let ctor = species_constructor(agent, this, default_ctor)?;
-    let flags_value = get_property(agent, this, &JsString::from_utf8("flags"), *this)?;
+    let flags_value = get_property_key(agent, this, &flags_key(), *this)?;
     let flags = crate::context::to_string(agent, &flags_value)?;
     let unicode_matching =
         flags.as_slice().contains(&(b'u' as u16)) || flags.as_slice().contains(&(b'v' as u16));
@@ -1302,40 +1313,34 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
         }
         return array_from_values(agent, &[Value::String(Handle::new(string))]);
     }
-    let splitter_state = regexp_state(agent, &splitter).ok();
+    let splitter_compiled = regexp_match_parts(agent, &splitter)
+        .ok()
+        .map(|(_, compiled, _)| compiled);
     let mut last_match_end = 0usize;
     let mut search_index = last_match_end;
     while search_index < size {
         if let Some(splitter_obj) = as_object(&splitter) {
-            splitter_obj.set(
-                &JsString::from_utf8("lastIndex"),
-                Value::Number(search_index as f64),
-                true,
-            )?;
+            set_last_index(&splitter_obj, search_index as f64)?;
         }
         match regexp_exec(agent, &splitter, &string)? {
             None => {
-                search_index = match &splitter_state {
-                    Some(state) => state
-                        .compiled
-                        .advance_string_index(string.as_slice(), search_index),
+                search_index = match &splitter_compiled {
+                    Some(compiled) => {
+                        compiled.advance_string_index(string.as_slice(), search_index)
+                    }
                     None => simple_advance(&string, search_index, unicode_matching),
                 };
             }
             Some(match_result) => {
                 roots.root_value(match_result);
-                let match_end_value = get_property(
-                    agent,
-                    &splitter,
-                    &JsString::from_utf8("lastIndex"),
-                    splitter,
-                )?;
+                let match_end_value =
+                    get_property_key(agent, &splitter, &last_index_key(), splitter)?;
                 let match_end = (to_length(to_number(&match_end_value)?) as usize).min(size);
                 if match_end == last_match_end {
-                    search_index = match &splitter_state {
-                        Some(state) => state
-                            .compiled
-                            .advance_string_index(string.as_slice(), search_index),
+                    search_index = match &splitter_compiled {
+                        Some(compiled) => {
+                            compiled.advance_string_index(string.as_slice(), search_index)
+                        }
                         None => simple_advance(&string, search_index, unicode_matching),
                     };
                 } else {
@@ -1350,10 +1355,10 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
                     let result_length = array_length(agent, &match_result)?;
                     let captures_count = result_length.saturating_sub(1);
                     for i in 1..=captures_count {
-                        let capture = get_property(
+                        let capture = get_property_key(
                             agent,
                             &match_result,
-                            &JsString::from_utf8(&i.to_string()),
+                            &PropertyKey::from_index(i as u64),
                             match_result,
                         )?;
                         roots.root_value(capture);
@@ -1377,22 +1382,28 @@ fn symbol_split(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value
 /// RegExpExec (spec 22.2.6.2.1): call the `exec` method when present, else
 /// RegExpBuiltinExec.
 fn regexp_exec(agent: &mut Agent, rx: &Value, string: &JsString) -> Result<Option<Value>, JsError> {
-    let exec = get_property(agent, rx, &JsString::from_utf8("exec"), *rx)?;
+    let exec = get_property_key(agent, rx, &exec_key(), *rx)?;
     if is_callable(&exec) {
-        let result = crate::function::call(
-            agent,
-            &exec,
-            *rx,
-            &[Value::String(Handle::new(string.clone()))],
-        )?;
-        return match result.kind() {
-            ValueKind::Null => Ok(None),
-            ValueKind::Object(_) | ValueKind::Function(_) => Ok(Some(result)),
-            _ => Err(JsError::new(
-                ErrorKind::TypeError,
-                "RegExp exec must return an object or null".into(),
-            )),
-        };
+        // The builtin exec's only work is RegExpBuiltinExec (the string is
+        // already coerced in every caller), so call it directly instead of
+        // going through the call funnel and rebuilding the argument string.
+        let builtin_exec = agent.current_realm()?.intrinsics.regexp_exec();
+        if !builtin_exec.is_some_and(|intrinsic| crux::ops::same_value(&intrinsic, &exec)) {
+            let result = crate::function::call(
+                agent,
+                &exec,
+                *rx,
+                &[Value::String(Handle::new(string.clone()))],
+            )?;
+            return match result.kind() {
+                ValueKind::Null => Ok(None),
+                ValueKind::Object(_) | ValueKind::Function(_) => Ok(Some(result)),
+                _ => Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "RegExp exec must return an object or null".into(),
+                )),
+            };
+        }
     }
     regexp_builtin_exec(agent, rx, string)
 }
@@ -1405,12 +1416,7 @@ fn species_constructor(
     exemplar: &Value,
     default_ctor: Value,
 ) -> Result<Value, JsError> {
-    let ctor = get_property(
-        agent,
-        exemplar,
-        &JsString::from_utf8("constructor"),
-        *exemplar,
-    )?;
+    let ctor = get_property_key(agent, exemplar, &constructor_key(), *exemplar)?;
     if matches!(ctor.kind(), ValueKind::Undefined) {
         return Ok(default_ctor);
     }
@@ -1486,7 +1492,7 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     };
     // spec 22.2.7.3 steps 6-11: the flags come from Get(rx, "flags"); a
     // global rx is reset to lastIndex 0 before the exec loop.
-    let flags_value = get_property(agent, this, &JsString::from_utf8("flags"), *this)?;
+    let flags_value = get_property_key(agent, this, &flags_key(), *this)?;
     let flags = crate::context::to_string(agent, &flags_value)?;
     let global = flags.as_slice().contains(&(b'g' as u16));
     let full_unicode =
@@ -1494,7 +1500,7 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     let string_length = string.len();
     if global {
         let obj = as_object(this).unwrap();
-        obj.set(&JsString::from_utf8("lastIndex"), Value::Number(0.0), true)?;
+        set_last_index(&obj, 0.0)?;
     }
     // spec 22.2.7.3 steps 10-16: collect every match first, then apply the
     // replacements. A replacer (or an accessor) that mutates `lastIndex` or
@@ -1506,22 +1512,19 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
     while let Some(result) = regexp_exec(agent, this, &string)? {
         roots.root_value(result);
         if global {
-            let matched_value = get_property(agent, &result, &JsString::from_utf8("0"), result)?;
+            let matched_value =
+                get_property_key(agent, &result, &PropertyKey::from_index(0), result)?;
             let matched = crate::context::to_string(agent, &matched_value)?;
             if matched.is_empty() {
-                let this_index = to_length(to_number(&get_property(
+                let this_index = to_length(to_number(&get_property_key(
                     agent,
                     this,
-                    &JsString::from_utf8("lastIndex"),
+                    &last_index_key(),
                     *this,
                 )?)?) as usize;
                 let next_index = simple_advance(&string, this_index, full_unicode);
                 let obj = as_object(this).unwrap();
-                obj.set(
-                    &JsString::from_utf8("lastIndex"),
-                    Value::Number(next_index as f64),
-                    true,
-                )?;
+                set_last_index(&obj, next_index as f64)?;
             }
         }
         results.push(result);
@@ -1537,13 +1540,13 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
         // this order on an accessor-bearing result).
         let result_length = array_length(agent, &result)?;
         let captures_count = result_length.saturating_sub(1);
-        let matched_value = get_property(agent, &result, &JsString::from_utf8("0"), result)?;
+        let matched_value = get_property_key(agent, &result, &PropertyKey::from_index(0), result)?;
         let matched = crate::context::to_string(agent, &matched_value)?;
         let match_length = matched.len();
-        let position_value = to_number(&get_property(
+        let position_value = to_number(&get_property_key(
             agent,
             &result,
-            &JsString::from_utf8("index"),
+            &match_index_key(),
             result,
         )?)?;
         let position = to_integer_or_infinity(position_value);
@@ -1557,11 +1560,11 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
         let mut captures: Vec<Value> = Vec::new();
         for i in 1..=captures_count {
             let capture =
-                get_property(agent, &result, &JsString::from_utf8(&i.to_string()), result)?;
+                get_property_key(agent, &result, &PropertyKey::from_index(i as u64), result)?;
             roots.root_value(capture);
             captures.push(capture);
         }
-        let named_captures = get_property(agent, &result, &JsString::from_utf8("groups"), result)?;
+        let named_captures = get_property_key(agent, &result, &groups_key(), result)?;
         roots.root_value(named_captures);
         let replacement_string = if functional {
             let mut replacer_args = vec![Value::String(Handle::new(matched.clone()))];
@@ -1606,7 +1609,7 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
 }
 
 fn array_length(agent: &mut Agent, value: &Value) -> Result<usize, JsError> {
-    let length = get_property(agent, value, &JsString::from_utf8("length"), *value)?;
+    let length = get_property_key(agent, value, &length_key(), *value)?;
     Ok(to_length(to_number(&length)?) as usize)
 }
 
@@ -1653,22 +1656,19 @@ fn string_iterator_next(
     match result {
         Some(array) => {
             if global {
-                let matched_value = get_property(agent, &array, &JsString::from_utf8("0"), array)?;
+                let matched_value =
+                    get_property_key(agent, &array, &PropertyKey::from_index(0), array)?;
                 let matched = crate::context::to_string(agent, &matched_value)?;
                 if matched.is_empty() {
-                    let this_index = to_length(to_number(&get_property(
+                    let this_index = to_length(to_number(&get_property_key(
                         agent,
                         &regexp,
-                        &JsString::from_utf8("lastIndex"),
+                        &last_index_key(),
                         regexp,
                     )?)?) as usize;
                     let next_index = simple_advance(&string, this_index, full_unicode);
                     if let Some(rx_obj) = as_object(&regexp) {
-                        rx_obj.set(
-                            &JsString::from_utf8("lastIndex"),
-                            Value::Number(next_index as f64),
-                            true,
-                        )?;
+                        set_last_index(&rx_obj, next_index as f64)?;
                     }
                 }
             }
@@ -1694,8 +1694,8 @@ fn iter_result(value: Value, done: bool) -> Result<Value, JsError> {
     roots.root_value(value);
     let object = JsObject::ordinary_object_create(None);
     roots.root_box(object);
-    object.create_data_property(&JsString::from_utf8("value"), value)?;
-    object.create_data_property(&JsString::from_utf8("done"), Value::Boolean(done))?;
+    object.create_data_property_key(&value_key(), value)?;
+    object.create_data_property_key(&done_key(), Value::Boolean(done))?;
     Ok(Value::Object(object))
 }
 
