@@ -856,25 +856,46 @@ pub fn get_property_key(
     }
     match base.kind() {
         ValueKind::Object(obj) => {
+            let plain = matches!(
+                obj.kind,
+                crux::object::ObjectKind::Ordinary | crux::object::ObjectKind::Array(_)
+            );
             // Fast path: an own data property on a plain object — nothing on
             // the prototype chain can fire, so skip the accessor scan and the
             // exotic dispatch. The receiver is only meaningful to accessors
             // and the arguments mapping, both excluded here.
-            if matches!(
-                obj.kind,
-                crux::object::ObjectKind::Ordinary | crux::object::ObjectKind::Array(_)
-            ) && let Some(property) = obj.get_own_property_key(key)?
-            {
-                match property.kind {
-                    crux::object::PropertyKind::Data { value, .. } => return Ok(value),
-                    // An own accessor is authoritative: nothing on the chain can
-                    // shadow it, so the getter runs without the
-                    // `find_ecma_accessor` walk (which would look the same
-                    // property up again). A missing or non-callable getter is
-                    // left to the general path below, which answers exactly.
-                    crux::object::PropertyKind::Accessor { get, .. } => {
-                        if !get.is_undefined() && crux::value::is_callable(&get) {
-                            return crate::function::call_callback(agent, &get, receiver, &[]);
+            if plain {
+                match obj.get_own_property_key(key)? {
+                    Some(property) => match property.kind {
+                        crux::object::PropertyKind::Data { value, .. } => return Ok(value),
+                        // An own accessor is authoritative: nothing on the chain can
+                        // shadow it, so the getter runs without the
+                        // `find_ecma_accessor` walk (which would look the same
+                        // property up again). A missing or non-callable getter is
+                        // left to the general path below, which answers exactly.
+                        crux::object::PropertyKind::Accessor { get, .. } => {
+                            if !get.is_undefined() && crux::value::is_callable(&get) {
+                                return crate::function::call_callback(agent, &get, receiver, &[]);
+                            }
+                        }
+                    },
+                    // Fast path: on an own miss, an immediate plain prototype
+                    // holding an own data property answers OrdinaryGet on its
+                    // own — the receiver is irrelevant, no accessor can fire,
+                    // and nothing further up the chain can shadow it. Covers
+                    // the common inherited-method read (e.g. `re.exec`) in one
+                    // walk instead of the accessor scan plus a second walk.
+                    None => {
+                        if let Some(proto) = obj.get_prototype_of()?
+                            && matches!(
+                                proto.kind,
+                                crux::object::ObjectKind::Ordinary
+                                    | crux::object::ObjectKind::Array(_)
+                            )
+                            && let Some(property) = proto.get_own_property_key(key)?
+                            && let crux::object::PropertyKind::Data { value, .. } = property.kind
+                        {
+                            return Ok(value);
                         }
                     }
                 }
@@ -1978,5 +1999,140 @@ mod tests {
                 .expect_err("a nullish base has no wrapper");
             assert_eq!(error.kind, ErrorKind::TypeError);
         }
+    }
+
+    /// An inherited data property on an ordinary prototype answers the read
+    /// directly, whatever receiver the caller passed: a data property never
+    /// consults the receiver (spec 10.1.8.3 step 3.a.i).
+    #[test]
+    fn an_inherited_data_property_read_returns_the_prototype_value() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let base = agent
+            .run_script(
+                "globalThis.inheritedProto = { inherited: 42 }; \
+                 Object.create(globalThis.inheritedProto)",
+            )
+            .unwrap();
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(base);
+        let receiver = agent.run_script("({ tag: 'receiver' })").unwrap();
+        roots.root_value(receiver);
+        let key = PropertyKey::from_utf8("inherited");
+        assert_eq!(
+            get_property_key(&mut agent, &base, &key, receiver).unwrap(),
+            Value::Number(42.0)
+        );
+        assert_eq!(
+            get_property_key(&mut agent, &base, &key, base).unwrap(),
+            Value::Number(42.0)
+        );
+    }
+
+    /// An Array prototype's own-property lookup answers both an element (the
+    /// dense buffer) and `length` (the exotic length cell), and the fast path
+    /// returns those data values unchanged.
+    #[test]
+    fn an_array_prototype_data_property_answers_an_own_miss() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let base = agent.run_script("Object.create([10, 20])").unwrap();
+        assert_eq!(direct_read(&mut agent, &base, "0"), Value::Number(10.0));
+        assert_eq!(direct_read(&mut agent, &base, "length"), Value::Number(2.0));
+    }
+
+    /// An own accessor without a getter still shadows an inherited data
+    /// property and answers `undefined`: the inherited fast path is reached
+    /// only when the own lookup returns `None`.
+    #[test]
+    fn an_own_accessor_without_a_getter_does_not_fall_through() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let base = agent
+            .run_script(
+                "const proto = { inherited: 42 }; \
+                 const base = Object.create(proto); \
+                 Object.defineProperty(base, 'inherited', { get: undefined }); \
+                 base",
+            )
+            .unwrap();
+        assert!(direct_read(&mut agent, &base, "inherited").is_undefined());
+    }
+
+    /// An accessor on the prototype still runs with the base as `this`: the
+    /// inherited fast path declines an accessor and the general path serves it.
+    #[test]
+    fn an_inherited_accessor_getter_still_sees_the_base_as_this() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let base = agent
+            .run_script(
+                "globalThis.base = Object.create({ \
+                   get inherited() { 'use strict'; return this === globalThis.base; } \
+                 }); \
+                 globalThis.base",
+            )
+            .unwrap();
+        assert_eq!(
+            direct_read(&mut agent, &base, "inherited"),
+            Value::Boolean(true)
+        );
+    }
+
+    /// A data property on the immediate prototype shadows a getter further up
+    /// the chain: the data value answers and the getter never runs.
+    #[test]
+    fn an_inherited_data_property_shadows_a_further_up_accessor() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let base = agent
+            .run_script(
+                "globalThis.triggered = false; \
+                 const grand = { get inherited() { globalThis.triggered = true; return 99; } }; \
+                 const proto = Object.create(grand); \
+                 Object.defineProperty(proto, 'inherited', { \
+                   value: 7, writable: true, enumerable: true, configurable: true \
+                 }); \
+                 globalThis.base = Object.create(proto); \
+                 globalThis.base",
+            )
+            .unwrap();
+        assert_eq!(
+            direct_read(&mut agent, &base, "inherited"),
+            Value::Number(7.0)
+        );
+        let triggered = agent.run_script("globalThis.triggered").unwrap();
+        assert_eq!(triggered, Value::Boolean(false));
+    }
+
+    /// A Proxy prototype is not a plain object: its `get` trap must still win
+    /// over the target's data property, so the fast path declines it and the
+    /// general chain dispatch runs the trap.
+    #[test]
+    fn a_proxy_prototype_get_trap_still_wins() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let base = agent
+            .run_script(
+                "globalThis.trap = false; \
+                 const target = { inherited: 7 }; \
+                 const proto = new Proxy(target, { \
+                   get(t, k, r) { \
+                     if (k === 'inherited') { globalThis.trap = true; return 11; } \
+                     return Reflect.get(t, k, r); \
+                   } \
+                 }); \
+                 globalThis.base = Object.create(proto); \
+                 globalThis.base",
+            )
+            .unwrap();
+        let key = PropertyKey::from_utf8("inherited");
+        let read = crux::function::with_agent(&mut agent as *mut Agent as *mut (), || {
+            get_property_key(&mut agent, &base, &key, base)
+        })
+        .unwrap();
+        assert_eq!(read, Value::Number(11.0));
+        let trapped = agent.run_script("globalThis.trap").unwrap();
+        assert_eq!(trapped, Value::Boolean(true));
     }
 }
