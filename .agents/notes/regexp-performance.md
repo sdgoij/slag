@@ -492,6 +492,26 @@ differential test already exists (`vm_agrees_with_the_ast_engine`).
 **Expected effect:** less maintenance risk; enables P4 for both engines in one
 place.
 
+**Landed 2026-12-26:** `engine::search_positions(re, input, start, attempt)`
+with `enum Attempt<R> { Match(R), Fail, Exhausted }` is now the single leftmost
+search driver. It dispatches to `search_positions_inner<R, const PREFIXED: bool>`
+so the common no-prefix instantiation keeps the prefilter-only shape (a plain
+`if let Some(prefix)` inside the unified loop regressed prefilter-heavy rows by
+9-25% in measurement); the body holds the P4 prefix jump (`find_prefix`; a miss
+ends the search and the callers' post-loop `matcher.exhausted()` check still
+runs), the one-unit `prefilter` skip with the `/u` AdvanceStringIndex rule, the
+`Exhausted` early stop, and the end-of-input break. The AST `search_loop` is a
+thin `#[inline]` adapter mapping `match_at` (`None` + exhausted → `Exhausted`);
+the VM's two loops (and the duplicate prefilter-only copies) are deleted, and
+`vm::search_run` calls `search_positions` for the scan-plan and general-VM
+lanes. Test `search_positions_drives_the_shared_search_loop` covers prefix
+hit/miss/late hit/short input, the `/u` surrogate prefilter skip, `Exhausted`,
+`start` past the end, and all-`Fail`. Interleaved A/B (P7 vs this, 5 rounds,
+auto/VM/AST) flat on the search rows: `/abc/` 100k -0.4%..+0.6%,
+alternation 100k -0.5%..+0.4%, `\p{L}+/u` -0.6%..+0.3%, `a+` 200k -0.1%..+0.4%,
+`wordrep_1m` -1.1%..-2.6%; the auto rows that changed were layout/bimodal
+noise on this host.
+
 ## 4. Measurement plan and acceptance
 
 - Harness: `cargo test -p regexp --release --test perf -- --ignored --nocapture`

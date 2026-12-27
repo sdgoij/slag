@@ -1551,66 +1551,57 @@ pub(crate) fn exec_end(re: &Regex, input: &[u16], start: usize) -> Option<usize>
     exec_end_checked(re, input, start).ok().flatten()
 }
 
-/// The leftmost-search loop (spec RegExpBuiltinExec's AdvanceStringIndex walk
-/// with the leading-char prefilter): the match start and end of the first
-/// position that matches.
+/// The outcome of one candidate-position attempt in [`search_positions`].
+pub(crate) enum Attempt<R> {
+    /// The attempt matched, yielding its result.
+    Match(R),
+    /// The position did not match; continue to the next candidate.
+    Fail,
+    /// The attempt exhausted its step budget; stop searching immediately.
+    Exhausted,
+}
+
+/// The shared leftmost-search driver (spec RegExpBuiltinExec's
+/// AdvanceStringIndex walk with the mandatory prefix and leading-char
+/// prefilter): calls `attempt` at each candidate position the spec's loop
+/// visits until one matches, or stops when an attempt reports
+/// [`Attempt::Exhausted`].
 #[inline]
-fn search_loop(
-    matcher: &mut Matcher<'_, '_>,
+pub(crate) fn search_positions<R>(
     re: &Regex,
     input: &[u16],
     start: usize,
-) -> Option<(usize, usize)> {
-    let Some(prefix) = re.prefix.as_deref() else {
-        return search_loop_prefilter(matcher, re, input, start);
-    };
+    attempt: impl FnMut(usize) -> Attempt<R>,
+) -> Option<(usize, R)> {
+    match re.prefix.as_deref() {
+        Some(prefix) => search_positions_inner::<R, true>(re, input, start, prefix, attempt),
+        None => search_positions_inner::<R, false>(re, input, start, &[], attempt),
+    }
+}
+
+/// `PREFIXED` is a compile-time flag so the common no-prefix loop keeps the
+/// prefilter-only shape (one branch per skipped position matters when
+/// scanning long inputs); both instantiations run the same loop body.
+#[inline]
+fn search_positions_inner<R, const PREFIXED: bool>(
+    re: &Regex,
+    input: &[u16],
+    start: usize,
+    prefix: &[u16],
+    mut attempt: impl FnMut(usize) -> Attempt<R>,
+) -> Option<(usize, R)> {
     let mut index = start;
     while index <= input.len() {
-        if index + prefix.len() <= input.len() {
+        if PREFIXED && index + prefix.len() <= input.len() {
             // Jump to the next occurrence of the mandatory prefix. Positions
-            // without it cannot match; the matcher still verifies the rest of
+            // without it cannot match; the caller still verifies the rest of
             // the pattern at the candidate. The prefix is all ASCII, so under
             // `/u` an occurrence can never start inside a surrogate pair, and
             // every candidate is a position the spec's loop would visit.
-            let Some(found) = find_prefix(input, index, prefix) else {
-                // The post-loop exhaustion check in `search_checked` /
-                // `search_end_checked` still runs on this early stop.
-                break;
-            };
-            index = found;
+            // A miss ends the search; the post-loop exhaustion check in
+            // `search_checked` / `search_end_checked` still runs on this stop.
+            index = find_prefix(input, index, prefix)?;
         } else if let Some(set) = &re.prefilter
-            && index < input.len()
-            && !ranges_contain(set, input[index] as u32)
-        {
-            index = re.advance_string_index(input, index);
-            continue;
-        }
-        if let Some(end) = matcher.match_at(index) {
-            return Some((index, end));
-        }
-        if matcher.exhausted() {
-            return None;
-        }
-        if index >= input.len() {
-            break;
-        }
-        index = re.advance_string_index(input, index);
-    }
-    None
-}
-
-/// The search loop for a pattern without a multi-unit literal prefix: only
-/// the leading-unit prefilter skips positions.
-#[inline]
-fn search_loop_prefilter(
-    matcher: &mut Matcher<'_, '_>,
-    re: &Regex,
-    input: &[u16],
-    start: usize,
-) -> Option<(usize, usize)> {
-    let mut index = start;
-    while index <= input.len() {
-        if let Some(set) = &re.prefilter
             && index < input.len()
             && !ranges_contain(set, input[index] as u32)
         {
@@ -1621,11 +1612,10 @@ fn search_loop_prefilter(
             index = re.advance_string_index(input, index);
             continue;
         }
-        if let Some(end) = matcher.match_at(index) {
-            return Some((index, end));
-        }
-        if matcher.exhausted() {
-            return None;
+        match attempt(index) {
+            Attempt::Match(result) => return Some((index, result)),
+            Attempt::Exhausted => return None,
+            Attempt::Fail => {}
         }
         if index >= input.len() {
             break;
@@ -1633,6 +1623,22 @@ fn search_loop_prefilter(
         index = re.advance_string_index(input, index);
     }
     None
+}
+
+/// The AST engine's search: the match start and end of the first position
+/// that matches, stopping early when the matcher exhausts its step budget.
+#[inline]
+fn search_loop(
+    matcher: &mut Matcher<'_, '_>,
+    re: &Regex,
+    input: &[u16],
+    start: usize,
+) -> Option<(usize, usize)> {
+    search_positions(re, input, start, |index| match matcher.match_at(index) {
+        Some(end) => Attempt::Match(end),
+        None if matcher.exhausted() => Attempt::Exhausted,
+        None => Attempt::Fail,
+    })
 }
 
 /// Leftmost search with a leading-char prefilter and a single capture buffer
@@ -2403,6 +2409,99 @@ mod tests {
         assert_eq!(find_prefix(&input, 7, &units("ab")), None);
         assert_eq!(find_prefix(&input, 0, &units("zz")), None);
         assert_eq!(find_prefix(&[], 0, &units("ab")), None);
+    }
+
+    #[test]
+    fn search_positions_drives_the_shared_search_loop() {
+        // Prefix present: the loop jumps straight to each occurrence.
+        let re = crate::compile(&units("abc"), flags("")).unwrap();
+        assert_eq!(re.prefix.as_deref(), Some(&units("abc")[..]));
+        let input = units("xxabcxx");
+        let mut attempts = Vec::new();
+        assert_eq!(
+            search_positions(&re, &input, 0, |index| {
+                attempts.push(index);
+                Attempt::Match(index + 3)
+            }),
+            Some((2, 5))
+        );
+        assert_eq!(attempts, vec![2]);
+
+        // Prefix miss ends the search without any attempt.
+        let input = units("xxxx");
+        attempts.clear();
+        let result: Option<(usize, usize)> = search_positions(&re, &input, 0, |index| {
+            attempts.push(index);
+            Attempt::Match(index)
+        });
+        assert_eq!(result, None);
+        assert!(attempts.is_empty());
+
+        // Prefix occurring late still jumps straight to it.
+        let input = units("xxabc");
+        attempts.clear();
+        assert_eq!(
+            search_positions(&re, &input, 0, |index| {
+                attempts.push(index);
+                Attempt::Match(index + 3)
+            }),
+            Some((2, 5))
+        );
+        assert_eq!(attempts, vec![2]);
+
+        // Input shorter than the prefix falls back to the leading-unit
+        // prefilter; the loop still visits the spec positions and ends.
+        let input = units("ab");
+        attempts.clear();
+        let result: Option<(usize, usize)> = search_positions(&re, &input, 0, |index| {
+            attempts.push(index);
+            Attempt::Fail
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, vec![0, 2]);
+
+        // No prefix: under `/u` the prefilter skip advances by whole code
+        // points, so the low half of a surrogate pair is never attempted.
+        let re = crate::compile(&units("\\udf06"), flags("u")).unwrap();
+        assert!(re.prefix.is_none());
+        assert!(re.prefilter.is_some());
+        let input: Vec<u16> = vec![0xD834, 0xDF06];
+        attempts.clear();
+        let result: Option<(usize, ())> = search_positions(&re, &input, 0, |index| {
+            attempts.push(index);
+            Attempt::Fail
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, vec![2]);
+
+        // Every position failing reaches the end-of-input attempt and breaks.
+        let re = crate::compile(&units("a"), flags("")).unwrap();
+        let input = units("aaaa");
+        attempts.clear();
+        let result: Option<(usize, ())> = search_positions(&re, &input, 0, |index| {
+            attempts.push(index);
+            Attempt::Fail
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, vec![0, 1, 2, 3, 4]);
+
+        // `Attempt::Exhausted` stops immediately, before any later candidate.
+        let re = crate::compile(&units("a"), flags("")).unwrap();
+        let input = units("aaaa");
+        attempts.clear();
+        let result: Option<(usize, ())> = search_positions(&re, &input, 0, |index| {
+            attempts.push(index);
+            Attempt::Exhausted
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, vec![0]);
+
+        // `start` past the end never attempts anything.
+        let re = crate::compile(&units("a"), flags("")).unwrap();
+        let input = units("abc");
+        let result: Option<(usize, ())> =
+            search_positions(&re, &input, 5, |_| panic!("attempt past the end of input"));
+        assert_eq!(result, None);
     }
 
     #[test]

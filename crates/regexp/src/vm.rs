@@ -38,7 +38,7 @@
 //! and may override it at a later position. This reproduces the AST engine's
 //! leftmost-first result, including capture spans.
 
-use crate::engine::{canonicalize, class_membership, find_prefix, ranges_contain, read_char_at};
+use crate::engine::{Attempt, canonicalize, class_membership, read_char_at, search_positions};
 use crate::small_stack::SmallStack;
 use crate::{Node, Regex};
 
@@ -1245,76 +1245,9 @@ fn to_match(re: &Regex, run: &Run, start: usize) -> crate::Match {
     out
 }
 
-/// The leftmost search shared by the VM entry points: advance `index` until an
-/// anchored attempt matches, applying the pattern's leading-unit prefilter and
-/// the spec's AdvanceStringIndex step. `attempt` runs the program at one
-/// candidate position.
-#[inline]
-fn search_loop(
-    re: &Regex,
-    input: &[u16],
-    start: usize,
-    mut attempt: impl FnMut(usize) -> Option<Run>,
-) -> Option<(usize, Run)> {
-    let Some(prefix) = re.prefix.as_deref() else {
-        return search_loop_prefilter(re, input, start, &mut attempt);
-    };
-    let mut index = start;
-    while index <= input.len() {
-        if index + prefix.len() <= input.len() {
-            // Jump to the next occurrence of the mandatory literal prefix;
-            // positions without it cannot match.
-            index = find_prefix(input, index, prefix)?;
-        } else if let Some(set) = &re.prefilter
-            && index < input.len()
-            && !ranges_contain(set, input[index] as u32)
-        {
-            index = re.advance_string_index(input, index);
-            continue;
-        }
-        if let Some(run) = attempt(index) {
-            return Some((index, run));
-        }
-        if index >= input.len() {
-            break;
-        }
-        index = re.advance_string_index(input, index);
-    }
-    None
-}
-
-/// The search loop for a pattern without a multi-unit literal prefix: only
-/// the leading-unit prefilter skips positions.
-#[inline]
-fn search_loop_prefilter(
-    re: &Regex,
-    input: &[u16],
-    start: usize,
-    attempt: &mut impl FnMut(usize) -> Option<Run>,
-) -> Option<(usize, Run)> {
-    let mut index = start;
-    while index <= input.len() {
-        if let Some(set) = &re.prefilter
-            && index < input.len()
-            && !ranges_contain(set, input[index] as u32)
-        {
-            index = re.advance_string_index(input, index);
-            continue;
-        }
-        if let Some(run) = attempt(index) {
-            return Some((index, run));
-        }
-        if index >= input.len() {
-            break;
-        }
-        index = re.advance_string_index(input, index);
-    }
-    None
-}
-
 /// The unbounded search used by `search`/`search_end`. The scan plan runs the
-/// shared loop without touching the thread-local scratch; only the general-VM
-/// path borrows it.
+/// shared search driver without touching the thread-local scratch; only the
+/// general-VM path borrows it.
 fn search_run(
     re: &Regex,
     program: &Program,
@@ -1330,14 +1263,17 @@ fn search_run(
             } else {
                 0
             };
-            search_loop(re, input, start, |index| {
-                scan.run(input, index, unicode, n_captures)
+            search_positions(re, input, start, |index| {
+                match scan.run(input, index, unicode, n_captures) {
+                    Some(run) => Attempt::Match(run),
+                    None => Attempt::Fail,
+                }
             })
         }
         None => VM_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            search_loop(re, input, start, |index| {
-                run_insts(
+            search_positions(re, input, start, |index| {
+                match run_insts(
                     &program.insts,
                     input,
                     index,
@@ -1345,7 +1281,10 @@ fn search_run(
                     re.capturing_groups,
                     need_captures,
                     &mut scratch,
-                )
+                ) {
+                    Some(run) => Attempt::Match(run),
+                    None => Attempt::Fail,
+                }
             })
         }),
     }
