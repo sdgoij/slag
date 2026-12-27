@@ -713,6 +713,25 @@ element pushes the continuation only when `index + 1 < nodes.len()`. Test
 the VM (interleaved, 3 rounds): score 188/187/183 -> 197/198/198 (median 187 ->
 198, +5.9%); wall median 10.49 s -> 10.39 s.**
 
+**Landed 2026-12-27 (follow-up, Choice.resume in the continuation snapshot):**
+the rt11 profile put `Matcher::backtrack` at 7.33% self, ~6.7% global in
+rebuilding/copying `choice.resume: Option<Task>` and pushing it onto the task
+stack, plus `push_choice_at` at 2.81% (mostly the 56-byte `Choice` store).
+Every choice's resume is fixed at push time, so `snapshot_cont(resume)` now
+appends the resume on top of the copied forward path and `Choice` shrinks to
+`{ pos, mark, cont }` (24 bytes, no lifetime). `backtrack` restores the whole
+slot buffer (continuation + resume) and, when the restored top task is
+`FastShrink`, keeps the slot pending; the `FastShrink` re-arm patches the slot
+buffer's top task to the new level instead of pushing a resume. `truncate_choices`
+releases a shrink state when a dropped choice's buffer top is `FastShrink`;
+`assert_fast_shrink_consistent` counts states from tasks and choice slot tops.
+Tests updated (`fast_shrink_state_is_shared_across_rearms`, layout pins:
+`Choice <= 24`, `SmallStack<Choice, 4> <= 128`) and
+`choice_resume_tasks_restore_from_continuation_buffers` added. **Octane `regexp`
+row on the VM (interleaved, 3 rounds): score 206/198/203 -> 217/213/206 (median
+203 -> 213, +4.9%); wall 9.90/10.35/10.12 s -> 9.43/9.58/9.93 s (median 10.12 ->
+9.58 s, -5.3%).**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.
