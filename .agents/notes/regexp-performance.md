@@ -669,6 +669,15 @@ counts each element's budget step. Tests `inline_capture_bodies_run_without_task
 on the VM (interleaved, 3 rounds): score 172/169/167 -> 183/182/173 (median 169
 -> 182, +7.7%); wall median 10.39 s -> 10.13 s (-2.5%), min 10.29 s -> 9.66 s.**
 
+**Landed 2026-12-27 (follow-up, inline `is_inline_node` leaf check):** the rt8
+profile put `is_inline_node` at 3.18% self: recursive, so never inlined, with a
+call per sequence element even for leaf nodes. `is_inline_node` is now a shallow
+`#[inline]` predicate (leaf variants and `Class`), delegating `Capture`/`Sequence`
+to an out-of-line `is_inline_compound`. Behavior-neutral; **Octane `regexp` row on
+the VM (interleaved, 3 rounds): rt8 174/188/189 vs rt9 178/178/188, wall medians
+10.43 s vs 10.42 s — no measurable row change (noise); kept for the removed
+per-element call.**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

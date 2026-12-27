@@ -1599,6 +1599,7 @@ fn is_linear_atom(node: &Node) -> bool {
 
 /// Whether `step_node` runs the node without pushing tasks or choices, so the
 /// sequence runner and the inline capture path can execute it directly.
+#[inline]
 fn is_inline_node(node: &Node) -> bool {
     match node {
         Node::Empty
@@ -1609,9 +1610,18 @@ fn is_inline_node(node: &Node) -> bool {
         | Node::WordBoundary { .. }
         | Node::NotWordBoundary { .. } => true,
         Node::Class(class) => class.strings.is_empty(),
-        Node::Sequence(nodes) => nodes.iter().all(is_inline_node),
-        Node::Capture { node, .. } => is_inline_node(node),
+        Node::Sequence(_) | Node::Capture { .. } => is_inline_compound(node),
         _ => false,
+    }
+}
+
+/// Recursive cases of [`is_inline_node`], kept out of line so the shallow
+/// predicate inlines at its call sites.
+fn is_inline_compound(node: &Node) -> bool {
+    match node {
+        Node::Capture { node, .. } => is_inline_node(node),
+        Node::Sequence(nodes) => nodes.iter().all(is_inline_node),
+        _ => unreachable!("is_inline_compound called for a non-compound node"),
     }
 }
 
