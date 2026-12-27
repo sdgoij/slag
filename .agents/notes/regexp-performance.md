@@ -700,6 +700,19 @@ row drops 166 -> 26 per call (lookahead-under-repeat unchanged at 101).
 192/196/192 (median 183 -> 192, +4.9%); wall median 10.78 s -> 10.20 s (-5.4%),
 min 10.13 -> 10.12 s; candidate wins all three pairs on score.**
 
+**Landed 2026-12-27 (follow-up, unified sequence runner, skip trailing
+continuations):** `step_node(Node::Sequence)` pushed `SeqElem(nodes, 0)` only
+for `run` to pop it next iteration, and the `SeqElem` loop pushed
+`SeqElem(nodes, index + 1)` even when `index + 1 == len` (a no-op task popped
+once per entry; with parser-wrapped capture bodies/single-element sequences
+that was two wasted pushes). Factored the loop into `run_sequence_from(nodes,
+index)`: `dispatch(SeqElem)` delegates to it, `step_node(Sequence)` calls it at
+0 (all-inline prescan and `run_inline_sequence` removed), and a structural
+element pushes the continuation only when `index + 1 < nodes.len()`. Test
+`sequence_runner_skips_trailing_continuation_tasks`. **Octane `regexp` row on
+the VM (interleaved, 3 rounds): score 188/187/183 -> 197/198/198 (median 187 ->
+198, +5.9%); wall median 10.49 s -> 10.39 s.**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

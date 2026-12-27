@@ -977,28 +977,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
     /// structural dead end; the caller then backtracks.
     fn dispatch(&mut self, task: Task<'a>) -> bool {
         match task {
-            Task::SeqElem(nodes, mut index) => {
-                while index < nodes.len() {
-                    // In reverse direction the terms match right-to-left.
-                    let node_index = if self.dir > 0 {
-                        index
-                    } else {
-                        nodes.len() - 1 - index
-                    };
-                    let node = &nodes[node_index];
-                    if !is_inline_node(node) {
-                        // The continuation below resumes after this node; the
-                        // structural node itself runs now.
-                        self.tasks.push(Task::SeqElem(nodes, index + 1));
-                        return self.step_node(node);
-                    }
-                    if !self.step_inline_node(node) {
-                        return false;
-                    }
-                    index += 1;
-                }
-                true
-            }
+            Task::SeqElem(nodes, index) => self.run_sequence_from(nodes, index),
             Task::CaptureClose { index, start } => {
                 // Normalize the span: in a lookbehind the capture body runs
                 // right-to-left, so the start is past the current position.
@@ -1236,18 +1215,31 @@ impl<'a, 'i> Matcher<'a, 'i> {
         }
     }
 
-    /// Advance through a sequence whose elements all execute inline.
-    fn run_inline_sequence(&mut self, nodes: &'a [Node]) -> bool {
-        for index in 0..nodes.len() {
+    /// Advance through a sequence from `index`: inline elements execute
+    /// immediately; a structural element pushes the remaining continuation
+    /// (unless it is the last element) and runs now.
+    fn run_sequence_from(&mut self, nodes: &'a [Node], mut index: usize) -> bool {
+        while index < nodes.len() {
             // In reverse direction the terms match right-to-left.
             let node_index = if self.dir > 0 {
                 index
             } else {
                 nodes.len() - 1 - index
             };
-            if !self.step_inline_node(&nodes[node_index]) {
+            let node = &nodes[node_index];
+            if !is_inline_node(node) {
+                // The continuation below resumes after this node; the
+                // structural node itself runs now. A trailing structural
+                // element needs no no-op continuation task.
+                if index + 1 < nodes.len() {
+                    self.tasks.push(Task::SeqElem(nodes, index + 1));
+                }
+                return self.step_node(node);
+            }
+            if !self.step_inline_node(node) {
                 return false;
             }
+            index += 1;
         }
         true
     }
@@ -1349,14 +1341,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     _ => false,
                 }
             }
-            Node::Sequence(nodes) => {
-                if nodes.iter().all(is_inline_node) {
-                    self.run_inline_sequence(nodes)
-                } else {
-                    self.tasks.push(Task::SeqElem(nodes, 0));
-                    true
-                }
-            }
+            Node::Sequence(nodes) => self.run_sequence_from(nodes, 0),
             Node::Alternate(alts) => {
                 for alt in alts.iter().skip(1).rev() {
                     self.push_choice(Task::SeqElem(alt, 0));
@@ -3167,6 +3152,40 @@ mod tests {
         matcher.step_limit = 2;
         assert_eq!(matcher.match_at(0), None);
         assert!(matcher.exhausted());
+    }
+
+    #[test]
+    fn sequence_runner_skips_trailing_continuation_tasks() {
+        // A trailing structural element leaves no SeqElem continuation: only
+        // the structural node's own follow-up task remains.
+        let re = crate::compile(&units("ba*"), flags("")).unwrap();
+        let input = units("baaa");
+        let Node::Sequence(nodes) = &re.program else {
+            panic!("ba* should compile to a sequence");
+        };
+        let mut matcher = Matcher::new(&re, &input);
+        matcher.tasks.clear();
+        assert!(matcher.dispatch(Task::SeqElem(nodes, 0)));
+        assert_eq!(matcher.pos, 1);
+        let tasks = matcher.tasks.as_slice();
+        assert_eq!(tasks.len(), 1, "trailing structural element left a task");
+        assert!(matches!(tasks[0], Task::GreedyRepeat { .. }));
+
+        // A top-level Sequence([Char, structural Capture]) enters through
+        // step_node without pushing a SeqElem(0) or trailing SeqElem.
+        let re = crate::compile(&units("x(a+)"), flags("")).unwrap();
+        let input = units("xaa");
+        let mut matcher = Matcher::new(&re, &input);
+        matcher.tasks.clear();
+        assert!(matcher.step_node(&re.program));
+        assert_eq!(matcher.pos, 1);
+        let tasks = matcher.tasks.as_slice();
+        assert_eq!(tasks.len(), 2);
+        assert!(matches!(
+            tasks[0],
+            Task::CaptureClose { index: 1, start: 1 }
+        ));
+        assert!(matches!(tasks[1], Task::GreedyRepeat { .. }));
     }
 
     #[test]
