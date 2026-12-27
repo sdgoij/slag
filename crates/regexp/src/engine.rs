@@ -468,11 +468,11 @@ impl Caps {
     }
 }
 
-/// The shared, per-invocation state of a simple-repeat shrink chain: created
-/// once by `greedy_simple`, held by the live `FastShrink` task/choice and every
-/// re-arm. Keeping it behind one `Rc` keeps the `FastShrink` task variant
-/// small (only the `Rc` and the changing `level`), and replaces the old
-/// `Rc<[usize]>` slice with a single allocation of the same count.
+/// The per-invocation state of a simple-repeat shrink chain: created by
+/// `greedy_simple`, owned by one `FastShrink` task/choice at a time, and
+/// handed to each re-arm. States are pooled on the matcher, so the
+/// `FastShrink` task carries only a slot id and stays `Copy`; releasing a
+/// slot keeps its `consumed` buffer capacity for the next chain.
 struct FastShrinkState<'a> {
     atom: &'a Node,
     consumed: Vec<usize>,
@@ -486,7 +486,7 @@ struct FastShrinkState<'a> {
 /// LIFO; an empty stack is a successful full match at the current position.
 /// Repeat tasks carry a reference to the compiled `Node::Repeat` and read its
 /// fields from it, so they stay small on the task stack.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Task<'a> {
     /// Match nodes[i..] of a sequence (right-to-left when matching
     /// backward), then pop.
@@ -532,11 +532,9 @@ enum Task<'a> {
     ClassAdvance { len: usize },
     /// Resumed by the simple-atom repeat fast path when the continuation
     /// failed at `level` iterations: shrink to `level - 1`, record the
-    /// iteration's captures, and re-arm the choice for the next shrink.
-    FastShrink {
-        state: std::rc::Rc<FastShrinkState<'a>>,
-        level: usize,
-    },
+    /// iteration's captures, and re-arm the choice for the next shrink. The
+    /// state lives in the matcher's `fast_shrink` pool at `state`.
+    FastShrink { state: u32, level: usize },
 }
 
 /// Destructure a compiled `Node::Repeat` carried by a repeat task.
@@ -561,6 +559,7 @@ fn repeat_fields(node: &Node) -> (&Node, &[usize], u32, Option<u32>, bool) {
 /// any) runs on top of it. A bare stack length is not enough: the forward
 /// path consumes continuation frames below the choice before it is popped,
 /// so the exact stack content at the choice point is needed.
+#[derive(Clone, Copy)]
 struct Choice<'a> {
     pos: usize,
     mark: usize,
@@ -585,6 +584,9 @@ const CONT_SLOTS_INLINE: usize = CHOICE_STACK_INLINE;
 /// the choices of a match that never spilled its choices does not spill the
 /// free list either.
 const CONT_FREE_INLINE: usize = CHOICE_STACK_INLINE;
+
+/// Inline free-list capacity for pooled simple-repeat shrink states.
+const FAST_SHRINK_FREE_INLINE: usize = 4;
 
 #[cfg(test)]
 thread_local! {
@@ -621,6 +623,12 @@ struct Matcher<'a, 'i> {
     /// freeing and re-copying. Consumed by the `FastShrink` dispatch, released
     /// on its early exit, or cleared when a new attempt starts.
     pending_cont_slot: Option<usize>,
+    /// Pooled simple-repeat shrink states. A slot is live while referenced by
+    /// one choice's `resume` or a `FastShrink` task on the task stack; a
+    /// released slot's `consumed` buffer keeps its capacity for reuse.
+    fast_shrink: Vec<FastShrinkState<'a>>,
+    /// Free ids in `fast_shrink`.
+    fast_shrink_free: SmallStack<u32, FAST_SHRINK_FREE_INLINE>,
     pos: usize,
     dir: i32,
     /// Whether the pattern contains no backreferences. When true, a
@@ -690,6 +698,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
             cont_slots: 0,
             cont_free: SmallStack::new(),
             pending_cont_slot: None,
+            fast_shrink: Vec::new(),
+            fast_shrink_free: SmallStack::new(),
             pos: 0,
             dir: 1,
             steps: 0,
@@ -738,6 +748,42 @@ impl<'a, 'i> Matcher<'a, 'i> {
         assert!(seen.iter().all(|&accounted| accounted), "slot leaked");
     }
 
+    /// Test-only: every fast-shrink slot is live in exactly one choice or task
+    /// reference, or on the free list (no leak, no double release).
+    #[cfg(test)]
+    fn assert_fast_shrink_consistent(&self) {
+        let mut seen = vec![false; self.fast_shrink.len()];
+        for choice in self.choices.as_slice() {
+            if let Some(Task::FastShrink { state, .. }) = choice.resume {
+                let slot = state as usize;
+                assert!(slot < self.fast_shrink.len(), "choice has bad state slot");
+                assert!(!seen[slot], "fast-shrink slot {slot} used twice");
+                seen[slot] = true;
+            }
+        }
+        for task in self.tasks.as_slice() {
+            if let Task::FastShrink { state, .. } = *task {
+                let slot = state as usize;
+                assert!(slot < self.fast_shrink.len(), "task has bad state slot");
+                assert!(!seen[slot], "fast-shrink slot {slot} used twice");
+                seen[slot] = true;
+            }
+        }
+        for &slot in self.fast_shrink_free.as_slice() {
+            let slot = slot as usize;
+            assert!(
+                slot < self.fast_shrink.len(),
+                "free list has bad state slot"
+            );
+            assert!(!seen[slot], "fast-shrink slot {slot} is both live and free");
+            seen[slot] = true;
+        }
+        assert!(
+            seen.iter().all(|&accounted| accounted),
+            "fast-shrink slot leaked"
+        );
+    }
+
     /// Match the whole program from `start`, resetting all matcher state
     /// (the search loop reuses one `Matcher` across position attempts).
     fn match_at(&mut self, start: usize) -> Option<usize> {
@@ -746,6 +792,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
         self.steps = 1;
         self.tasks.clear();
         self.clear_choices();
+        self.reset_fast_shrink_pool();
         // rollback(0) restores every capture to its initial None: the trail
         // entries chain back to the untouched state.
         self.caps.rollback(0);
@@ -841,10 +888,73 @@ impl<'a, 'i> Matcher<'a, 'i> {
         if len >= self.choices.len() {
             return;
         }
-        for choice in &self.choices.as_slice()[len..] {
+        for index in len..self.choices.len() {
+            let choice = self.choices.as_slice()[index];
             self.cont_free.push(choice.cont);
+            if let Some(Task::FastShrink { state, .. }) = choice.resume {
+                self.release_fast_shrink(state as usize);
+            }
         }
         self.choices.truncate(len);
+    }
+
+    /// Take a pooled shrink state for a new chain, reusing a released slot's
+    /// `consumed` buffer when available. The caller owns the slot until it is
+    /// released.
+    fn alloc_fast_shrink(
+        &mut self,
+        atom: &'a Node,
+        owned: &'a [usize],
+        min: u32,
+        entry_pos: usize,
+    ) -> (usize, Vec<usize>) {
+        let slot = match self.fast_shrink_free.pop() {
+            Some(slot) => slot as usize,
+            None => {
+                let slot = self.fast_shrink.len();
+                self.fast_shrink.push(FastShrinkState {
+                    atom,
+                    consumed: Vec::new(),
+                    entry_pos,
+                    owned,
+                    min,
+                    base_mark: 0,
+                });
+                slot
+            }
+        };
+        let state = &mut self.fast_shrink[slot];
+        let mut consumed = std::mem::take(&mut state.consumed);
+        consumed.clear();
+        state.atom = atom;
+        state.entry_pos = entry_pos;
+        state.owned = owned;
+        state.min = min;
+        (slot, consumed)
+    }
+
+    /// Return a shrink-state slot and its consumed buffer to the pool.
+    fn release_fast_shrink_buf(&mut self, slot: usize, consumed: Vec<usize>) {
+        self.fast_shrink[slot].consumed = consumed;
+        self.release_fast_shrink(slot);
+    }
+
+    /// Return a shrink-state slot to the pool.
+    fn release_fast_shrink(&mut self, slot: usize) {
+        debug_assert!(
+            !self.fast_shrink_free.as_slice().contains(&(slot as u32)),
+            "fast-shrink slot {slot} released twice"
+        );
+        self.fast_shrink_free.push(slot as u32);
+    }
+
+    /// Mark every shrink-state slot free without dropping the retained
+    /// consumed buffers; a new attempt has no live choices or tasks.
+    fn reset_fast_shrink_pool(&mut self) {
+        self.fast_shrink_free.clear();
+        for slot in 0..self.fast_shrink.len() as u32 {
+            self.fast_shrink_free.push(slot);
+        }
     }
 
     /// Return a leftover pending continuation slot to the free list. Normally
@@ -1045,43 +1155,60 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 true
             }
             Task::FastShrink { state, level } => {
+                let slot = state as usize;
+                let (min, atom, entry_pos, base_mark, owned) = {
+                    let shrink = &self.fast_shrink[slot];
+                    (
+                        shrink.min,
+                        shrink.atom,
+                        shrink.entry_pos,
+                        shrink.base_mark,
+                        shrink.owned,
+                    )
+                };
                 // The continuation at `level` iterations failed; shrink to
                 // `level - 1` (no lower level below the minimum exists).
-                let min = state.min;
                 if (level as u32) <= min {
                     // This shrink chain is exhausted: the pending slot (if any)
                     // was not re-armed, so return it to the pool.
                     self.release_pending_cont();
+                    self.release_fast_shrink(slot);
                     // Every shrink level is dead. Memoize the exhaustion only
                     // when it is sound for all re-entries: no backrefs (the
                     // continuation's acceptance is capture-independent) and no
                     // `{2,}`-or-tighter enclosing repeat (the continuation is
                     // acceptance-equivalent at every re-entry).
-                    let atom = state.atom;
                     if self.backref_free && self.memo_safe.contains(&(atom as *const Node as usize))
                     {
                         self.memo
-                            .insert((atom as *const Node as usize, state.entry_pos), ());
+                            .insert((atom as *const Node as usize, entry_pos), ());
                     }
                     return false;
                 }
                 let level = level - 1;
-                let consumed = &state.consumed;
-                let pos = if level == 0 {
-                    state.entry_pos
-                } else {
-                    consumed[level]
+                let (pos, span) = {
+                    let consumed = &self.fast_shrink[slot].consumed;
+                    let pos = if level == 0 {
+                        entry_pos
+                    } else {
+                        consumed[level]
+                    };
+                    let span = if level == 0 {
+                        None
+                    } else {
+                        // The last iteration of the shrunk repeat spans
+                        // (consumed[level-1], consumed[level]); normalize for
+                        // right-to-left matching in a lookbehind.
+                        Some((
+                            consumed[level - 1].min(consumed[level]),
+                            consumed[level - 1].max(consumed[level]),
+                        ))
+                    };
+                    (pos, span)
                 };
                 self.pos = pos;
-                if level > 0 {
-                    // The last iteration of the shrunk repeat spans
-                    // (consumed[level-1], consumed[level]); normalize for
-                    // right-to-left matching in a lookbehind.
-                    let span = (
-                        consumed[level - 1].min(consumed[level]),
-                        consumed[level - 1].max(consumed[level]),
-                    );
-                    for &index in state.owned {
+                if let Some(span) = span {
+                    for &index in owned {
                         self.caps.set(index, span);
                     }
                 }
@@ -1091,7 +1218,6 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 // the repeat (the restored tasks minus the popped FastShrink
                 // task), so reuse it without a copy. Fall back to snapshotting
                 // defensively if no pending slot exists.
-                let base_mark = state.base_mark;
                 let resume = Task::FastShrink { state, level };
                 if let Some(slot) = self.pending_cont_slot.take() {
                     #[cfg(test)]
@@ -1403,8 +1529,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
     ) -> bool {
         let entry_pos = self.pos;
         self.caps.clear_owned(owned);
+        let (slot, mut consumed) = self.alloc_fast_shrink(atom, owned, min, entry_pos);
         // Consume iteratively, recording each iteration's start position.
-        let mut consumed: Vec<usize> = Vec::new();
         let mut cur = self.pos;
         let mut cnt = count;
         while max.is_none_or(|m| cnt < m) {
@@ -1424,6 +1550,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
             // skip the repeat on any re-entry at this position.
             self.memo
                 .insert((atom as *const Node as usize, entry_pos), ());
+            self.release_fast_shrink_buf(slot, consumed);
             return false;
         }
         if cnt > min {
@@ -1433,24 +1560,22 @@ impl<'a, 'i> Matcher<'a, 'i> {
             // capture write so backtracking restores it.
             let base_mark = self.caps.mark();
             self.set_fast_captures(owned, &consumed, cur);
-            let state = std::rc::Rc::new(FastShrinkState {
-                atom,
-                consumed,
-                entry_pos,
-                owned,
-                min,
-                base_mark,
-            });
+            {
+                let state = &mut self.fast_shrink[slot];
+                state.consumed = consumed;
+                state.base_mark = base_mark;
+            }
             self.push_choice_at(
                 cur,
                 base_mark,
                 Task::FastShrink {
-                    state,
+                    state: slot as u32,
                     level: cnt as usize,
                 },
             );
         } else {
             self.set_fast_captures(owned, &consumed, cur);
+            self.release_fast_shrink_buf(slot, consumed);
         }
         // Continue with the continuation (the tasks below the repeat).
         true
@@ -2924,6 +3049,7 @@ mod tests {
             let mut matcher = Matcher::new(&re, &input);
             assert_eq!(matcher.match_at(0), expected_end, "shrink /{pattern}/");
             matcher.assert_cont_slots_consistent();
+            matcher.assert_fast_shrink_consistent();
         }
         assert!(
             FAST_SHRINK_SLOT_REUSES.with(|count| count.get()) > 0,
@@ -2942,11 +3068,18 @@ mod tests {
             matcher.step_limit = limit;
             assert_eq!(matcher.match_at(0), None);
             matcher.assert_cont_slots_consistent();
+            matcher.assert_fast_shrink_consistent();
             saw_pending_on_exit |= matcher.pending_cont_slot.is_some();
             matcher.step_limit = 5_000_000;
             assert_eq!(matcher.match_at(0), None);
             matcher.assert_cont_slots_consistent();
+            matcher.assert_fast_shrink_consistent();
             assert!(matcher.pending_cont_slot.is_none());
+            assert_eq!(
+                matcher.fast_shrink.len(),
+                1,
+                "fast-shrink pool grew on retry at limit {limit}"
+            );
         }
         assert!(
             saw_pending_on_exit,
@@ -3183,6 +3316,9 @@ mod tests {
         // The task stack is pushed/popped on every AST node step; keep the
         // per-entry frame from silently growing back after the repeat-task and
         // FastShrink-state shrink.
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<Task<'static>>();
+        assert_copy::<Choice<'static>>();
         assert!(std::mem::size_of::<Task<'static>>() <= 32);
         assert!(std::mem::size_of::<Option<Task<'static>>>() <= 32);
         assert!(std::mem::size_of::<Choice<'static>>() <= 56);
@@ -3205,21 +3341,23 @@ mod tests {
         assert_eq!(matcher.pos, 3);
         let choice = matcher.choices.as_slice().last().expect("shrink choice");
         assert_eq!(choice.pos, 3);
-        let Some(Task::FastShrink { state, level }) = &choice.resume else {
+        let Some(Task::FastShrink { state, level }) = choice.resume else {
             panic!("greedy_simple did not arm a FastShrink task");
         };
-        assert_eq!(*level, 3);
-        assert_eq!(state.consumed, [0, 1, 2]);
-        assert_eq!(state.entry_pos, 0);
-        assert_eq!(state.min, 0);
-        assert_eq!(state.base_mark, 0);
-        assert!(std::ptr::eq(state.atom, simple));
+        assert_eq!(level, 3);
+        assert_eq!(matcher.fast_shrink.len(), 1);
+        let shrink = &matcher.fast_shrink[state as usize];
+        assert_eq!(shrink.consumed, [0, 1, 2]);
+        assert_eq!(shrink.entry_pos, 0);
+        assert_eq!(shrink.min, 0);
+        assert_eq!(shrink.base_mark, 0);
+        assert!(std::ptr::eq(shrink.atom, simple));
 
         // Backtracking restores the FastShrink task; dispatching it shrinks to
-        // level 2 and re-arms a choice sharing the same state allocation (no
-        // new Rc, no copied consumed vector).
-        let state_ptr = std::rc::Rc::as_ptr(state);
+        // level 2 and re-arms a choice sharing the same pool slot (no copied
+        // consumed vector, no pool growth).
         assert!(matcher.backtrack());
+        matcher.assert_fast_shrink_consistent();
         let task = matcher.tasks.pop().expect("restored FastShrink task");
         assert!(matcher.dispatch(task));
         assert_eq!(matcher.pos, 2);
@@ -3228,13 +3366,51 @@ mod tests {
         let Some(Task::FastShrink {
             state: next_state,
             level: next_level,
-        }) = &choice.resume
+        }) = choice.resume
         else {
             panic!("re-arm did not produce a FastShrink task");
         };
-        assert_eq!(*next_level, 2);
-        assert!(std::ptr::eq(std::rc::Rc::as_ptr(next_state), state_ptr));
-        assert_eq!(next_state.consumed, [0, 1, 2]);
+        assert_eq!(next_state, state);
+        assert_eq!(next_level, 2);
+        let next_shrink = &matcher.fast_shrink[next_state as usize];
+        assert_eq!(next_shrink.consumed, [0, 1, 2]);
+        assert_eq!(next_shrink.entry_pos, 0);
+        assert_eq!(next_shrink.min, 0);
+        assert_eq!(next_shrink.base_mark, 0);
+        assert!(std::ptr::eq(next_shrink.atom, simple));
         matcher.assert_cont_slots_consistent();
+        matcher.assert_fast_shrink_consistent();
+    }
+
+    #[test]
+    fn fast_shrink_slots_are_reused_across_matches() {
+        let re = crate::compile(&units("a*"), flags("")).unwrap();
+        let input = units("aaa");
+        let mut matcher = Matcher::new(&re, &input);
+        for round in 0..16 {
+            assert_eq!(matcher.match_at(0), Some(3), "round {round}");
+            matcher.assert_cont_slots_consistent();
+            matcher.assert_fast_shrink_consistent();
+            assert_eq!(
+                matcher.fast_shrink.len(),
+                1,
+                "fast-shrink pool grew on round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncating_choices_releases_fast_shrink_slots() {
+        let re = crate::compile(&units("(?:(?=a+)a)+"), flags("")).unwrap();
+        let input = units("aaaa");
+        let mut matcher = Matcher::new(&re, &input);
+        assert_eq!(matcher.match_at(0), Some(4));
+        matcher.assert_cont_slots_consistent();
+        matcher.assert_fast_shrink_consistent();
+        assert_eq!(
+            matcher.fast_shrink.len(),
+            1,
+            "lookahead truncation leaked shrink states"
+        );
     }
 }

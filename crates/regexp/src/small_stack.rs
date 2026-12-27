@@ -92,10 +92,12 @@ impl<T, const N: usize> SmallStack<T, N> {
             return;
         }
         if self.spill.is_empty() {
-            for index in len..self.len {
-                // SAFETY: entries `[len, self.len)` are initialized and are being
-                // discarded, so each is dropped exactly once.
-                unsafe { self.inline[index].assume_init_drop() };
+            if std::mem::needs_drop::<T>() {
+                for index in len..self.len {
+                    // SAFETY: entries `[len, self.len)` are initialized and are
+                    // being discarded, so each is dropped exactly once.
+                    unsafe { self.inline[index].assume_init_drop() };
+                }
             }
         } else if len <= N {
             // Back to the inline form so `as_slice` and `pop` read the
@@ -112,26 +114,62 @@ impl<T, const N: usize> SmallStack<T, N> {
 
     #[inline]
     pub(crate) fn clear(&mut self) {
-        self.truncate(0);
-        self.spill.clear();
+        if self.spill.is_empty() {
+            if std::mem::needs_drop::<T>() {
+                for index in 0..self.len {
+                    // SAFETY: entries below `len` are initialized when the
+                    // inline slots hold the stack.
+                    unsafe { self.inline[index].assume_init_drop() };
+                }
+            }
+        } else {
+            self.spill.clear();
+        }
+        self.len = 0;
     }
 
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, values: &[T])
     where
-        T: Clone,
+        T: Copy,
     {
-        for value in values {
-            self.push(value.clone());
+        if values.is_empty() {
+            return;
         }
+        if self.spill.is_empty() && self.len + values.len() <= N {
+            for &value in values {
+                self.inline[self.len].write(value);
+                self.len += 1;
+            }
+            return;
+        }
+        self.extend_from_slice_slow(values);
+    }
+
+    #[inline(never)]
+    fn extend_from_slice_slow(&mut self, values: &[T])
+    where
+        T: Copy,
+    {
+        if self.spill.is_empty() {
+            self.spill.reserve(self.len + values.len());
+            for index in 0..self.len {
+                // SAFETY: entry `index` is initialized; copying it out is fine
+                // for `Copy`, and the spill owns every entry from now on.
+                let value = unsafe { self.inline[index].assume_init_read() };
+                self.spill.push(value);
+            }
+        }
+        self.spill.extend_from_slice(values);
+        self.len += values.len();
     }
 }
 
 impl<T, const N: usize> Drop for SmallStack<T, N> {
     fn drop(&mut self) {
         // A non-empty spill owns every entry; only the inline form has live
-        // values here.
-        if self.spill.is_empty() {
+        // values here. `Copy` entries need no per-entry drop.
+        if self.spill.is_empty() && std::mem::needs_drop::<T>() {
             for index in 0..self.len {
                 // SAFETY: entries below `len` are initialized when the inline
                 // slots hold the stack.
@@ -171,6 +209,21 @@ mod tests {
         assert_eq!(stack.as_slice(), &[0, 7, 8]);
         stack.clear();
         assert!(stack.as_slice().is_empty());
+    }
+
+    #[test]
+    fn copy_extend_and_truncate_keep_the_spill_consistent() {
+        let mut stack: SmallStack<u32, 2> = SmallStack::new();
+        stack.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(stack.as_slice(), &[1, 2, 3, 4]);
+        stack.truncate(2);
+        assert_eq!(stack.as_slice(), &[1, 2]);
+        assert!(stack.spill_is_empty_for_test());
+        stack.extend_from_slice(&[5, 6, 7]);
+        assert_eq!(stack.as_slice(), &[1, 2, 5, 6, 7]);
+        stack.truncate(4);
+        assert_eq!(stack.as_slice(), &[1, 2, 5, 6]);
+        assert!(!stack.spill_is_empty_for_test());
     }
 
     #[test]

@@ -678,6 +678,28 @@ the VM (interleaved, 3 rounds): rt8 174/188/189 vs rt9 178/178/188, wall medians
 10.43 s vs 10.42 s — no measurable row change (noise); kept for the removed
 per-element call.**
 
+**Landed 2026-12-27 (follow-up, pooled FastShrinkState / Copy Task):** the rt8
+profile put `Matcher::backtrack` at 8.88% self, ~3.15% in the continuation task
+restore loop, because `Task` was non-`Copy` (its `FastShrink` variant held an
+`Rc<FastShrinkState>`): `SmallStack::extend_from_slice` cloned tasks with a
+per-task tag dispatch, and `greedy_simple` allocated an `Rc` plus a fresh
+`consumed` `Vec` per invocation. `FastShrinkState` is now pooled on the
+`Matcher` (`fast_shrink: Vec<FastShrinkState>`, `fast_shrink_free`), the
+`FastShrink` task carries a `u32` slot id (released on chain exhaustion, on
+the no-chain exits of `greedy_simple`, on dropped choices in `truncate_choices`;
+kept live across backtrack and re-arm; the per-attempt reset rebuilds the free
+list while keeping the `consumed` capacities), and `Task`/`Choice` are `Copy`.
+`SmallStack::extend_from_slice` now takes `T: Copy` with a direct inline copy
+path and bulk slow path; `truncate`/`clear`/drop consult `needs_drop::<T>()` so
+the VM's non-`Copy` instantiations are unchanged. Tests `assert_fast_shrink_consistent`,
+`fast_shrink_slots_are_reused_across_matches`, `truncating_choices_releases_fast_shrink_slots`,
+`copy_extend_and_truncate_keep_the_spill_consistent`, updated
+`fast_shrink_state_is_shared_across_rearms`; the harness `allocs: P7 /(a+)+b/`
+row drops 166 -> 26 per call (lookahead-under-repeat unchanged at 101).
+**Octane `regexp` row on the VM (interleaved, 3 rounds): score 186/183/182 ->
+192/196/192 (median 183 -> 192, +4.9%); wall median 10.78 s -> 10.20 s (-5.4%),
+min 10.13 -> 10.12 s; candidate wins all three pairs on score.**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.
