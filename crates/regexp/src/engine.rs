@@ -482,6 +482,14 @@ struct FastShrinkState<'a> {
     base_mark: usize,
 }
 
+/// Narrow a small index or count to `u32`, asserting in debug builds that it
+/// fits.
+#[inline]
+fn as_u32(value: usize) -> u32 {
+    debug_assert!(u32::try_from(value).is_ok(), "value exceeds u32::MAX");
+    value as u32
+}
+
 /// What the matcher is currently working toward: the forward path. Popped
 /// LIFO; an empty stack is a successful full match at the current position.
 /// Repeat tasks carry a reference to the compiled `Node::Repeat` and read its
@@ -490,9 +498,9 @@ struct FastShrinkState<'a> {
 enum Task<'a> {
     /// Match nodes[i..] of a sequence (right-to-left when matching
     /// backward), then pop.
-    SeqElem(&'a [Node], usize),
+    SeqElem(&'a [Node], u32),
     /// Close a capture: record (start, pos) normalized, then pop.
-    CaptureClose { index: usize, start: usize },
+    CaptureClose { index: u32, start: usize },
     /// Greedy repeat with `count` iterations done: try one more.
     GreedyRepeat { repeat: &'a Node, count: u32 },
     /// Lazy repeat with `count` iterations done: try the continuation first
@@ -510,8 +518,8 @@ enum Task<'a> {
         negate: bool,
         start: usize,
         outer_dir: i32,
-        mark: usize,
-        cut: usize,
+        mark: u32,
+        cut: u32,
     },
     /// Resumed by a greedy repeat's iteration choice: the repeat is done with
     /// `count` iterations; check the minimum.
@@ -529,12 +537,12 @@ enum Task<'a> {
     /// Resumed by a class's alternative choice: consume `len` input units
     /// (a `\q` string member or the single-char endpoint tried on
     /// backtrack).
-    ClassAdvance { len: usize },
+    ClassAdvance { len: u32 },
     /// Resumed by the simple-atom repeat fast path when the continuation
     /// failed at `level` iterations: shrink to `level - 1`, record the
     /// iteration's captures, and re-arm the choice for the next shrink. The
     /// state lives in the matcher's `fast_shrink` pool at `state`.
-    FastShrink { state: u32, level: usize },
+    FastShrink { state: u32, level: u32 },
 }
 
 /// Destructure a compiled `Node::Repeat` carried by a repeat task.
@@ -562,9 +570,9 @@ fn repeat_fields(node: &Node) -> (&Node, &[usize], u32, Option<u32>, bool) {
 #[derive(Clone, Copy)]
 struct Choice {
     pos: usize,
-    mark: usize,
+    mark: u32,
     /// Id of the continuation buffer in the matcher's slot pool.
-    cont: usize,
+    cont: u32,
 }
 
 /// Inline task-stack capacity: a match that never nests deeper than this never
@@ -723,13 +731,10 @@ impl<'a, 'i> Matcher<'a, 'i> {
         );
         let mut seen = vec![false; self.cont_slots];
         for choice in self.choices.as_slice() {
-            assert!(choice.cont < self.cont_slots);
-            assert!(
-                !seen[choice.cont],
-                "slot {} used by two choices",
-                choice.cont
-            );
-            seen[choice.cont] = true;
+            let cont = choice.cont as usize;
+            assert!(cont < self.cont_slots);
+            assert!(!seen[cont], "slot {cont} used by two choices");
+            seen[cont] = true;
         }
         for &slot in self.cont_free.as_slice() {
             assert!(slot < self.cont_slots);
@@ -754,7 +759,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
     fn assert_fast_shrink_consistent(&self) {
         let mut seen = vec![false; self.fast_shrink.len()];
         for choice in self.choices.as_slice() {
-            if let Some(Task::FastShrink { state, .. }) = self.cont_top_task(choice.cont) {
+            if let Some(Task::FastShrink { state, .. }) = self.cont_top_task(choice.cont as usize) {
                 let slot = state as usize;
                 assert!(slot < self.fast_shrink.len(), "choice has bad state slot");
                 assert!(!seen[slot], "fast-shrink slot {slot} used twice");
@@ -846,7 +851,11 @@ impl<'a, 'i> Matcher<'a, 'i> {
     /// writes, and a shrink re-arm restores the original position).
     fn push_choice_at(&mut self, pos: usize, mark: usize, resume: Task<'a>) {
         let cont = self.snapshot_cont(resume);
-        self.choices.push(Choice { pos, mark, cont });
+        self.choices.push(Choice {
+            pos,
+            mark: as_u32(mark),
+            cont: as_u32(cont),
+        });
     }
 
     /// Copy the current forward path into a pooled slot and append `resume`
@@ -914,8 +923,9 @@ impl<'a, 'i> Matcher<'a, 'i> {
         }
         for index in len..self.choices.len() {
             let choice = self.choices.as_slice()[index];
-            self.cont_free.push(choice.cont);
-            if let Some(Task::FastShrink { state, .. }) = self.cont_top_task(choice.cont) {
+            let cont = choice.cont as usize;
+            self.cont_free.push(cont);
+            if let Some(Task::FastShrink { state, .. }) = self.cont_top_task(cont) {
                 self.release_fast_shrink(state as usize);
             }
         }
@@ -1001,12 +1011,12 @@ impl<'a, 'i> Matcher<'a, 'i> {
     /// structural dead end; the caller then backtracks.
     fn dispatch(&mut self, task: Task<'a>) -> bool {
         match task {
-            Task::SeqElem(nodes, index) => self.run_sequence_from(nodes, index),
+            Task::SeqElem(nodes, index) => self.run_sequence_from(nodes, index as usize),
             Task::CaptureClose { index, start } => {
                 // Normalize the span: in a lookbehind the capture body runs
                 // right-to-left, so the start is past the current position.
                 self.caps
-                    .set(index, (start.min(self.pos), start.max(self.pos)));
+                    .set(index as usize, (start.min(self.pos), start.max(self.pos)));
                 true
             }
             Task::GreedyRepeat { repeat, count } => {
@@ -1116,15 +1126,15 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 if negate {
                     // The sub-match succeeded but the assertion is negated:
                     // fail, discarding the sub-match's choices and captures.
-                    self.caps.rollback(mark);
-                    self.truncate_choices(cut);
+                    self.caps.rollback(mark as usize);
+                    self.truncate_choices(cut as usize);
                     false
                 } else {
                     // Positive assertion: commit to this sub-match path
                     // (captures persist), reset the position, and drop the
                     // sub-match's choice points.
                     self.pos = start;
-                    self.truncate_choices(cut);
+                    self.truncate_choices(cut as usize);
                     true
                 }
             }
@@ -1154,7 +1164,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 negate
             }
             Task::ClassAdvance { len } => {
-                self.pos = advance(self.pos, self.dir, len);
+                self.pos = advance(self.pos, self.dir, len as usize);
                 true
             }
             Task::FastShrink { state, level } => {
@@ -1171,7 +1181,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 };
                 // The continuation at `level` iterations failed; shrink to
                 // `level - 1` (no lower level below the minimum exists).
-                if (level as u32) <= min {
+                if level <= min {
                     // This shrink chain is exhausted: the pending slot (if any)
                     // was not re-armed, so return it to the pool.
                     self.release_pending_cont();
@@ -1191,10 +1201,11 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 let level = level - 1;
                 let (pos, span) = {
                     let consumed = &self.fast_shrink[slot].consumed;
+                    let level_index = level as usize;
                     let pos = if level == 0 {
                         entry_pos
                     } else {
-                        consumed[level]
+                        consumed[level_index]
                     };
                     let span = if level == 0 {
                         None
@@ -1203,8 +1214,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         // (consumed[level-1], consumed[level]); normalize for
                         // right-to-left matching in a lookbehind.
                         Some((
-                            consumed[level - 1].min(consumed[level]),
-                            consumed[level - 1].max(consumed[level]),
+                            consumed[level_index - 1].min(consumed[level_index]),
+                            consumed[level_index - 1].max(consumed[level_index]),
                         ))
                     };
                     (pos, span)
@@ -1232,8 +1243,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
                         Task::FastShrink { state, level };
                     self.choices.push(Choice {
                         pos,
-                        mark: base_mark,
-                        cont: slot,
+                        mark: as_u32(base_mark),
+                        cont: as_u32(slot),
                     });
                 } else {
                     self.push_choice_at(pos, base_mark, Task::FastShrink { state, level });
@@ -1260,7 +1271,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 // structural node itself runs now. A trailing structural
                 // element needs no no-op continuation task.
                 if index + 1 < nodes.len() {
-                    self.tasks.push(Task::SeqElem(nodes, index + 1));
+                    self.tasks.push(Task::SeqElem(nodes, as_u32(index + 1)));
                 }
                 return self.step_node(node);
             }
@@ -1352,7 +1363,9 @@ impl<'a, 'i> Matcher<'a, 'i> {
                             let len = string_units(&self.ctx, string);
                             match committed {
                                 None => committed = Some(len),
-                                Some(_) => self.push_choice(Task::ClassAdvance { len }),
+                                Some(_) => {
+                                    self.push_choice(Task::ClassAdvance { len: as_u32(len) })
+                                }
                             }
                         }
                     }
@@ -1411,7 +1424,7 @@ impl<'a, 'i> Matcher<'a, 'i> {
                     // CaptureMatcher).
                     self.caps.set(*index, (start, start));
                     self.tasks.push(Task::CaptureClose {
-                        index: *index,
+                        index: as_u32(*index),
                         start,
                     });
                     self.step_node(node)
@@ -1481,8 +1494,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
             negate,
             start,
             outer_dir: self.dir,
-            mark,
-            cut,
+            mark: as_u32(mark),
+            cut: as_u32(cut),
         });
         self.dir = sub_dir;
         self.step_node(node)
@@ -1495,15 +1508,16 @@ impl<'a, 'i> Matcher<'a, 'i> {
             return false;
         };
         self.pos = choice.pos;
-        self.caps.rollback(choice.mark);
+        self.caps.rollback(choice.mark as usize);
         // Reuse the task buffer (the continuation is shallow, so this rarely
         // allocates after the first restore). Copy the slot out before it is
         // released or handed off to a shrink re-arm; its top task is the
         // restored resume.
-        let saved = if choice.cont < CONT_SLOTS_INLINE {
-            &self.cont_inline[choice.cont]
+        let cont = choice.cont as usize;
+        let saved = if cont < CONT_SLOTS_INLINE {
+            &self.cont_inline[cont]
         } else {
-            &self.cont_arena[choice.cont - CONT_SLOTS_INLINE]
+            &self.cont_arena[cont - CONT_SLOTS_INLINE]
         };
         self.tasks.clear();
         self.tasks.extend_from_slice(saved);
@@ -1512,9 +1526,9 @@ impl<'a, 'i> Matcher<'a, 'i> {
             // dispatch is the FastShrink re-arm, which patches the slot's top
             // task instead of freeing and re-copying it.
             debug_assert!(self.pending_cont_slot.is_none());
-            self.pending_cont_slot = Some(choice.cont);
+            self.pending_cont_slot = Some(cont);
         } else {
-            self.cont_free.push(choice.cont);
+            self.cont_free.push(cont);
         }
         true
     }
@@ -1577,8 +1591,8 @@ impl<'a, 'i> Matcher<'a, 'i> {
                 cur,
                 base_mark,
                 Task::FastShrink {
-                    state: slot as u32,
-                    level: cnt as usize,
+                    state: as_u32(slot),
+                    level: cnt,
                 },
             );
         } else {
@@ -3361,12 +3375,13 @@ mod tests {
         fn assert_copy<T: Copy>() {}
         assert_copy::<Task<'static>>();
         assert_copy::<Choice>();
-        assert!(std::mem::size_of::<Task<'static>>() <= 32);
-        assert!(std::mem::size_of::<Option<Task<'static>>>() <= 32);
-        assert!(std::mem::size_of::<Choice>() <= 24);
-        assert!(std::mem::size_of::<SmallStack<Task<'static>, TASK_STACK_INLINE>>() <= 288);
-        // Choice is 24 bytes; the inline 4-slot stack is 96 + len + spill vec.
-        assert!(std::mem::size_of::<SmallStack<Choice, CHOICE_STACK_INLINE>>() <= 128);
+        assert!(std::mem::size_of::<Task<'static>>() <= 24);
+        assert!(std::mem::size_of::<Option<Task<'static>>>() <= 24);
+        assert!(std::mem::size_of::<Choice>() <= 16);
+        assert!(std::mem::size_of::<SmallStack<Task<'static>, TASK_STACK_INLINE>>() <= 224);
+        // Task is 24 bytes / Choice is 16 bytes: 8*24 + len + spill vec, and
+        // 4*16 + len + spill vec respectively.
+        assert!(std::mem::size_of::<SmallStack<Choice, CHOICE_STACK_INLINE>>() <= 96);
     }
 
     #[test]
@@ -3385,7 +3400,8 @@ mod tests {
         let choice = matcher.choices.as_slice().last().expect("shrink choice");
         assert_eq!(choice.pos, 3);
         let cont_slot = choice.cont;
-        let Some(Task::FastShrink { state, level }) = matcher.cont_top_task(cont_slot) else {
+        let Some(Task::FastShrink { state, level }) = matcher.cont_top_task(cont_slot as usize)
+        else {
             panic!("greedy_simple did not arm a FastShrink task");
         };
         assert_eq!(level, 3);
@@ -3415,7 +3431,7 @@ mod tests {
         let Some(Task::FastShrink {
             state: next_state,
             level: next_level,
-        }) = matcher.cont_top_task(choice.cont)
+        }) = matcher.cont_top_task(choice.cont as usize)
         else {
             panic!("re-arm did not produce a FastShrink task");
         };

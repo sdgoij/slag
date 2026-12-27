@@ -732,6 +732,19 @@ row on the VM (interleaved, 3 rounds): score 206/198/203 -> 217/213/206 (median
 203 -> 213, +4.9%); wall 9.90/10.35/10.12 s -> 9.43/9.58/9.93 s (median 10.12 ->
 9.58 s, -5.3%).**
 
+**Landed 2026-12-27 (follow-up, packed Task/Choice):** the rt13 profile put
+`run_sequence_from` 8.05% (`Task::SeqElem` push copy), `step_node` 7.29%
+(`CaptureClose`/Alternate/Repeat pushes), `run` 6.26%, `push_choice_at` 5.13%
+(Choice store). Packed the small non-position indices/counts to `u32` (guarded
+by a debug-asserting `as_u32`; positions stay `usize`): `Task` 32 -> 24 bytes
+(`SeqElem` index, `CaptureClose.index`, `AssertDone.mark/cut`, `ClassAdvance.len`,
+`FastShrink.level`) and `Choice` 24 -> 16 bytes (`mark`, `cont`). Layout pins
+updated (`Task <= 24`, `Option<Task> <= 24`, `Choice <= 16`, `SmallStack<Task,8>
+<= 224`, `SmallStack<Choice,4> <= 96`); 82 tests in all three seam modes; alloc
+rows unchanged (26 / 101). **Octane `regexp` row on the VM (interleaved, 3
+rounds): score 214/197/211 -> 218/221/221 (median 211 -> 221, +4.7%); wall
+9.62/10.23/9.66 s -> 9.32/9.30/9.32 s (median 9.66 -> 9.32 s, -3.5%).**
+
 ### P9. One shared search loop
 
 **Problem:** G, above.
