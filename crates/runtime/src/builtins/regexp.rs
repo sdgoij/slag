@@ -734,11 +734,35 @@ fn regexp_match_array(
     let last_index = matched.index;
     let has_indices = flags.d;
     let capturing_groups = compiled.capturing_groups;
-    let array = crate::builtins::array::array_create(agent, (capturing_groups + 1) as f64)?;
     // The result array and the nested groups/indices objects are Rust locals
     // across every property define below, each of which allocates.
+    let array = crate::builtins::array::array_create(agent, 0.0)?;
     let mut roots = crux::heap::RootScope::new();
     roots.root_box(array);
+    // Group 0 and each capture: `dense_append_fresh` pushes each element
+    // straight into the array (which roots it as soon as it is stored), so
+    // there is no Rust-heap staging `Vec` invisible to precise roots and no
+    // per-element length mirror / generation bump; `publish_dense_length`
+    // does those once after the fill. A `false` means the receiver no longer
+    // has the fresh dense shape, so that element takes the exact define.
+    for (i, capture) in result.iter().enumerate() {
+        let value = match capture {
+            Some((s, e)) => Value::String(Handle::new(substring(string, *s, *e))),
+            None => Value::Undefined,
+        };
+        if !array.dense_append_fresh(i as u64, value) {
+            array.create_data_property_index(i as u64, value)?;
+        }
+    }
+    array.publish_dense_length();
+    debug_assert_eq!(
+        array.array_length_dense(),
+        Some((capturing_groups + 1) as u64)
+    );
+    // The string keys are defined after the dense elements; observable
+    // [[OwnPropertyKeys]] order is integer indices ascending first, then
+    // strings in insertion order, so `index, input, groups, indices` is
+    // unchanged regardless of when the dense run was filled.
     array.create_data_property_key(&match_index_key(), Value::Number(last_index as f64))?;
     array.create_data_property_key(&input_key(), input)?;
     // The `groups` object (only when the pattern has any GroupName). Keys
@@ -760,27 +784,20 @@ fn regexp_match_array(
         Value::Undefined
     };
     array.create_data_property_key(&groups_key(), groups)?;
-    // Group 0 and each capture.
-    for (i, capture) in result.iter().enumerate() {
-        let value = match capture {
-            Some((s, e)) => Value::String(Handle::new(substring(string, *s, *e))),
-            None => Value::Undefined,
-        };
-        array.create_data_property_index(i as u64, value)?;
-    }
     // `d` flag: the indices array with named groups (spec MakeIndicesArray).
     if has_indices {
-        let indices_obj =
-            crate::builtins::array::array_create(agent, (capturing_groups + 1) as f64)?;
+        let indices_obj = crate::builtins::array::array_create(agent, 0.0)?;
         roots.root_box(indices_obj);
         for (i, capture) in result.iter().enumerate() {
             let pair = match capture {
                 Some((s, e)) => pair_array(agent, *s, *e)?,
                 None => Value::Undefined,
             };
-            roots.root_value(pair);
-            indices_obj.create_data_property_index(i as u64, pair)?;
+            if !indices_obj.dense_append_fresh(i as u64, pair) {
+                indices_obj.create_data_property_index(i as u64, pair)?;
+            }
         }
+        indices_obj.publish_dense_length();
         let groups_indices = if compiled.has_group_names {
             let groups_indices = JsObject::ordinary_object_create(None);
             roots.root_box(groups_indices);
@@ -804,23 +821,20 @@ fn regexp_match_array(
 }
 
 fn pair_array(agent: &mut Agent, start: usize, end: usize) -> Result<Value, JsError> {
-    let pair = crate::builtins::array::array_create(agent, 2.0)?;
-    pair.create_data_property_index(
-        0,
-        Value::Number(if start == usize::MAX {
+    let pair = crate::builtins::array::array_create(agent, 0.0)?;
+    let mut roots = crux::heap::RootScope::new();
+    roots.root_box(pair);
+    for (i, bound) in [start, end].into_iter().enumerate() {
+        let value = Value::Number(if bound == usize::MAX {
             f64::NAN
         } else {
-            start as f64
-        }),
-    )?;
-    pair.create_data_property_index(
-        1,
-        Value::Number(if end == usize::MAX {
-            f64::NAN
-        } else {
-            end as f64
-        }),
-    )?;
+            bound as f64
+        });
+        if !pair.dense_append_fresh(i as u64, value) {
+            pair.create_data_property_index(i as u64, value)?;
+        }
+    }
+    pair.publish_dense_length();
     Ok(Value::Object(pair))
 }
 
@@ -2380,6 +2394,72 @@ mod tests {
                 .unwrap()
                 .to_string(),
             "null"
+        );
+    }
+
+    #[test]
+    fn exec_result_array_shape_attributes_and_order() {
+        // The dense-extend result array must be indistinguishable from the
+        // per-index define it replaced: canonical w/e/c elements (including the
+        // `undefined` for an unmatched capture), `length` non-enumerable, the
+        // string keys inserted `length, index, input, groups, indices`, and
+        // integer keys enumerated before them in ascending order.
+        assert_eq!(
+            text(
+                "(function(){ \
+                 var m = /(a)?b(c)/d.exec('bc'); \
+                 var d0 = Object.getOwnPropertyDescriptor(m, '0'); \
+                 var d1 = Object.getOwnPropertyDescriptor(m, '1'); \
+                 var dl = Object.getOwnPropertyDescriptor(m, 'length'); \
+                 var di = Object.getOwnPropertyDescriptor(m, 'index'); \
+                 return [ \
+                   Object.getOwnPropertyNames(m).join(','), \
+                   m.length, \
+                   m[1] === undefined, \
+                   [d0.writable, d0.enumerable, d0.configurable].join(','), \
+                   [d1.writable, d1.enumerable, d1.configurable].join(','), \
+                   [dl.writable, dl.enumerable, dl.configurable].join(','), \
+                   [di.writable, di.enumerable, di.configurable].join(',') \
+                 ].join('|'); \
+                 })()"
+            ),
+            "0,1,2,length,index,input,groups,indices|3|true|true,true,true|true,true,true|true,false,false|true,true,true"
+        );
+        // `d` flag: dense indices array, pair arrays built dense, an absent
+        // capture stays `undefined`, and the `groups` key exists as undefined
+        // without named groups.
+        assert_eq!(
+            text(
+                "(function(){ \
+                 var ix = /(a)?b(c)/d.exec('bc').indices; \
+                 var p0 = Object.getOwnPropertyDescriptor(ix, '0'); \
+                 var pl = Object.getOwnPropertyDescriptor(ix[0], 'length'); \
+                 return [ \
+                   ix.length, \
+                   ix[0][0], ix[0][1], ix[1] === undefined, ix[2][0], ix[2][1], \
+                   Object.getOwnPropertyNames(ix).join(','), \
+                   ix.groups === undefined, \
+                   [p0.writable, p0.enumerable, p0.configurable].join(','), \
+                   [pl.writable, pl.enumerable, pl.configurable].join(','), \
+                   ix[0].length \
+                 ].join('|'); \
+                 })()"
+            ),
+            "3|0|2|true|1|2|0,1,2,length,groups|true|true,true,true|true,false,false|2"
+        );
+        // Named-group indices object keeps source key order.
+        assert_eq!(
+            text(
+                "(function(){ \
+                 var m = /(?<y>\\d{4})-(?<m>\\d{2})/d.exec('2024-12'); \
+                 return [ \
+                   m.indices.groups.y[0], m.indices.groups.m[1], \
+                   Object.getOwnPropertyNames(m.indices.groups).join(','), \
+                   Object.getOwnPropertyNames(m.groups).join(',') \
+                 ].join('|'); \
+                 })()"
+            ),
+            "0|7|y,m|y,m"
         );
     }
 

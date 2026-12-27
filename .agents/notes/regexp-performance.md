@@ -567,6 +567,20 @@ min of 4): exec -12%, replace -16%, global exec -25%, split -35%, named -28%,
 split_cap -31%, legacy-row -19%. **Octane `regexp` row on the VM (interleaved,
 2 rounds): score 91.7/92.2 -> 118/118, wall 18.9 s -> 14.9 s.**
 
+**Landed 2026-12-26 (follow-up, dense match-result arrays):** `regexp_match_array`,
+the `d`-flag `indices` array and `pair_array` now create an empty array and
+append each element with `JsObject::dense_append_fresh` (fresh-dense check,
+write barrier + push + authoritative length; no allocation, so the array roots
+the element), falling back to `create_data_property_index` if the shape ever
+degrades, then `publish_dense_length()` once (length mirror + generation).
+String keys (`index`, `input`, `groups`, `indices`) are defined after the fill;
+own-property order is unchanged (integer indices ascending, then string keys
+in insertion order). Test `exec_result_array_shape_attributes_and_order`;
+`/tmp/rxshape.js` output identical to the baseline binary (also under
+`--gc-stress`/`--nursery-stress`). Host microbench is flat within noise; Octane
+`regexp` row on the VM (interleaved, 3 rounds): wall 15.04/15.46/14.99 ->
+14.95/14.98/14.77, score 118/114/117 -> 119/118/120.
+
 ### P9. One shared search loop
 
 **Problem:** G, above.
