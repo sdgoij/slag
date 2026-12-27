@@ -411,4 +411,20 @@ fn perf() {
             assert_eq!(nine_match, 0.0, "boolean match_end_at should not allocate");
         }
     }
+
+    // P6: an alternation under a repeat is VM-selected; the AST engine
+    // snapshots a choice per iteration, while the boolean VM lane allocates
+    // nothing.
+    {
+        let alt_rep = re("(a|b)+", "");
+        let alt_input: Vec<u16> = "ab".repeat(50).encode_utf16().collect();
+        let alt_allocs = count_allocs("allocs: P6 /(a|b)+/ boolean", || {
+            assert!(alt_rep.search_end_at(&alt_input, 0).is_some());
+        });
+        if forced_ast {
+            assert!(alt_allocs > 0.0, "AST alternation repeat should allocate");
+        } else {
+            assert_eq!(alt_allocs, 0.0, "VM alternation repeat should not allocate");
+        }
+    }
 }

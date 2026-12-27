@@ -1415,13 +1415,76 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
-/// Whether the default (unset seam) selects the VM for this pattern. The scan
-/// plan wins on whole-program simple loops, and a nested repeat under a
-/// mandatory count (`min >= 2`) is where the AST failure memo is disabled and
-/// backtracking can blow up. Other shapes measure equal or slower on the VM
-/// and stay on the AST engine.
+/// Whether the default (unset seam) selects the VM for this pattern.
+///
+/// The table is keyed on parsed `Node` features; each rule was the measured
+/// winner on this host (min of 5 samples per process, 3 interleaved AST/VM
+/// process pairs, ns/iter unless noted):
+///
+/// * Whole-program simple-repeat scan plan — `/a+/` 0.26x, lazy `a+?` 0.34x,
+///   `[a-zA-Z_0-9]+` 0.21-0.40x, `(a+)` 0.14-0.53x, `/a+/i` 0.28x,
+///   `\p{L}+/u` 0.77x, `(ab)+` 0.40x.
+/// * Nested repeat under a mandatory count (`min >= 2`) — `(a+){3,}b` 0.017x;
+///   the AST failure memo is disabled under such an ancestor.
+/// * Alternation under an iterating repeat (`max` unbounded or `>= 2`) —
+///   `(a|aa)+$` 154 ms -> 62 us (0.0004x), `(a|b)+` 0.71x on short input /
+///   0.44x on 50k, `(?:(a)|b)*c` 0.63-0.76x. Alternation outside a repeat
+///   stays AST: `(foo|bar)baz` measured 1.42x slower on the VM, and a bare
+///   `a|b` is linear on the AST already.
+///
+/// Every other shape measured equal or slower on the general VM and keeps the
+/// AST matcher: literals (`abc` 1.67-1.82x slower on short input, 1.01x on
+/// 100k where the shared P4 prefix scan dominates), folded literals (1.66x
+/// short), boundaries (`\bab\b` 1.40x), dot/any (`.*foo` 1.49x), bounded
+/// repeats (`\d{6}` 1.62x on a short hit, 0.90x on a long failing scan),
+/// optional repeats (`a?b` 1.32x on a short miss, `(a)?b` 1.70x), sequential
+/// repeats (`a*a*a*a*b` 1.00-1.35x, `a*b` 1.44x at length 200, `a+b` 1.53x,
+/// `[a-z]+[0-9]+` 1.43x short / 11.3x on 50k, `(\d*)(\D*)` 2.22x short /
+/// 13.0x on 1k), nested min-1 repeats (`(a+)+b` 1.12-1.20x), and mixed
+/// repeat/capture shapes like `(?:(\w+):\/\/)([^\/:]*)(:(\d+))?` (0.64x
+/// on many short words, but 3.07x on a short match and 11.8x on a long word,
+/// so input-dependent). Declined constructs (backrefs, lookarounds, `\q{...}`)
+/// select the AST path here and `compile_program` returns `None` for them.
 pub(crate) fn auto_prefers_vm(program: &Node) -> bool {
-    compile_scan_program(program).is_some() || has_nested_repeat_under_mandatory(program)
+    compile_scan_program(program).is_some()
+        || has_nested_repeat_under_mandatory(program)
+        || has_alternation_under_repeat(program)
+}
+
+/// An alternation inside a repeat that can iterate twice: the combination of a
+/// split and an unbounded/iterated repeat is what makes the AST backtracking
+/// exponential (`(a|aa)+$`), while the general VM stays linear. A `?` repeat
+/// (`max == 1`) has no such blowup and measured slower on the VM, so it does
+/// not qualify.
+fn has_alternation_under_repeat(node: &Node) -> bool {
+    match node {
+        Node::Repeat {
+            node: body, max, ..
+        } => {
+            let iterates_twice = max.is_none_or(|max| max >= 2);
+            (iterates_twice && contains_alternate(body)) || has_alternation_under_repeat(body)
+        }
+        Node::Sequence(nodes) => nodes.iter().any(has_alternation_under_repeat),
+        Node::Alternate(alts) => alts
+            .iter()
+            .any(|alt| alt.iter().any(has_alternation_under_repeat)),
+        Node::Capture { node, .. }
+        | Node::Lookahead { node, .. }
+        | Node::Lookbehind { node, .. } => has_alternation_under_repeat(node),
+        _ => false,
+    }
+}
+
+fn contains_alternate(node: &Node) -> bool {
+    match node {
+        Node::Alternate(_) => true,
+        Node::Sequence(nodes) => nodes.iter().any(contains_alternate),
+        Node::Repeat { node, .. }
+        | Node::Capture { node, .. }
+        | Node::Lookahead { node, .. }
+        | Node::Lookbehind { node, .. } => contains_alternate(node),
+        _ => false,
+    }
 }
 
 fn has_nested_repeat_under_mandatory(node: &Node) -> bool {
@@ -1947,9 +2010,19 @@ mod tests {
             ("\\b", ""),
             ("\\B", ""),
             ("abc", ""),
+            ("abc", "i"),
             ("a|b", ""),
+            ("(foo|bar|baz|qux)", ""),
+            ("(foo|bar)baz", ""),
+            ("(a|b)?", ""),
+            ("(a|b)?c", ""),
+            ("a?b", ""),
+            ("(a)?b", ""),
+            ("a+b", ""),
+            ("[a-z]+[0-9]+", ""),
             ("\\d{6}", ""),
             ("a*a*a*a*b", ""),
+            ("a*a*b", ""),
             ("(a+)+b", ""),
             ("(\\d*)(\\D*)", "g"),
             ("\\bQBZPbageby_cynprubyqre\\b", ""),
@@ -1973,6 +2046,12 @@ mod tests {
             ("\\p{L}+", "u"),
             ("(a+){3,}b", ""),
             ("(a+){2}b", ""),
+            ("(a|aa)+$", ""),
+            ("(a|b)+", ""),
+            ("(?:(a)|b)*c", ""),
+            ("(?:a|aa){2,}b", ""),
+            ("(a|b){2}", ""),
+            ("(a|b)+?", ""),
         ] {
             let re = compile(&units(pattern), flags(flag_text)).unwrap();
             assert!(
@@ -1989,6 +2068,58 @@ mod tests {
         }
         for forced_vm in ["1", "true", "on", "yes"] {
             assert_eq!(mode_from(Some(forced_vm)), Mode::Vm);
+        }
+    }
+
+    #[test]
+    fn alternation_under_repeat_selects_the_general_vm() {
+        for (pattern, flag_text) in [
+            ("(a|aa)+$", ""),
+            ("(a|b)+", ""),
+            ("(?:(a)|b)*c", ""),
+            ("(?:a|aa){2,}b", ""),
+            ("(a|b){2}", ""),
+            ("(?:(a)|b)+?", "i"),
+        ] {
+            let re = compile(&units(pattern), flags(flag_text)).unwrap();
+            assert!(
+                selects(Mode::Auto, &re.program),
+                "/{pattern}/{flag_text} should default to the VM"
+            );
+            let program = compile_program(&re.program)
+                .unwrap_or_else(|| panic!("/{pattern}/{flag_text} should compile for the VM"));
+            assert!(
+                program.scan.is_none(),
+                "/{pattern}/{flag_text} expected general VM"
+            );
+        }
+        for (pattern, flag_text) in [
+            ("(a|b)?", ""),
+            ("(a|b)?c", ""),
+            ("(a|b)", ""),
+            ("(foo|bar)baz", ""),
+            ("(a+)+b", ""),
+        ] {
+            let re = compile(&units(pattern), flags(flag_text)).unwrap();
+            assert!(
+                !selects(Mode::Auto, &re.program),
+                "/{pattern}/{flag_text} should stay on the AST engine"
+            );
+        }
+    }
+
+    #[test]
+    fn declined_constructs_stay_on_the_ast_engine() {
+        for (pattern, flag_text) in [("(a+)\\1", ""), ("(?=a)a", ""), ("(?<=a)b", "")] {
+            let re = compile(&units(pattern), flags(flag_text)).unwrap();
+            assert!(
+                !selects(Mode::Auto, &re.program),
+                "/{pattern}/{flag_text} should default to the AST engine"
+            );
+            assert!(
+                compile_program(&re.program).is_none(),
+                "/{pattern}/{flag_text} should be declined by the VM"
+            );
         }
     }
 

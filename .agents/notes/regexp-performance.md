@@ -372,6 +372,27 @@ and from exponential blowup.
 **Measurement:** full `tests/perf.rs` in both seam modes; Octane `regexp` row
 (reference: 45.8 score / 36.25 s wall on 2026-12-18).
 
+**Landed 2026-12-26:** re-measured the shape split after P1-P5 (3 interleaved
+AST/VM process pairs, min of 5 samples per process, ns/iter). The VM is still
+slower on most simple shapes, so those stay AST: literals 1.53-1.82x
+(`abc` short), folded literals 1.66x, boundaries 1.40x, `.*foo` 1.49x,
+bounded repeats 1.62x short, optional repeats 1.32-1.70x, sequential repeats
+(`a*a*a*a*b` 1.00-1.35x, `[a-z]+[0-9]+` 11.3x at 50k, `(\d*)(\D*)` 13.0x),
+nested min-1 repeats 1.12-1.20x, and the mixed URL shape flips 0.64x (many
+short words) to 11.8x (long word). The new rule is **alternation under an
+iterating repeat** (`max` unbounded or `>= 2`): `(a|aa)+$` 154.6 ms -> 61.6 us
+(0.0004x), `(a|b)+` 0.71x short / 0.44x at 50k, `(?:(a)|b)*c` 0.63-0.76x;
+`?` repeats and alternation outside a repeat stay AST (`(foo|bar)baz` 1.42x
+slower on VM, bare `a|b` parity). `auto_prefers_vm` = scan plan OR nested
+repeat under `min >= 2` OR alternation under an iterating repeat;
+`has_alternation_under_repeat`/`contains_alternate` walk the parsed `Node`.
+`compile_program` returning `None` still falls back to AST for backrefs,
+lookarounds and `\q{...}` classes. Tests: `default_heuristic_picks_engine_by_shape`
+expanded, `alternation_under_repeat_selects_the_general_vm`,
+`declined_constructs_stay_on_the_ast_engine`; harness row `allocs: P6
+/(a|b)+/ boolean` 0.00 on VM/auto and 208.00 on forced AST. No existing harness
+timing row changed selection.
+
 ### P7. Reduce AST choice allocations
 
 **Problem:** C, above.
