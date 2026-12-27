@@ -303,6 +303,10 @@ pub struct SourceInfo {
     /// small-string buffer), so holding it by value made the 208-byte context
     /// copy four more words per call and per resume.
     pub full: Option<std::rc::Rc<JsString>>,
+    /// The offset of `slice` within `full`, for a host that reports the
+    /// function's original line and column: a snapshot restore pads its
+    /// carried source so the frame positions match the module it came from.
+    pub start: u32,
     /// The `full` text's site identity (`source_site_identity`), shared so the
     /// body cache does not resolve its own text per closure
     /// (`shared_function_body_at`).
@@ -1017,6 +1021,7 @@ impl EcmaFunction {
                 self.source_info = Some(std::rc::Rc::new(SourceInfo {
                     slice: None,
                     full: Some(text),
+                    start: 0,
                     key: 0,
                 }))
             }
@@ -1939,6 +1944,7 @@ fn shared_source_info(
         let info = std::rc::Rc::new(SourceInfo {
             slice: Some(slice),
             full: Some(full),
+            start,
             key: source_key,
         });
         cache.borrow_mut().insert(key, info.clone());
@@ -2058,6 +2064,7 @@ fn source_info_with_slice(
     std::rc::Rc::new(SourceInfo {
         slice: Some(slice),
         full,
+        start: span.start,
         key,
     })
 }
@@ -3094,9 +3101,44 @@ pub fn instantiate_function_from_source(
         std::rc::Rc::new(SourceInfo {
             slice: Some(JsString::clone(&full)),
             full: Some(full),
+            start: f.span.start,
             key,
         })
     });
+    instantiate_parsed_function(agent, f, environment, proto, source_info, strict)
+}
+
+/// A function restored from a snapshot: parsed from `full` (the carried slice
+/// padded so its spans report the original module's line and column), with
+/// `slice` as its `Function.prototype.toString` text.
+pub(crate) fn instantiate_restored_function(
+    agent: &mut Agent,
+    f: &syntax::ast::Function,
+    environment: EnvRef,
+    proto: Handle<JsObject>,
+    slice: JsString,
+    full: JsString,
+    strict: bool,
+) -> Result<Value, JsError> {
+    let key = source_site_identity(&full);
+    let full = std::rc::Rc::new(full);
+    let source_info = Some(std::rc::Rc::new(SourceInfo {
+        slice: Some(slice),
+        full: Some(full),
+        start: f.span.start,
+        key,
+    }));
+    instantiate_parsed_function(agent, f, environment, proto, source_info, strict)
+}
+
+fn instantiate_parsed_function(
+    agent: &mut Agent,
+    f: &syntax::ast::Function,
+    environment: EnvRef,
+    proto: Handle<JsObject>,
+    source_info: Option<std::rc::Rc<SourceInfo>>,
+    strict: bool,
+) -> Result<Value, JsError> {
     // A dynamic function's AST is built for this one instantiation and dropped
     // when the call returns, so the site caches can never answer for it: the
     // body cache is keyed by the node's address (and the params cache by the

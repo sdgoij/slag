@@ -546,6 +546,9 @@ enum Record {
         /// in, when it had one: a restored function keeps the name its stack
         /// frames and dynamic-import referrers report.
         declaring: Option<Vec<u16>>,
+        /// The line and column the function's source started at in its
+        /// declaring script or module, when known.
+        location: Option<(u32, u32)>,
         strict: bool,
         environment: u32,
         home: u32,
@@ -3031,6 +3034,7 @@ fn write_record(
                         grammar,
                         &source,
                         declaring_code_name(agent, &function),
+                        function_source_location(agent, &function),
                         strict,
                         environment,
                         carried,
@@ -3049,6 +3053,7 @@ fn write_record(
                     Grammar::Arrow,
                     &source,
                     declaring_code_name(agent, &function),
+                    function_source_location(agent, &function),
                     strict,
                     environment,
                     Carried::Arrow(Some(class)),
@@ -3067,6 +3072,7 @@ fn write_record(
                     Grammar::Class,
                     &source,
                     declaring_code_name(agent, &function),
+                    function_source_location(agent, &function),
                     true,
                     environment,
                     Carried::Class {
@@ -3567,6 +3573,27 @@ fn declaring_code_name(agent: &Agent, function: &Handle<Function>) -> Option<JsS
     }
 }
 
+/// The line and column the function's source started at in the script or
+/// module it was declared in, read from its carried source info: the offset of
+/// its slice within the full text it was parsed from.
+fn function_source_location(agent: &Agent, function: &Handle<Function>) -> Option<(u32, u32)> {
+    let record = agent.ecma_function(&function.id())?;
+    let info = record.source_info.as_ref()?;
+    let units = info.full.as_ref()?.as_slice();
+    let limit = usize::try_from(info.start).ok()?.min(units.len());
+    let mut line = 1u32;
+    let mut column = 1u32;
+    for unit in &units[..limit] {
+        if *unit == u16::from(b'\n') {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    Some((line, column))
+}
+
 /// Write a JavaScript function as the source text it can be rebuilt from, its
 /// [[Strict]], the environment chain it closed over, and its object part — the
 /// same prototype/extensible/properties triple an object gets, because a
@@ -3584,6 +3611,7 @@ fn write_function(
     grammar: Grammar,
     source: &JsString,
     declaring: Option<JsString>,
+    location: Option<(u32, u32)>,
     strict: bool,
     environment: Option<EnvRef>,
     carried: Carried,
@@ -3641,6 +3669,14 @@ fn write_function(
         Some(name) => {
             body.push(1);
             write_units(body, name.as_slice());
+        }
+        None => body.push(0),
+    }
+    match location {
+        Some((line, column)) => {
+            body.push(1);
+            write_u32(body, line);
+            write_u32(body, column);
         }
         None => body.push(0),
     }
@@ -4301,6 +4337,14 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
             } else {
                 None
             };
+            let location = if reader.u8().ok_or(DecodeError::Truncated)? == 1 {
+                Some((
+                    reader.u32().ok_or(DecodeError::Truncated)?,
+                    reader.u32().ok_or(DecodeError::Truncated)?,
+                ))
+            } else {
+                None
+            };
             let proto = reader.u32().ok_or(DecodeError::Truncated)?;
             let extensible = reader.u8().ok_or(DecodeError::Truncated)? != 0;
             let deferred = reader.u8().ok_or(DecodeError::Truncated)? != 0;
@@ -4314,6 +4358,7 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
                 grammar,
                 source,
                 declaring,
+                location,
                 strict,
                 environment,
                 home,
@@ -5256,6 +5301,7 @@ impl Builder<'_> {
                 grammar,
                 source,
                 declaring,
+                location,
                 strict,
                 environment: environment_serial,
                 home,
@@ -5280,9 +5326,13 @@ impl Builder<'_> {
                     )));
                 }
                 let function = match grammar {
-                    Grammar::Function => {
-                        self.build_function(source, *strict, *environment_serial, *proto)?
-                    }
+                    Grammar::Function => self.build_function(
+                        source,
+                        *location,
+                        *strict,
+                        *environment_serial,
+                        *proto,
+                    )?,
                     Grammar::Class => self.build_class_function(
                         source,
                         *heritage,
@@ -6739,6 +6789,7 @@ impl Builder<'_> {
     fn build_function(
         &mut self,
         source: &[u16],
+        location: Option<(u32, u32)>,
         strict: bool,
         environment: u32,
         proto: u32,
@@ -6749,7 +6800,21 @@ impl Builder<'_> {
         let text = String::from_utf16(source).map_err(|_| {
             DecodeError::UnrebuildableFunction("its source is not valid UTF-16".into())
         })?;
-        let parsed = parse_carried_function(&text).map_err(|plain| {
+        // Pad the parsed text with the newlines and spaces that precede the
+        // function in its declaring module, so restored frames report the
+        // module's line and column; the slice keeps the original text for
+        // `Function.prototype.toString`.
+        let mut full = String::new();
+        if let Some((line, column)) = location {
+            for _ in 1..line.max(1) {
+                full.push('\n');
+            }
+            for _ in 1..column.max(1) {
+                full.push(' ');
+            }
+        }
+        full.push_str(&text);
+        let parsed = parse_carried_function(&full).map_err(|plain| {
             DecodeError::UnrebuildableFunction(format!(
                 "its source does not parse as a function expression: {plain}"
             ))
@@ -6760,12 +6825,13 @@ impl Builder<'_> {
         // registration the running context it reads; it is popped on every
         // path, so a failed restore leaves the agent's stack as it found it.
         self.agent.push_bootstrap_context(realm);
-        let value = crate::function::instantiate_function_from_source(
+        let value = crate::function::instantiate_restored_function(
             self.agent,
             &parsed,
             environment,
             proto,
-            Some(JsString::from_utf16(source)),
+            JsString::from_utf16(source),
+            JsString::from_utf8(&full),
             strict,
         );
         self.agent.roots.execution_context_stack.pop();

@@ -8593,7 +8593,7 @@ local;
             .compile_module(
                 "src/main.js",
                 Some("src/main.js"),
-                "export function boom() { throw new Error('boom'); }",
+                "const leading = 1;\n\nfunction helper() {}\n\nexport function boom() {\n  throw new Error('boom');\n}\n",
             )
             .unwrap();
         writer.register_module("src/main.js", &module).unwrap();
@@ -8626,8 +8626,8 @@ local;
             .as_string()
             .unwrap_or_default();
         assert!(
-            stack.contains("boom (src/main.js:"),
-            "the restored stack names the declaring module: {stack}"
+            stack.contains("boom (src/main.js:6:"),
+            "the restored stack keeps the module path and line: {stack}"
         );
     }
 
