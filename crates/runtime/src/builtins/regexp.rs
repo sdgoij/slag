@@ -1837,9 +1837,45 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
             }
         }
     }
+    let plain_replacement = !functional
+        && replace_text
+            .as_ref()
+            .is_some_and(|text| !text.as_slice().contains(&(b'$' as u16)));
+    let source = string.as_slice();
     let mut accumulated: Vec<u16> = Vec::new();
+    if plain_replacement && replace_text.as_ref().is_some_and(|text| text.is_empty()) {
+        // Deleting matched spans can only shrink the input, so an empty plain
+        // replacement cannot exceed the input length.
+        accumulated.reserve(string_length);
+    }
     let mut next_source_position = 0usize;
     for hit in results {
+        // A plain literal replacement on the intrinsic spans path has nothing
+        // observable to build: skip the matched string, captures vector,
+        // named-groups object, and GetSubstitution result. The per-append
+        // `append_units` checks still enforce the string-length limit.
+        if plain_replacement
+            && let Some(text) = replace_text.as_ref()
+            && let ReplaceHit::Spans(exec_spans) = &hit
+        {
+            let spans = &exec_spans.spans;
+            let (start, end) = spans
+                .captures
+                .first()
+                .copied()
+                .flatten()
+                .unwrap_or((spans.index, spans.index));
+            let position = spans.index.clamp(0, string_length);
+            let match_length = end.saturating_sub(start);
+            if position >= next_source_position {
+                let from = next_source_position.min(string_length);
+                let to = position.min(string_length).max(from);
+                append_units(&mut accumulated, &source[from..to])?;
+                append_units(&mut accumulated, text.as_slice())?;
+                next_source_position = position + match_length;
+            }
+            continue;
+        }
         // spec 22.2.7.3 step 10: LengthOfArrayLike reads `length` before the
         // `0`/`index`/capture/`groups` accesses (the trace fixtures observe
         // this order on an accessor-bearing result). On the intrinsic path the
@@ -1941,15 +1977,16 @@ fn symbol_replace(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Val
             )?
         };
         if position >= next_source_position {
-            let gap = substring(&string, next_source_position, position);
-            append_units(&mut accumulated, gap.as_slice())?;
+            let from = next_source_position.min(string_length);
+            let to = position.min(string_length).max(from);
+            append_units(&mut accumulated, &source[from..to])?;
             append_units(&mut accumulated, replacement_string.as_slice())?;
             next_source_position = position + match_length;
         }
     }
     if next_source_position < string_length {
-        let tail = substring(&string, next_source_position, string_length);
-        append_units(&mut accumulated, tail.as_slice())?;
+        let from = next_source_position.min(string_length);
+        append_units(&mut accumulated, &source[from..string_length])?;
     }
     Ok(Value::String(Handle::new(JsString::from_utf16(
         &accumulated,
@@ -3109,6 +3146,43 @@ mod tests {
             "a<1>b<2>"
         );
         assert_eq!(text(r#"'a1b2'.split(/(\d)/d).join('|')"#), "a|1|b|2|");
+    }
+
+    #[test]
+    fn replace_plain_literal_skips_match_materialization() {
+        assert_eq!(text("'abc'.replace(/b/g, '')"), "ac");
+        assert_eq!(text("'aaa'.replace(/a/g, 'x')"), "xxx");
+        assert_eq!(text("'a1b2'.replace(/(\\d)/g, '#')"), "a#b#");
+        assert_eq!(text("'a1b2'.replace(/(?<d>\\d)/g, '#')"), "a#b#");
+        assert_eq!(text("'ab'.replace(/x*/g, '-')"), "-a-b-");
+        // A replacement template with `$` still goes through GetSubstitution.
+        assert_eq!(text("'ab'.replace(/(a)(b)/, '$2$1')"), "ba");
+        assert_eq!(text("'a'.replace(/a/, '$$')"), "$");
+    }
+
+    #[test]
+    fn replace_plain_literal_still_uses_the_generic_custom_exec_path() {
+        assert_eq!(
+            text(
+                r#"(function(){
+                 var zero = 0, length = 0, groups = 0;
+                 var r = /a/g;
+                 r.exec = function(s){
+                   var i = this.lastIndex;
+                   if (i >= 2) return null;
+                   this.lastIndex = i + 1;
+                   var o = { index: i };
+                   Object.defineProperty(o, 'length', { get: function(){ length++; return 1; } });
+                   Object.defineProperty(o, '0', { get: function(){ zero++; return s[i]; } });
+                   Object.defineProperty(o, 'groups', { get: function(){ groups++; return undefined; } });
+                   return o;
+                 };
+                 var out = 'ab'.replace(r, 'X');
+                 return out + '|' + length + ',' + zero + ',' + groups;
+                 })()"#
+            ),
+            "XX|2,4,2"
+        );
     }
 
     #[test]
