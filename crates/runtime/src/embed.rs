@@ -1198,14 +1198,40 @@ impl Context {
     /// `snapshot::HostCallbacks` table, so a realm holding a Rust callback
     /// refuses the write and names it.
     pub fn write_snapshot(&mut self) -> Result<Vec<u8>, String> {
+        self.write_snapshot_with_modules(&[])
+    }
+
+    /// Write this realm's state and the given module records as a snapshot
+    /// blob.
+    ///
+    /// The realm's state is written as [`Context::write_snapshot`] writes it;
+    /// each module in `modules` is written as an item in the order given, so
+    /// [`read_snapshot_with_modules`](Self::read_snapshot_with_modules) hands
+    /// them back in the same order. A module travels with its source, the name
+    /// it was compiled under, its status, its environment and its evaluation
+    /// error: an evaluated module comes back evaluated, with its exports in the
+    /// environment they live in, and the name is the key it can be registered
+    /// under with [`register_module`](Self::register_module). Compile modules
+    /// with the specifier as their name (`compile_module(specifier,
+    /// Some(specifier), source)`) for that to be the specifier a host resolves.
+    ///
+    /// No host callbacks travel, as with [`Context::write_snapshot`]: a realm
+    /// holding a Rust callback (or a global holding a module namespace, which
+    /// is not a carryable value) refuses the write and names the offending
+    /// value.
+    pub fn write_snapshot_with_modules(&mut self, modules: &[JsModule]) -> Result<Vec<u8>, String> {
         let realm = self
             .agent
             .current_realm()
             .map_err(|error| error.to_string())?;
+        let items: Vec<crate::snapshot::SnapshotItem> = modules
+            .iter()
+            .map(|module| crate::snapshot::SnapshotItem::Module(module.as_api_module()))
+            .collect();
         let slots = [crate::snapshot::Slot {
             index: 0,
             realm,
-            items: &[],
+            items: &items,
             realm_global: true,
         }];
         let agent = &mut *self.agent;
@@ -1218,16 +1244,50 @@ impl Context {
     /// Restore a blob written by [`Context::write_snapshot`] onto this realm's
     /// global. A blob for another realm's builtins or word size is refused.
     pub fn read_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let modules = self.read_snapshot_with_modules(bytes)?;
+        if modules.is_empty() {
+            Ok(())
+        } else {
+            Err("the snapshot carries module records; use `read_snapshot_with_modules`".to_owned())
+        }
+    }
+
+    /// Restore a blob written by [`Context::write_snapshot_with_modules`] onto
+    /// this realm: its global state is applied and the module records the blob
+    /// carries are rebuilt and handed back in the order they were written. A
+    /// blob for another realm's builtins or word size is refused.
+    ///
+    /// Each rebuilt module keeps the state it was captured in (its status,
+    /// environment and evaluation error) and the name it was written under
+    /// ([`JsModule::name`]). Register a module under that specifier with
+    /// [`register_module`](Self::register_module) for later imports to resolve
+    /// to it; a module captured evaluated answers its namespace from the
+    /// environment it carries.
+    pub fn read_snapshot_with_modules(&mut self, bytes: &[u8]) -> Result<Vec<JsModule>, String> {
         let realm = self
             .agent
             .current_realm()
             .map_err(|error| error.to_string())?;
         let agent = &mut *self.agent;
-        crux::function::with_agent(agent as *mut Agent as *mut (), || {
+        let items = crux::function::with_agent(agent as *mut Agent as *mut (), || {
             crate::snapshot::decode_slot(agent, &realm, bytes, 0, &[], None)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
         })
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the snapshot carries no state for this realm's slot".to_owned())?;
+        let mut modules = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                crate::snapshot::SnapshotItem::Module(module) => {
+                    modules.push(JsModule::new(module.handle()));
+                }
+                crate::snapshot::SnapshotItem::Value(_) => {
+                    return Err(
+                        "the snapshot carries a value item where a module was expected".to_owned(),
+                    );
+                }
+            }
+        }
+        Ok(modules)
     }
 
     /// Toggle `--gc-stress`: collect at every safe point (script boundary /
@@ -4389,6 +4449,14 @@ impl JsModule {
     /// (`Module::GetException`).
     pub fn exception(&self) -> Option<Value> {
         *self.module.evaluation_error.borrow()
+    }
+
+    /// The name this module was compiled under — the host's origin name, or
+    /// the specifier a host-provided source was resolved under — or `None`
+    /// when it has none. A module restored from a snapshot keeps the name it
+    /// was written under; this is the key a host registers it by.
+    pub fn name(&self) -> Option<String> {
+        self.module.name.as_ref().map(|name| name.to_string_lossy())
     }
 
     /// The record's identity hash (`Module::GetIdentityHash`): the address its
@@ -8220,5 +8288,103 @@ local;
         reader.read_snapshot(&blob).unwrap();
         assert_eq!(reader.eval("answer").unwrap().as_number(), Some(42.0));
         assert_eq!(reader.eval("plusOne(41)").unwrap().as_number(), Some(42.0));
+    }
+
+    #[test]
+    fn an_evaluated_module_graph_round_trips_through_the_embed_snapshot() {
+        // The writer evaluates a two-module graph and puts a function from the
+        // entry module's namespace on the global, the shape a host that
+        // restores a compiled app uses. The namespace itself is not carryable,
+        // so it is removed before the write.
+        let mut writer = Context::new().unwrap();
+        writer
+            .eval(
+                "delete globalThis.console; \
+                 delete globalThis.setTimeout; delete globalThis.setInterval; \
+                 delete globalThis.clearTimeout; delete globalThis.clearInterval;",
+            )
+            .unwrap();
+        let dep = writer
+            .compile_module(
+                "dep.js",
+                Some("dep.js"),
+                "export const answer = 41;\nexport function bump(value) { return value + 1; }",
+            )
+            .unwrap();
+        writer.register_module("dep.js", &dep).unwrap();
+        writer.add_module_source("data.json", br#"{"n": 1}"#, ModuleSourceKind::Json);
+        let main = writer
+            .compile_module(
+                "main.js",
+                Some("main.js"),
+                "import { answer, bump } from 'dep.js';\nimport data from 'data.json';\nexport function run() { return bump(answer) + data.n; }\nexport const value = 7;",
+            )
+            .unwrap();
+        writer.instantiate_module(&main).unwrap();
+        writer.evaluate_module(&main).unwrap();
+        let namespace = writer
+            .module_namespace(&main, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        writer.set_global("namespace", namespace).unwrap();
+        writer
+            .eval("globalThis.main = namespace.run; delete globalThis.namespace;")
+            .unwrap();
+
+        let blob = writer.write_snapshot_with_modules(&[dep, main]).unwrap();
+
+        let mut reader = Context::new().unwrap();
+        let restored = reader.read_snapshot_with_modules(&blob).unwrap();
+        assert_eq!(restored.len(), 2, "both module records came back");
+        assert_eq!(restored[0].name().as_deref(), Some("dep.js"));
+        assert_eq!(restored[1].name().as_deref(), Some("main.js"));
+        assert_eq!(restored[0].status(), crate::api::ModuleStatus::Evaluated);
+        assert_eq!(restored[1].status(), crate::api::ModuleStatus::Evaluated);
+        reader.register_module("dep.js", &restored[0]).unwrap();
+        reader.register_module("main.js", &restored[1]).unwrap();
+
+        let namespace = reader
+            .module_namespace(&restored[1], ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        reader.set_global("namespace", namespace).unwrap();
+        assert_eq!(
+            reader.eval("namespace.value").unwrap().as_number(),
+            Some(7.0),
+            "the restored module answers its namespace from the carried environment"
+        );
+        assert_eq!(
+            reader.eval("main()").unwrap().as_number(),
+            Some(43.0),
+            "the entry function resolves its module, including a non-JS dependency, through the restored graph"
+        );
+        assert_eq!(
+            reader
+                .eval("typeof console")
+                .unwrap()
+                .as_string()
+                .as_deref(),
+            Some("object"),
+            "the reading realm keeps its own host globals"
+        );
+
+        // A module linked after the restore finds the restored record through
+        // register_module and reads its exports from the carried environment.
+        let probe = reader
+            .compile_module(
+                "probe.js",
+                Some("probe.js"),
+                "import { value } from 'main.js';\nexport const seen = value;",
+            )
+            .unwrap();
+        reader.instantiate_module(&probe).unwrap();
+        reader.evaluate_module(&probe).unwrap();
+        let namespace = reader
+            .module_namespace(&probe, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        reader.set_global("probe", namespace).unwrap();
+        assert_eq!(reader.eval("probe.seen").unwrap().as_number(), Some(7.0));
+
+        let mut other = Context::new().unwrap();
+        let error = other.read_snapshot(&blob).unwrap_err();
+        assert!(error.contains("read_snapshot_with_modules"), "{error}");
     }
 }

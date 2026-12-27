@@ -90,6 +90,32 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_modules_round_trip_through_the_facade() {
+        let mut writer = Context::new().unwrap();
+        writer
+            .eval(
+                "delete globalThis.console; \
+                 delete globalThis.setTimeout; delete globalThis.setInterval; \
+                 delete globalThis.clearTimeout; delete globalThis.clearInterval;",
+            )
+            .unwrap();
+        let module = writer
+            .compile_module("entry.js", Some("entry.js"), "export const answer = 42;")
+            .unwrap();
+        writer.instantiate_module(&module).unwrap();
+        writer.evaluate_module(&module).unwrap();
+        let blob = writer
+            .write_snapshot_with_modules(std::slice::from_ref(&module))
+            .unwrap();
+
+        let mut reader = Context::new().unwrap();
+        let restored = reader.read_snapshot_with_modules(&blob).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].name().as_deref(), Some("entry.js"));
+        assert_eq!(restored[0].status(), api::ModuleStatus::Evaluated);
+    }
+
+    #[test]
     fn two_contexts_on_one_thread() {
         let mut a = Context::new().unwrap();
         let mut b = Context::new().unwrap();

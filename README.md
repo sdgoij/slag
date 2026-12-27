@@ -181,6 +181,15 @@ context.register_fn("host_sum", 2, Box::new(|call| {
 }))?;
 ```
 
+A realm can be written as a snapshot blob (`Context::write_snapshot`) and
+restored into a fresh `Context` (`Context::read_snapshot`), skipping evaluation
+of what the blob carries. `Context::write_snapshot_with_modules` also carries a
+set of `JsModule` records — source, name, status, environment and evaluation
+error — and `Context::read_snapshot_with_modules` hands the rebuilt modules
+back in the order they were written, with `JsModule::name` naming the specifier
+they were compiled under. No host callbacks travel: delete the `console` and
+timers `Context::new` installs before writing.
+
 For declarative
 UI, `Context::install_rlx` installs a small virtual-element layer — `rlx.h`
 trees driven frame-by-frame with `rlx.present`, retained per-path state via
