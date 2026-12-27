@@ -478,6 +478,31 @@ Scratch A/B (P6 vs this, 5-sample min, interleaved): cold `\p{Script=Greek}`
 compile 17.40 ms -> 63.4 us (-99.6%), `[a-zA-Z0-9_]` `/i` compile 8.83 us ->
 3.77 us (-57%), date-regex compile 2.82 us -> 2.54 us (-10%).
 
+**Landed 2026-12-26 (follow-up, from an Octane `regexp` profile):** the
+profile of the release binary on the Octane `regexp` row (36 s wall) put
+`predicate_matches` at 18.3% and `scan_predicate` at 12.4% self. Cause:
+`parse::predicate_class`/`escape_class` call `scan_predicate` directly on
+every compile, and `Digits`/`Word`/`Space` had no table so every `[\w\W]`
+under `/i` enumerated 1.1M code points (36 ms per compile); match-time
+`class_membership`/`class_matches` called an out-of-line `predicate_matches`
+per character. `predicate_base_ranges` gives exact base ranges for
+`Digits`/`Word`/`Space`; `scan_predicate` returns them (`fold_ranges(base)`
+for fold, and for `Word` + `/iu` the union of `fold_class(cp, true)` over the
+63 base code points — the true preimage, including U+212A/U+017F);
+`fold_ranges` short-circuits a full-space input (`[\w\W]/i`);
+`predicate_matches_primitive` is `#[inline]` and used by both class
+membership functions, `unicode::{is_ascii_word_char,is_white_space,is_line_terminator}`
+are `#[inline]`. Exhaustive equivalence test
+`primitive_predicate_ranges_match_the_slow_scan` (12 full-space modes, 0
+mismatches) and `word_fold_unicode_includes_the_fold_preimage`. Scratch A/B:
+compile `[\w\W]+` `/i` 36.1 ms -> 2.43 us per compile, `\w` boolean match on
+20k 84.6 us -> 66.1 us (-22%). **End-to-end Octane `regexp` row on the VM
+(interleaved, 2 rounds): score 45.7/45.8 before the whole regexp plan
+(`slag-perop2`) and 44.8/44.9 after P1-P9 (`slag-re-p9`) -> 67.0/67.2 with
+this fix; wall 36.5 s -> 24.6 s.** The next profile hot spots are
+`SmallStack<Task, 8>::push` (17.3%), GC trace (5.1%), `Agent::regexp_state`
+(4.7%), `JsString::from_utf8` (4.6%), malloc (4.2%).
+
 ### P9. One shared search loop
 
 **Problem:** G, above.

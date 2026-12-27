@@ -276,6 +276,13 @@ fn perf() {
             assert!(re.exec(&input, 0).is_some());
         });
     }
+    {
+        let input: Vec<u16> = vec![b'a' as u16; 20_000];
+        let re = re("[\\w]+", "");
+        bench("word predicate /[\\w]+/ bool 20k", 200, || {
+            assert!(re.search_end_at(&input, 0).is_some());
+        });
+    }
 
     // Feature-specific cost.
     {
@@ -395,6 +402,21 @@ fn perf() {
         let flags = Flags::parse(&utf16("u")).unwrap();
         bench("compile date regex 10k", 10_000, || {
             compile(&pattern, flags).unwrap();
+        });
+
+        // P8b: `\w`/`\W` and `\d` under ignore-case used to run full
+        // 1.1M-code-point predicate scans (and a full-space fold) per
+        // compile; the primitive predicates now have exact base ranges and
+        // the full-space fold is the identity.
+        let word_wild = utf16("\\?[\\w\\W]*(selinux|apparmor|seccomp)=([^&#]*)");
+        let word_wild_flags = Flags::parse(&utf16("i")).unwrap();
+        bench("compile word class fold 10k", 10_000, || {
+            compile(&word_wild, word_wild_flags).unwrap();
+        });
+        let digit_fold = utf16("\\d+");
+        let digit_fold_flags = Flags::parse(&utf16("i")).unwrap();
+        bench("compile digit class fold 10k", 10_000, || {
+            compile(&digit_fold, digit_fold_flags).unwrap();
         });
     }
 

@@ -65,6 +65,21 @@ pub(crate) fn predicate_matches(pred: &Predicate, cp: u32) -> bool {
     }
 }
 
+/// The match-time membership of the primitive `\d`/`\w`/`\s` predicates:
+/// small inline checks, so a class whose predicate is one of them never calls
+/// the out-of-line full [`predicate_matches`] or resolves a cached table.
+/// `None` means the predicate is a property one (GeneralCategory, Script,
+/// Script_Extensions, binary property).
+#[inline]
+fn predicate_matches_primitive(pred: &Predicate, cp: u32) -> Option<bool> {
+    match pred {
+        Predicate::Digits => Some((0x30..=0x39).contains(&cp)),
+        Predicate::Word => Some(unicode::is_ascii_word_char(cp)),
+        Predicate::Space => Some(unicode::is_white_space(cp) || unicode::is_line_terminator(cp)),
+        _ => None,
+    }
+}
+
 /// The ECMA-262 General_Category short abbreviation -> Unicode long name
 /// (spec 22.2.3.13 Table 65), used to look up the derived range table.
 fn general_category_long_name(abbr: &str) -> Option<&'static str> {
@@ -111,9 +126,35 @@ fn general_category_long_name(abbr: &str) -> Option<&'static str> {
     })
 }
 
+/// The explicit member ranges of the primitive `\d`/`\w`/`\s` predicates,
+/// exact per [`predicate_matches`] and `unicode::is_ascii_word_char` (spec
+/// 22.2.3.3) / `WhiteSpace` + `LineTerminator` (spec 11.2, 11.3). `None` for
+/// the property predicates.
+fn predicate_base_ranges(pred: &Predicate) -> Option<&'static [(u32, u32)]> {
+    Some(match pred {
+        Predicate::Digits => &[(0x30, 0x39)],
+        // WordCharacters (spec 22.2.3.3): ASCII `[A-Za-z0-9_]`.
+        Predicate::Word => &[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
+        // WhiteSpace (spec 11.2) ∪ LineTerminator (spec 11.3), merged and
+        // sorted.
+        Predicate::Space => &[
+            (0x09, 0x0D),
+            (0x20, 0x20),
+            (0xA0, 0xA0),
+            (0x1680, 0x1680),
+            (0x2000, 0x200A),
+            (0x2028, 0x2029),
+            (0x202F, 0x202F),
+            (0x205F, 0x205F),
+            (0x3000, 0x3000),
+            (0xFEFF, 0xFEFF),
+        ],
+        _ => return None,
+    })
+}
+
 /// The derived range table for a predicate, or `None` when no table covers
-/// it (the primitive `\d`/`\w`/`\s` predicates, and any unknown name), in
-/// which case the slow scan is the fallback.
+/// it (any unknown name), in which case the slow scan is the fallback.
 fn predicate_table_ranges(pred: &Predicate) -> Option<&'static [(u32, u32)]> {
     match pred {
         Predicate::GeneralCategory(abbr) => {
@@ -130,8 +171,35 @@ fn predicate_table_ranges(pred: &Predicate) -> Option<&'static [(u32, u32)]> {
 }
 
 /// Enumerate a predicate into explicit ranges; with `fold` each member's
-/// canonical form joins too (F = S ∪ canon(S)).
+/// canonical form joins too (F = S ∪ canon(S)), except that `\w` under
+/// unicode ignore-case also includes every code point whose canonical form is
+/// an ASCII word char.
 pub(crate) fn scan_predicate(pred: &Predicate, fold: bool, unicode: bool) -> Vec<(u32, u32)> {
+    if let Some(base) = predicate_base_ranges(pred) {
+        if !fold {
+            return base.to_vec();
+        }
+        if unicode && matches!(pred, Predicate::Word) {
+            // `\w` + `/iu`: pred_effective is `is_ascii_word_char(cp) ||
+            // is_ascii_word_char(canonicalize(true, cp))`, so the member set
+            // is the preimage of the base under simple case folding. Every
+            // base code point folds within the base, so the union of the base
+            // code points' fold classes is that preimage; a plain
+            // `fold_ranges(base)` would miss e.g. U+212A (Kelvin sign, folds
+            // to `k`).
+            let mut classes: Vec<(u32, u32)> = Vec::new();
+            for &(s, e) in base {
+                for cp in s..=e {
+                    classes.extend_from_slice(&fold_class(cp, true));
+                }
+            }
+            return merge_ranges(classes);
+        }
+        // Digits/Space (any fold) and legacy Word: canonicalize maps the base
+        // into itself or a bounded set, and the reference scan is exactly
+        // S ∪ canon(S).
+        return fold_ranges(base, unicode);
+    }
     let Some(ranges) = predicate_table_ranges(pred) else {
         return scan_predicate_slow(pred, fold, unicode);
     };
@@ -278,8 +346,31 @@ pub(crate) fn complement(ranges: &mut Vec<(u32, u32)>) {
     *ranges = out;
 }
 
+/// Whether the ranges' union covers the whole code point space.
+fn ranges_cover_all(ranges: &[(u32, u32)]) -> bool {
+    let mut sorted: Vec<(u32, u32)> = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut next = 0u32;
+    for (s, e) in sorted {
+        if s > next {
+            return false;
+        }
+        if e >= 0x10FFFF {
+            return true;
+        }
+        next = next.max(e + 1);
+    }
+    false
+}
+
 /// Fold explicit ranges: F = S ∪ canon(S).
 pub(crate) fn fold_ranges(ranges: &[(u32, u32)], unicode: bool) -> Vec<(u32, u32)> {
+    // The full code point space is closed under canonicalize, so folding it
+    // is the identity; skip the ~1.1M-code-point enumeration (`[\w\W]` under
+    // `/i` folds exactly this set).
+    if ranges_cover_all(ranges) {
+        return vec![(0, 0x10FFFF)];
+    }
     let mut members = Vec::new();
     for &(s, e) in ranges {
         for cp in s..=e {
@@ -2000,10 +2091,10 @@ pub(crate) fn class_membership(class: &CharClass, cp: u32, unicode: bool) -> boo
         cp
     };
     let in_set = match &class.predicate {
-        Some(pred) if matches!(pred, Predicate::Digits | Predicate::Word | Predicate::Space) => {
-            predicate_matches(pred, cc)
-        }
-        Some(pred) => ranges_contain(&predicate_ranges(pred), cc),
+        Some(pred) => match predicate_matches_primitive(pred, cc) {
+            Some(hit) => hit,
+            None => ranges_contain(&predicate_ranges(pred), cc),
+        },
         None => ranges_contain(&class.ranges, cc),
     };
     in_set != class.negated
@@ -2030,10 +2121,10 @@ fn class_matches(ctx: &Ctx<'_>, class: &CharClass, pos: usize, c: u32, dir: i32)
         // (built once per predicate) instead of a per-character property
         // table lookup — the property-escape fixtures run \p{…} over
         // ~2.1M-char strings, so the name lookup per character dominates.
-        Some(pred) if matches!(pred, Predicate::Digits | Predicate::Word | Predicate::Space) => {
-            predicate_matches(pred, cc)
-        }
-        Some(pred) => ranges_contain(&predicate_ranges(pred), cc),
+        Some(pred) => match predicate_matches_primitive(pred, cc) {
+            Some(hit) => hit,
+            None => ranges_contain(&predicate_ranges(pred), cc),
+        },
         None => ranges_contain(&class.ranges, cc),
     } || class
         .strings
@@ -2641,6 +2732,69 @@ mod tests {
                     "{pred:?} fold unicode={unicode}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn primitive_predicate_ranges_match_the_slow_scan() {
+        let predicates = [Predicate::Digits, Predicate::Word, Predicate::Space];
+        for pred in &predicates {
+            for fold in [false, true] {
+                for unicode in [false, true] {
+                    let fast = scan_predicate(pred, fold, unicode);
+                    let slow = scan_predicate_slow(pred, fold, unicode);
+                    assert_eq!(
+                        fast, slow,
+                        "{pred:?} fold={fold} unicode={unicode} range mismatch"
+                    );
+                    if cfg!(debug_assertions) {
+                        // Debug: the range lists agree, so check a stride
+                        // sample of the membership view without a 1.1M-cp
+                        // per-mode loop; the release branch below is
+                        // exhaustive.
+                        let mut cp = 0u32;
+                        while cp <= 0x10FFFF {
+                            assert_eq!(
+                                ranges_contain(&fast, cp),
+                                ranges_contain(&slow, cp),
+                                "{pred:?} fold={fold} unicode={unicode} at {cp:#X}"
+                            );
+                            cp += 4099;
+                        }
+                    } else {
+                        for cp in 0u32..=0x10FFFF {
+                            assert_eq!(
+                                ranges_contain(&fast, cp),
+                                ranges_contain(&slow, cp),
+                                "{pred:?} fold={fold} unicode={unicode} at {cp:#X}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn word_fold_unicode_includes_the_fold_preimage() {
+        let fast = scan_predicate(&Predicate::Word, true, true);
+        // `\w` + `/iu` is the preimage of the ASCII word characters under
+        // simple case folding: U+212A (Kelvin sign) folds to `k` and U+017F
+        // (long s) folds to `s`, so both join the class even though a plain
+        // base ∪ canonicalize(base) fold would miss them.
+        assert_eq!(canonicalize(true, 0x212A), 0x006B);
+        assert_eq!(canonicalize(true, 0x017F), 0x0073);
+        assert!(ranges_contain(&fast, 0x212A));
+        assert!(ranges_contain(&fast, 0x017F));
+        for cp in [
+            0x212A, 0x017F, 0x0130, 0x00B5, 0x0178, 0x004B, 0x006B, 0x005F, 0x0030, 0x212B, 0x1E9E,
+            0xFF21,
+        ] {
+            assert_eq!(
+                ranges_contain(&fast, cp),
+                pred_effective(&Predicate::Word, true, true, cp),
+                "Word /iu membership at U+{cp:04X}"
+            );
         }
     }
 

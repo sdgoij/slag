@@ -22,6 +22,7 @@ pub mod tz_data;
 
 /// `WhiteSpace` (spec 11.2): TAB, VT, FF, SP, NBSP, ZWNBSP, and the
 /// Space_Separator (Zs) category.
+#[inline]
 pub fn is_white_space(cp: u32) -> bool {
     matches!(
         cp,
@@ -31,6 +32,7 @@ pub fn is_white_space(cp: u32) -> bool {
 }
 
 /// `LineTerminator` (spec 11.3): LF, CR, LS, PS.
+#[inline]
 pub fn is_line_terminator(cp: u32) -> bool {
     matches!(cp, 0x000A | 0x000D | 0x2028 | 0x2029)
 }
@@ -207,6 +209,7 @@ pub fn non_unicode_canonicalize(cp: u32) -> u32 {
 /// The basic `WordCharacters` set (spec 22.2.3.3): ASCII `[A-Za-z0-9_]`.
 /// The `u`+`i` extras (chars whose canonical form lands in this set) are
 /// folded in by the caller via `simple_case_fold`.
+#[inline]
 pub fn is_ascii_word_char(cp: u32) -> bool {
     matches!(cp, 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A | 0x5F)
 }
