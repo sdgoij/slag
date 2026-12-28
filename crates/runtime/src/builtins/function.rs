@@ -1119,6 +1119,250 @@ mod tests {
         );
     }
 
+    /// Test seam for slice A: production still emits `Step::CreateArguments`,
+    /// so swap that step for `Step::DeferArguments` in the named function's
+    /// compiled body before its first call. The body must be certified and
+    /// contain an arguments step.
+    fn defer_arguments_for(agent: &mut Agent, name: &str) {
+        let id = agent
+            .with_ecma_functions(|table| {
+                table
+                    .iter()
+                    .find(|(_, data)| {
+                        data.name
+                            .as_ref()
+                            .is_some_and(|data_name| data_name.to_string_lossy() == name)
+                    })
+                    .map(|(id, _)| id)
+            })
+            .unwrap_or_else(|| panic!("{name} is not a registered function"));
+        let mut data = agent.ecma_function_mut(&id).expect("function record");
+        let old = data.ir.clone().expect("compiled body");
+        let mut body = (*old).clone();
+        assert!(
+            body.scope.is_some(),
+            "{name} must be a certified body for the deferred arguments test"
+        );
+        let mut replaced = false;
+        for step in &mut body.steps {
+            if matches!(step, crate::ir::Step::CreateArguments { .. }) {
+                *step = crate::ir::Step::DeferArguments;
+                replaced = true;
+            }
+        }
+        assert!(replaced, "{name} must have a CreateArguments step to defer");
+        body.self_gate.set(None);
+        body.certified_gate.set(None);
+        body.same_stack_gate.set(None);
+        body.nested_gate.set(None);
+        body.construct_gate.set(None);
+        body.jit_info.set(0);
+        data.leaf_inline = false;
+        data.construct_inline = false;
+        data.ir = Some(std::rc::Rc::new(body));
+    }
+
+    fn run_with_deferred_arguments(define: &str, name: &str, call: &str) -> Value {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(define)
+            .unwrap_or_else(|e| panic!("{define}: {:?} {e}", e.kind));
+        defer_arguments_for(&mut agent, name);
+        agent
+            .run_script(call)
+            .unwrap_or_else(|e| panic!("{call}: {:?} {e}", e.kind))
+    }
+
+    #[test]
+    fn deferred_arguments_materialize_mapped_and_alias_formals() {
+        let source = "function f(a, b) { \
+            if (a === 'never') return arguments; \
+            var args = f.arguments; \
+            var again = f.arguments; \
+            var d0 = Object.getOwnPropertyDescriptor(args, '0'); \
+            var dl = Object.getOwnPropertyDescriptor(args, 'length'); \
+            var dc = Object.getOwnPropertyDescriptor(args, 'callee'); \
+            var di = Object.getOwnPropertyDescriptor(args, Symbol.iterator); \
+            var names = Object.getOwnPropertyNames(args).join(','); \
+            var it = (di.value === Array.prototype.values) + ':' + [di.writable, di.enumerable, di.configurable].join(':'); \
+            var d0s = [d0.value, d0.writable, d0.enumerable, d0.configurable].join(':'); \
+            var dls = [dl.value, dl.writable, dl.enumerable, dl.configurable].join(':'); \
+            var dcs = [dc.value === f, dc.writable, dc.enumerable, dc.configurable].join(':'); \
+            a = 42; var aliased_get = args[0]; \
+            args[1] = 99; var aliased_set = b; \
+            return [args === again, names, d0s, dls, dcs, it, Object.getPrototypeOf(args) === Object.prototype, aliased_get, aliased_set].join(';'); \
+        }";
+        assert_eq!(
+            run_with_deferred_arguments(source, "f", "f(7, 8)")
+                .as_string()
+                .unwrap()
+                .to_string_lossy(),
+            "true;0,1,length,callee;7:true:true:true;2:true:false:true;true:true:false:true;true:true:false:true;true;42;99"
+        );
+    }
+
+    #[test]
+    fn deferred_arguments_materialize_zero_formal_shared_shape() {
+        let source = "function z() { \
+            if (z === 'never') return arguments; \
+            var args = z.arguments; \
+            var di = Object.getOwnPropertyDescriptor(args, Symbol.iterator); \
+            return [args.length, Object.getOwnPropertyNames(args).join(','), \
+                di.value === Array.prototype.values, di.writable, di.enumerable, di.configurable, \
+                z.arguments === args].join(';'); \
+        }";
+        assert_eq!(
+            run_with_deferred_arguments(source, "z", "z(1, 2, 3)")
+                .as_string()
+                .unwrap()
+                .to_string_lossy(),
+            "3;0,1,2,length,callee;true;true;false;true;true"
+        );
+    }
+
+    #[test]
+    fn deferred_arguments_materialize_from_inner_activation_and_vanish_after_return() {
+        let source = "function outer(a) { \
+            if (a === 'never') return arguments; \
+            var r = inner(); \
+            return r + ':' + a; \
+        } \
+        function inner() { \
+            var args = outer.arguments; \
+            var same = args === outer.arguments; \
+            args[0] = 55; \
+            return same + ':' + args.length + ':' + args[0]; \
+        }";
+        assert_eq!(
+            run_with_deferred_arguments(source, "outer", "outer(13)")
+                .as_string()
+                .unwrap()
+                .to_string_lossy(),
+            "true:1:55:55"
+        );
+        assert_eq!(
+            run_with_deferred_arguments(
+                "function outer(a) { if (a === 'never') return arguments; return a; }",
+                "outer",
+                "var r = outer(1); r + ':' + (outer.arguments === null)",
+            )
+            .as_string()
+            .unwrap()
+            .to_string_lossy(),
+            "1:true"
+        );
+    }
+
+    #[test]
+    fn defer_arguments_record_without_writing_the_frame_slot() {
+        let source = "function probe(a) { \
+            if (a === 'never') { \
+                var live = probe.arguments; \
+                return [arguments === undefined, live.length, live[0], Object.prototype.toString.call(live)].join(','); \
+            } \
+            return 'ok'; \
+        }";
+        assert_eq!(
+            run_with_deferred_arguments(source, "probe", "probe('never')")
+                .as_string()
+                .unwrap()
+                .to_string_lossy(),
+            "true,1,never,[object Arguments]"
+        );
+    }
+
+    #[test]
+    fn deferred_arguments_materialize_survives_gc_stress() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "function f(a, b) { \
+                   if (a === 'never') return arguments; \
+                   var args = f.arguments; \
+                   var d = Object.getOwnPropertyDescriptor(args, Symbol.iterator); \
+                   a = 'changed'; \
+                   args[1] = 'set'; \
+                   return [args.length, args[0], b, d.value === Array.prototype.values, f.arguments === args].join(','); \
+                 }",
+            )
+            .unwrap();
+        defer_arguments_for(&mut agent, "f");
+        agent.set_gc_stress(true);
+        let result = agent
+            .run_script("f('alpha', 'beta')")
+            .unwrap_or_else(|e| panic!("{:?} {e}", e.kind));
+        agent.set_gc_stress(false);
+        assert_eq!(
+            result.as_string().expect("string result").to_string_lossy(),
+            "2,changed,set,true,true"
+        );
+    }
+
+    #[test]
+    fn deferred_arguments_materialize_unmapped_for_strict_function() {
+        use crate::context::{ArgumentsState, CallArgs, ExecutionContext};
+        use crux::object::ObjectKind;
+
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let function = agent
+            .run_script("(function s(a) { 'use strict'; return a; })")
+            .unwrap();
+        let realm = agent.current_realm().unwrap();
+        let env = realm.global_env;
+        agent.roots.execution_context_stack.push(ExecutionContext {
+            function: Some(function),
+            realm,
+            script_or_module: None,
+            lexical_environment: env,
+            variable_environment: env,
+            private_environment: None,
+            source: None,
+            annex_b_hoistable: Default::default(),
+            arguments_state: std::cell::RefCell::new(ArgumentsState::Deferred(
+                CallArgs::from_slice(&[Value::Number(5.0), Value::Number(6.0)]),
+            )),
+            position: None,
+        });
+        let value = agent
+            .activation_arguments(&function)
+            .expect("the strict activation's arguments materialize");
+        let again = agent
+            .activation_arguments(&function)
+            .expect("the cached live object is returned again");
+        assert_eq!(
+            value.bits(),
+            again.bits(),
+            "repeated reads share the object"
+        );
+        let ValueKind::Object(object) = value.kind() else {
+            panic!("an arguments object");
+        };
+        let ObjectKind::Arguments(slots) = &object.kind else {
+            panic!("an arguments exotic");
+        };
+        assert!(!slots.mapped, "a strict function's arguments are unmapped");
+        let zero = crate::context::get_property_key(
+            &mut agent,
+            &value,
+            &crux::property::PropertyKey::from_index(0),
+            value,
+        )
+        .unwrap();
+        assert_eq!(zero.as_number(), Some(5.0));
+        let length = crate::context::get_property_key(
+            &mut agent,
+            &value,
+            &crux::property::PropertyKey::from_utf8("length"),
+            value,
+        )
+        .unwrap();
+        assert_eq!(length.as_number(), Some(2.0));
+        agent.roots.execution_context_stack.pop();
+    }
+
     #[test]
     fn function_constructor_creates_callable_functions() {
         assert_eq!(

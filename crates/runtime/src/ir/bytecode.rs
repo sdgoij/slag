@@ -1444,6 +1444,14 @@ pub enum Step {
         phase: syntax::ast::ImportPhase,
     },
     ImportMeta,
+    /// Defer building the body's `arguments` object (arguments/apply Phase 2):
+    /// record the activation's argument values on the running execution
+    /// context instead of materializing the object at entry. The legacy
+    /// `Function.prototype.arguments` accessor materializes the exact object
+    /// on demand. Emitted at body entry where `CreateArguments` would be; the
+    /// qualified body never reads `arguments` as a value, so no frame slot is
+    /// written.
+    DeferArguments,
 }
 
 #[cfg(test)]
@@ -2490,7 +2498,9 @@ impl CompiledBody {
     /// forms the lane cannot install. `CreateArguments` is deliberately
     /// absent: the self gate refuses it via `arguments_slot`, and the
     /// certified-callee gate admits only the unmapped (strict) form, whose
-    /// object reads `Vm::call_args`, which the lane sets.
+    /// object reads `Vm::call_args`, which the lane sets. `DeferArguments` is a
+    /// deliberate hazard: it records the deferred state on the *running
+    /// context*, which a leaf/inline lane run does not own.
     ///
     /// The certified-callee lane isolates the caller's control state and its
     /// argument vector, so it uses the narrower
@@ -2531,7 +2541,8 @@ impl CompiledBody {
             // admission `CallFast` gets).
             matches!(
                 step,
-                Step::EnterTry { .. }
+                Step::DeferArguments
+                    | Step::EnterTry { .. }
                     | Step::ForInBegin { .. }
                     | Step::ForInNext { .. }
                     | Step::ForOfBegin { .. }

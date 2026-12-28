@@ -1079,6 +1079,7 @@ fn step_name(step: &Step) -> &'static str {
         | Step::AsyncYieldStarResume { .. } => "YieldStar/AsyncYieldStar",
         Step::Destructure { .. } | Step::DeclInit { .. } => "Destructure",
         Step::CreateArguments { .. } => "CreateArguments",
+        Step::DeferArguments => "DeferArguments",
         Step::FusedCompoundLocal { .. } => "FusedCompoundLocal",
         Step::ScriptGlobalFlush { .. } => "ScriptGlobalFlush",
         Step::ScriptGlobalReload { .. } => "ScriptGlobalReload",
@@ -10576,6 +10577,10 @@ impl<'a> Lowerer<'a> {
             Step::CreateArguments { .. } => {
                 let step_imm = self.builder.ins().iconst(types::I64, index as i64);
                 let _res = self.call_slow(self.sig_step, Helper::CreateArguments, &[step_imm])?;
+                self.fall_through(index);
+            }
+            Step::DeferArguments => {
+                let _res = self.call_slow(self.sig_tdz, Helper::DeferArguments, &[])?;
                 self.fall_through(index);
             }
             // The certified script's sync point (`Compiler::script_sync_point`):

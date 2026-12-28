@@ -693,9 +693,9 @@ struct InlineCallFrame {
     current_new_target: Option<Value>,
     strict: bool,
     /// The caller's `call_args`, saved only when it was non-empty: only a
-    /// body with an `arguments` slot ever fills it, so the common frame
-    /// otherwise paid a `Vec` move (and a drop of the callee's) per call.
-    call_args: Option<Vec<Value>>,
+    /// body with an `arguments` slot ever fills it. `CallArgs` is a shared
+    /// slice handle, so saving and restoring it is a pointer move, not a copy.
+    call_args: Option<crate::context::CallArgs>,
     nested_frame: Option<*mut Value>,
     leaf_frame_base: Option<usize>,
     leaf_frame_offset: usize,
@@ -1114,9 +1114,10 @@ pub struct Vm {
     pub(crate) args_base_stack: Vec<usize>,
     /// The call's arguments for the active body (Cut 3 continuation,
     /// unmapped arguments slice): set by the certified call when the body
-    /// has an `arguments` slot, read by `Step::CreateArguments`. Distinct
-    /// from `args` — the in-flight argument-construction stack.
-    pub(crate) call_args: Vec<Value>,
+    /// has an `arguments` slot, read by `Step::CreateArguments` and shared
+    /// with `Step::DeferArguments` without copying. Distinct from `args` —
+    /// the in-flight argument-construction stack.
+    pub(crate) call_args: crate::context::CallArgs,
     /// Same-stack interpreter call frames: the callers of bodies the driver is
     /// currently running in one `run_inner_impl` loop (see
     /// [`InlineCallFrame`]). Empty whenever no such call is open.
@@ -1434,7 +1435,7 @@ impl Vm {
             var_ref_stack: Vec::new(),
             array_index_stack: Vec::new(),
             args_base_stack: Vec::new(),
-            call_args: Vec::new(),
+            call_args: crate::context::CallArgs::default(),
             pending_call: None,
             reg_resume: None,
             pause_ok: false,
@@ -2195,7 +2196,7 @@ impl Vm {
             self.setup_frame(scope, args);
         }
         if scope.arguments_slot.is_some() {
-            self.call_args = args.to_vec();
+            self.call_args = crate::context::CallArgs::from_slice(args);
         }
         if let (Some(slot), Some(this_value)) = (scope.this_slot, this_value) {
             *self.frame.get_mut(slot) = this_value;
@@ -5707,7 +5708,7 @@ impl Vm {
                 private_environment: None,
                 source: parse_text,
                 annex_b_hoistable: Default::default(),
-                arguments_object: Default::default(),
+                arguments_state: Default::default(),
                 position: None,
             });
         });
@@ -5811,7 +5812,9 @@ impl Vm {
         self.leaf_frame_offset = 0;
         self.nested_frame = None;
         if scope.arguments_slot.is_some() {
-            self.call_args = self.stack[arg_start..arg_start + argc].to_vec();
+            let args =
+                crate::context::CallArgs::from_slice(&self.stack[arg_start..arg_start + argc]);
+            self.call_args = args;
         }
         if !self_call {
             self.lexical_env = body_env;
@@ -5925,7 +5928,7 @@ impl Vm {
         match call_args {
             Some(call_args) => self.call_args = call_args,
             // The caller had none: drop whatever the callee's `arguments` slot
-            // left behind (the `Vec` is kept for reuse).
+            // left behind (its shared handle).
             None => self.call_args.clear(),
         }
         agent.roots.execution_context_stack.pop();
@@ -6397,7 +6400,7 @@ impl Vm {
                 private_environment: None,
                 source: parse_text,
                 annex_b_hoistable: Default::default(),
-                arguments_object: Default::default(),
+                arguments_state: Default::default(),
                 position: None,
             });
         });
@@ -6481,7 +6484,9 @@ impl Vm {
         self.nested_frame = None;
         let saved_call_args = std::mem::take(&mut self.call_args);
         if scope.arguments_slot.is_some() {
-            self.call_args = self.stack[arg_start..arg_start + argc].to_vec();
+            let args =
+                crate::context::CallArgs::from_slice(&self.stack[arg_start..arg_start + argc]);
+            self.call_args = args;
         }
         let saved_env_fields = (
             self.lexical_env,
@@ -6860,7 +6865,7 @@ impl Vm {
                 private_environment,
                 source,
                 annex_b_hoistable: Default::default(),
-                arguments_object: Default::default(),
+                arguments_state: Default::default(),
                 position: None,
             });
         });
@@ -7201,7 +7206,7 @@ impl Vm {
                         private_environment,
                         source: parse_text.clone(),
                         annex_b_hoistable: Default::default(),
-                        arguments_object: Default::default(),
+                        arguments_state: Default::default(),
                         position: None,
                     });
                 });
@@ -7250,7 +7255,7 @@ impl Vm {
                     private_environment: None,
                     source: parse_text,
                     annex_b_hoistable: Default::default(),
-                    arguments_object: Default::default(),
+                    arguments_state: Default::default(),
                     position: None,
                 });
             });
@@ -7292,7 +7297,7 @@ impl Vm {
             self.nested_frame = None;
             let saved_call_args = std::mem::take(&mut self.call_args);
             if scope.arguments_slot.is_some() {
-                self.call_args = args.to_vec();
+                self.call_args = crate::context::CallArgs::from_slice(args);
             }
             let saved = (
                 self.lexical_env,
@@ -7488,7 +7493,7 @@ impl Vm {
                 private_environment,
                 source,
                 annex_b_hoistable: Default::default(),
-                arguments_object: Default::default(),
+                arguments_state: Default::default(),
                 position: None,
             });
         });
@@ -7589,7 +7594,7 @@ impl Vm {
                     );
                     let saved_call_args = std::mem::take(&mut self.call_args);
                     if scope.is_some_and(|scope| scope.arguments_slot.is_some()) {
-                        self.call_args = args.to_vec();
+                        self.call_args = crate::context::CallArgs::from_slice(args);
                     }
                     let saved_nested = self.nested_frame;
                     let saved_leaf_base = self.leaf_frame_base;
@@ -8764,7 +8769,8 @@ impl Vm {
                 | Step::EnterLoopEnv { .. }
                 | Step::FastLoopBind { .. }
                 | Step::FastLoopStore { .. }
-                | Step::CreateArguments { .. }) => match self.cold_scope(agent, body, step) {
+                | Step::CreateArguments { .. }
+                | Step::DeferArguments) => match self.cold_scope(agent, body, step) {
                     ColdFlow::Next => {}
                     ColdFlow::Outcome => {
                         return Ok(self
@@ -10125,7 +10131,10 @@ impl Vm {
         // leaf); a body without an `arguments` slot leaves the caller's
         // slice untouched.
         let caller_call_args = if scope.arguments_slot.is_some() {
-            Some(std::mem::replace(&mut self.call_args, args.to_vec()))
+            Some(std::mem::replace(
+                &mut self.call_args,
+                crate::context::CallArgs::from_slice(args),
+            ))
         } else {
             None
         };
@@ -12600,7 +12609,7 @@ impl Vm {
                     private_environment: None,
                     source: parse_text,
                     annex_b_hoistable: Default::default(),
-                    arguments_object: Default::default(),
+                    arguments_state: Default::default(),
                     position: None,
                 });
             });
@@ -12636,7 +12645,7 @@ impl Vm {
                 self.setup_frame(scope, args);
             }
             if scope.arguments_slot.is_some() {
-                self.call_args = args.to_vec();
+                self.call_args = crate::context::CallArgs::from_slice(args);
             }
             if nested_floor.is_none()
                 && let (Some(slot), Some(tv)) = (scope.this_slot, this_value)
@@ -12696,7 +12705,7 @@ impl Vm {
                 private_environment,
                 source,
                 annex_b_hoistable: Default::default(),
-                arguments_object: Default::default(),
+                arguments_state: Default::default(),
                 position: None,
             });
         });
@@ -13698,10 +13707,9 @@ impl Vm {
             let caller_chain_short = self.chain_short;
             self.chain_short = false;
             let caller_call_args = if scope.arguments_slot.is_some() {
-                Some(std::mem::replace(
-                    &mut self.call_args,
-                    self.stack[pre_call..pre_call + argc].to_vec(),
-                ))
+                let args =
+                    crate::context::CallArgs::from_slice(&self.stack[pre_call..pre_call + argc]);
+                Some(std::mem::replace(&mut self.call_args, args))
             } else {
                 None
             };

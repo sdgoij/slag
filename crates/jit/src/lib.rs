@@ -1070,6 +1070,7 @@ fn runtime_helpers() -> JitHelpers {
         destructure_obj_end: Some(rt.destructure_obj_end),
         destructure_close_all: Some(rt.destructure_close_all),
         create_arguments: Some(rt.create_arguments),
+        defer_arguments: Some(rt.defer_arguments),
         typeof_top: Some(rt.typeof_top),
         char_code_at: Some(rt.char_code_at),
         string_split: Some(rt.string_split),
@@ -1391,6 +1392,7 @@ mod tests {
             destructure_obj_end: Some(helpers::test_destructure_obj_end),
             destructure_close_all: Some(helpers::test_destructure_close_all),
             create_arguments: Some(helpers::test_create_arguments),
+            defer_arguments: Some(helpers::test_defer_arguments),
             typeof_top: Some(helpers::test_typeof_top),
             char_code_at: Some(helpers::test_char_code_at),
             string_split: Some(helpers::test_string_split),
@@ -2813,6 +2815,16 @@ mod tests {
         );
         let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
         assert_eq!(run(&compiled, 0), Value::Number(6.0).bits());
+    }
+
+    #[test]
+    fn defer_arguments_step_lowers() {
+        // Slice A: the step is fully implemented in the per-step tier even
+        // though the compiler does not emit it until slice B.
+        let engine = JitEngine::with_opt(false).expect("native isa");
+        let body = make_body(vec![Step::DeferArguments], 0);
+        assert!(engine.compile(&body, &helpers_all()).is_some());
+        assert!(engine.compile(&body, &helpers_none()).is_none());
     }
 
     #[test]
@@ -10119,6 +10131,30 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             value.as_string().map(|s| s.to_string()),
             Some("[false,\"object\",3,1,\"a\"]".to_string())
         );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_create_arguments_records_the_live_object() {
+        // Slice A: the JIT `create_arguments` helper records the live
+        // arguments object on the running execution context like the
+        // interpreter's handler does, so the legacy `f.arguments` accessor
+        // serves it while the activation runs.
+        let (value, compiled) = with_jit_agent(|agent| {
+            agent
+                .run_script(
+                    "function f(a) {\n\
+                       if (a === -1) return arguments;\n\
+                       var live = f.arguments;\n\
+                       return live === f.arguments && live.length === 1 && live[0] === a;\n\
+                     }\n\
+                     var i = 0, ok = 0;\n\
+                     while (i < 500) { if (f(i)) ok++; i++; }\n\
+                     ok;",
+                )
+                .expect("runs")
+        });
+        assert_eq!(value.as_number(), Some(500.0));
         assert!(compiled >= 1, "{compiled} bodies");
     }
 

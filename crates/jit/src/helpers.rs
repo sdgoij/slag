@@ -212,6 +212,9 @@ pub enum Helper {
     DestructureObjEnd,
     DestructureCloseAll,
     CreateArguments,
+    /// `Step::DeferArguments`: record the activation's argument values for
+    /// on-demand legacy arguments materialization; no object is built.
+    DeferArguments,
     TypeofTop,
     CharCodeAt,
     /// `Step::CallIntrinsic` for `%String.prototype.split%`: the receiver and
@@ -389,6 +392,7 @@ impl Helper {
             Helper::DestructureObjEnd => "destructure_obj_end",
             Helper::DestructureCloseAll => "destructure_close_all",
             Helper::CreateArguments => "create_arguments",
+            Helper::DeferArguments => "defer_arguments",
             Helper::TypeofTop => "typeof_top",
             Helper::CharCodeAt => "char_code_at",
             Helper::StringSplit => "string_split",
@@ -977,6 +981,10 @@ pub struct JitHelpers {
     /// strict unmapped — stored into the frame slot; a step-index helper
     /// reading the `slot`/`mapped` payload.
     pub create_arguments: Option<extern "C" fn(vm: *mut c_void, step: u64) -> u64>,
+    /// `Step::DeferArguments` (arguments/apply Phase 2): record the
+    /// activation's argument values for on-demand materialization; builds no
+    /// object and writes no frame slot.
+    pub defer_arguments: Option<extern "C" fn(vm: *mut c_void) -> u64>,
     /// `Step::TypeofTop` (Cut 60): the `typeof` string of a value operand;
     /// never errors.
     pub typeof_top: Option<extern "C" fn(vm: *mut c_void, value: u64) -> u64>,
@@ -1210,6 +1218,7 @@ impl JitHelpers {
             destructure_obj_end: None,
             destructure_close_all: None,
             create_arguments: None,
+            defer_arguments: None,
             typeof_top: None,
             char_code_at: None,
             string_split: None,
@@ -1395,6 +1404,7 @@ impl JitHelpers {
             Helper::DestructureObjEnd => self.destructure_obj_end.map(|f| f as usize as u64),
             Helper::DestructureCloseAll => self.destructure_close_all.map(|f| f as usize as u64),
             Helper::CreateArguments => self.create_arguments.map(|f| f as usize as u64),
+            Helper::DeferArguments => self.defer_arguments.map(|f| f as usize as u64),
             Helper::TypeofTop => self.typeof_top.map(|f| f as usize as u64),
             Helper::CharCodeAt => self.char_code_at.map(|f| f as usize as u64),
             Helper::StringSplit => self.string_split.map(|f| f as usize as u64),
@@ -2204,6 +2214,10 @@ pub extern "C" fn test_destructure_close_all(_vm: *mut c_void) -> u64 {
 
 pub extern "C" fn test_create_arguments(_vm: *mut c_void, _step: u64) -> u64 {
     Value::Number(48.0).bits()
+}
+
+pub extern "C" fn test_defer_arguments(_vm: *mut c_void) -> u64 {
+    Value::Undefined.bits()
 }
 
 pub extern "C" fn test_typeof_top(_vm: *mut c_void, _value: u64) -> u64 {

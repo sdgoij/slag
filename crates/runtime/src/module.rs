@@ -1923,7 +1923,7 @@ fn execute_module_body(
         private_environment: None,
         source: Some(std::rc::Rc::new(module.source.clone())),
         annex_b_hoistable: Default::default(),
-        arguments_object: Default::default(),
+        arguments_state: Default::default(),
         position: None,
     };
     agent.roots.execution_context_stack.push(context.clone());

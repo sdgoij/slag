@@ -3475,17 +3475,20 @@ impl Vm {
                 // this activation's object from its execution context. A leaf
                 // run pushes no context of its own — skip the record when the
                 // running context still names a caller.
-                let owns_context = self.current_function.is_some_and(|current| {
-                    agent
-                        .running_context()
-                        .ok()
-                        .and_then(|context| context.function)
-                        .is_some_and(|function| crux::ops::same_value(&function, &current))
-                });
-                if owns_context {
-                    let context = agent.running_context_mut()?;
-                    *context.arguments_object.borrow_mut() = Some(value);
-                }
+                crate::function::record_live_arguments(agent, self.current_function, value)?;
+            }
+            Step::DeferArguments => {
+                // The activation's arguments object is unobservable to the body
+                // (arguments/apply Phase 2); record its argument values on the
+                // running context so the legacy `Function.prototype.arguments`
+                // accessor can materialize the exact object on demand. No frame
+                // slot is written: the body qualified without reading
+                // `arguments` as a value.
+                crate::function::record_deferred_arguments(
+                    agent,
+                    self.current_function,
+                    self.call_args.clone(),
+                )?;
             }
             // The dispatcher's or-pattern admits only this family's
             // variants; anything else is a wiring mistake, not a case.

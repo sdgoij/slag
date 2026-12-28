@@ -1,7 +1,7 @@
 # The arguments/apply program: stop building the arguments object a body only forwards
 
 - Date: 2026-12-28
-- Status: Proposed; Phase 1 landed 2026-12-28 — 1.1+1.2 (raytrace rt22 median 944 vs rt21 852, +10.8%), 1.3+1.4 (rt23 vs rt22 flat within noise). Phase 2 design gate answered (see 2.4), not started.
+- Status: Proposed; Phase 1 landed 2026-12-28 — 1.1+1.2 (raytrace rt22 median 944 vs rt21 852, +10.8%), 1.3+1.4 (rt23 vs rt22 flat within noise). Phase 2 design gate answered (2.4); slice 2A (deferred state, `CallArgs`, `Step::DeferArguments`, JIT live-record fix) landed 2026-12-28 (rt24 +3.9% median vs rt23). Slice 2B (compiler classification + elision) pending.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `baa9810b` (`main`); baseline binary `/root/slag-re-rt21`.
 - Supersedes: the "Mapped arguments + apply path on raytrace" referee entry of [`core-runtime.md`](core-runtime.md), which recorded 45.9% at `b3a7b5c2` and left the target at <= 10%. This program owns the remaining 15.1% and the mechanism that produces it.
@@ -247,6 +247,8 @@ this before landing 2.2, with no per-call allocation:
 The engine's `legacy_eligible` restricts the accessor to sloppy non-method,
 non-async, non-generator functions; that is the wrapper class, so this is not
 avoidable by tier.
+
+**Landed 2A (2026-12-28, `perf.md` entry):** `ArgumentsState { Unset, Live, Deferred(CallArgs) }` on the execution context, `CallArgs = Option<Rc<[Value]>>` shared by `Vm::call_args`/`InlineCallFrame`, `Step::DeferArguments` (cold + JIT helper) recording the deferred state, `materialize_deferred_arguments` in `activation_arguments`, JIT `create_arguments` now records `Live`; nothing emits `DeferArguments` in production yet (slice 2B). Raytrace rt24 vs rt23 +3.9% median.
 
 **Design memo (2026-12-28, read-only analysis; answers the gate).**
 - `Step::CreateArguments` runs in the VM interpreter (`cold.rs`) and via the JIT

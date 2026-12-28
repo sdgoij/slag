@@ -1773,6 +1773,10 @@ pub struct JitSlowPaths {
     /// strict unmapped) and store it into the frame slot; `step` indexes the
     /// running body's `slot`/`mapped` payload.
     pub create_arguments: extern "C" fn(ctx: *mut c_void, step: u64) -> u64,
+    /// `Step::DeferArguments` (arguments/apply Phase 2): record the activation's
+    /// argument slice on the running execution context instead of building the
+    /// object; no frame slot is written.
+    pub defer_arguments: extern "C" fn(ctx: *mut c_void) -> u64,
     /// `Step::TypeofTop` (Cut 60): compute the `typeof` string of the value
     /// (pops it) and return it. Never errors.
     pub typeof_top: extern "C" fn(ctx: *mut c_void, value: u64) -> u64,
@@ -2050,6 +2054,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     destructure_obj_end,
     destructure_close_all,
     create_arguments,
+    defer_arguments,
     typeof_top,
     char_code_at,
     string_split,
@@ -4126,7 +4131,10 @@ fn certified_lane_inline<const CONSTRUCT: bool>(
         let vm = &mut *ctx.vm;
         let saved = vm.install_nested_frame(buf_ptr);
         let call_args = if scope.arguments_slot.is_some() {
-            Some(std::mem::replace(&mut vm.call_args, args.to_vec()))
+            Some(std::mem::replace(
+                &mut vm.call_args,
+                crate::context::CallArgs::from_slice(args),
+            ))
         } else {
             None
         };
@@ -8189,6 +8197,27 @@ extern "C" fn create_arguments(ctx: *mut c_void, step: u64) -> u64 {
         },
     };
     *vm.frame_get_mut(*slot) = value;
+    // Record the live object on the running context, mirroring `cold.rs`'s
+    // `Step::CreateArguments` handler: the legacy `Function.prototype.arguments`
+    // accessor serves this activation's object from its execution context.
+    if let Err(error) = crate::function::record_live_arguments(agent, vm.current_function, value) {
+        return slow_error(ctx, error);
+    }
+    Value::Undefined.bits()
+}
+
+/// `Step::DeferArguments` (arguments/apply Phase 2): record the activation's
+/// argument values on the running execution context for on-demand legacy
+/// materialization. Builds no object and writes no frame slot.
+extern "C" fn defer_arguments(ctx: *mut c_void) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let vm = unsafe { &mut *ctx.vm };
+    if let Err(error) =
+        crate::function::record_deferred_arguments(agent, vm.current_function, vm.call_args.clone())
+    {
+        return slow_error(ctx, error);
+    }
     Value::Undefined.bits()
 }
 
@@ -10094,6 +10123,53 @@ mod tests {
         Value::from_bits(bits)
     }
 
+    #[test]
+    fn defer_arguments_helper_records_deferred_state() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let function = agent.run_script("(function f(a) { return a; })").unwrap();
+        let realm = agent.current_realm().unwrap();
+        let env = realm.global_env;
+        agent
+            .roots
+            .execution_context_stack
+            .push(crate::context::ExecutionContext {
+                function: Some(function),
+                realm,
+                script_or_module: None,
+                lexical_environment: env,
+                variable_environment: env,
+                private_environment: None,
+                source: None,
+                annex_b_hoistable: Default::default(),
+                arguments_state: std::cell::RefCell::new(crate::context::ArgumentsState::Unset),
+                position: None,
+            });
+        let mut vm = Vm::new(env, false);
+        vm.current_function = Some(function);
+        vm.call_args = crate::context::CallArgs::from_slice(&[Value::Number(7.0)]);
+        let mut ctx = member_ctx(&mut agent, &mut vm);
+        // SAFETY: the context and the agent/vm it points to outlive this
+        // synchronous helper call (production calls it the same way).
+        let bits = defer_arguments((&mut ctx as *mut JitCallContext).cast::<c_void>());
+        assert_eq!(Value::from_bits(bits), Value::Undefined);
+        assert!(!ctx.pending, "defer_arguments left a pending error");
+        let state = agent
+            .running_context()
+            .unwrap()
+            .arguments_state
+            .borrow()
+            .clone();
+        match state {
+            crate::context::ArgumentsState::Deferred(args) => {
+                assert_eq!(args.len(), 1);
+                assert_eq!(args[0].as_number(), Some(7.0));
+            }
+            other => panic!("expected deferred arguments state, got {other:?}"),
+        }
+        agent.roots.execution_context_stack.pop();
+    }
+
     /// The compiled `EnterTry`/`Exit` fast paths read a `Vec`'s cursor fields
     /// (`VM_TRY_STACK_PTR_OFFSET`/`CAP_OFFSET`/`LEN_OFFSET`) from machine code.
     /// Those are private fields of `Vec`, so nothing else checks these offsets:
@@ -10286,6 +10362,7 @@ mod tests {
         assert_ne!(JIT_SLOW_PATHS.push_const as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.load_const as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.create_arguments as usize, 0);
+        assert_ne!(JIT_SLOW_PATHS.defer_arguments as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.typeof_top as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.typed_array_length as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.get_super_base as usize, 0);

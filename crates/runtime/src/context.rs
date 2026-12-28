@@ -458,6 +458,77 @@ pub fn to_object(agent: &mut Agent, value: &Value) -> Result<Value, JsError> {
 /// first one — nearly no activation records any.
 pub type AnnexBHoistable = std::cell::RefCell<Option<Box<std::collections::HashSet<(u32, u32)>>>>;
 
+/// A shared handle to a call's argument values: the activation's `call_args`
+/// slice and a deferred arguments-object marker can both point at the same
+/// allocation without copying. Empty arguments use `None`, so the common
+/// no-argument call allocates nothing (an `Rc<[Value]>` would have to allocate
+/// even for length zero).
+#[derive(Debug, Clone, Default)]
+pub struct CallArgs(Option<std::rc::Rc<[Value]>>);
+
+impl CallArgs {
+    /// One allocation for a non-empty argument list; none for an empty one.
+    pub fn from_slice(args: &[Value]) -> Self {
+        if args.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(std::rc::Rc::from(args)))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Value] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl std::ops::Deref for CallArgs {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        self.as_slice()
+    }
+}
+
+impl Trace for CallArgs {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        if let Some(args) = &self.0 {
+            for value in args.iter() {
+                value.trace(visit);
+            }
+        }
+    }
+}
+
+/// The activation's arguments-object state (spec 10.4.4 and the legacy
+/// `Function.prototype.arguments` accessor). `Unset` is the common case: no
+/// object has been materialized (or the activation never exposes one). `Live`
+/// holds the object once built. `Deferred` marks a body whose `arguments`
+/// object was elided at entry; the legacy accessor materializes the exact
+/// object on demand from the activation's shared argument values. The state is
+/// allocation-free in the steady state: `Deferred` only clones the `CallArgs`
+/// handle.
+#[derive(Debug, Clone, Default)]
+pub enum ArgumentsState {
+    #[default]
+    Unset,
+    Live(Value),
+    Deferred(CallArgs),
+}
+
+impl Trace for ArgumentsState {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        match self {
+            ArgumentsState::Unset => {}
+            ArgumentsState::Live(value) => value.trace(visit),
+            ArgumentsState::Deferred(args) => args.trace(visit),
+        }
+    }
+}
+
 /// The active script or module (spec 9.4.2): what the running code came from.
 #[derive(Debug, Clone)]
 pub enum ScriptOrModule {
@@ -505,12 +576,13 @@ pub struct ExecutionContext {
     /// records one, and as an inline `HashSet` it was 48 bytes of the 208-byte
     /// context that every call and every resume copies.
     pub annex_b_hoistable: AnnexBHoistable,
-    /// The activation's arguments object, recorded when it is materialized —
+    /// The activation's arguments-object state: recorded when materialized —
     /// by function instantiation (environment path) or `Step::CreateArguments`
-    /// (certified path). The legacy `Function.prototype.arguments` accessor
-    /// serves it while this activation runs, so a body that never names
-    /// `arguments` still exposes the object to `f.arguments`.
-    pub arguments_object: std::cell::RefCell<Option<Value>>,
+    /// (certified path) — or deferred by `Step::DeferArguments` so the legacy
+    /// `Function.prototype.arguments` accessor can materialize it on demand.
+    /// The accessor serves it while this activation runs, so a body that never
+    /// names `arguments` still exposes the object to `f.arguments`.
+    pub arguments_state: std::cell::RefCell<ArgumentsState>,
 }
 
 impl ExecutionContext {
@@ -542,7 +614,7 @@ impl Trace for ExecutionContext {
         self.variable_environment.trace(visit);
         self.private_environment.trace(visit);
         self.source.trace(visit);
-        self.arguments_object.trace(visit);
+        self.arguments_state.trace(visit);
     }
 }
 

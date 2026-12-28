@@ -17,7 +17,7 @@ use syntax::ast::{
 };
 
 use crate::agent::Agent;
-use crate::context::{ExecutionContext, PrivateEnvironment};
+use crate::context::{ArgumentsState, ExecutionContext, PrivateEnvironment};
 use crate::env::{EnvRef, new_declarative_environment, new_function_environment};
 use crate::eval::eval_statement_list;
 use crate::expr::eval_expr;
@@ -4259,7 +4259,7 @@ fn ordinary_call(
                     private_environment: None,
                     source: parse_text,
                     annex_b_hoistable: Default::default(),
-                    arguments_object: Default::default(),
+                    arguments_state: Default::default(),
                     position: None,
                 });
             });
@@ -4386,7 +4386,7 @@ fn ordinary_call(
             private_environment,
             source,
             annex_b_hoistable: Default::default(),
-            arguments_object: Default::default(),
+            arguments_state: Default::default(),
             position: None,
         });
     });
@@ -4748,6 +4748,16 @@ pub(crate) fn create_unmapped_arguments_object(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let realm = agent.current_realm()?;
+    create_unmapped_arguments_object_in_realm(realm, args)
+}
+
+/// [`create_unmapped_arguments_object`] against an explicit realm — the
+/// deferred-materialization path uses the activation's own realm from its
+/// execution context rather than the ambient one.
+pub(crate) fn create_unmapped_arguments_object_in_realm(
+    realm: Handle<Realm>,
+    args: &[Value],
+) -> Result<Value, JsError> {
     let arguments_prototype = realm
         .intrinsics
         .object_prototype()
@@ -4778,6 +4788,19 @@ pub(crate) fn create_mapped_arguments_object(
     env: EnvRef,
 ) -> Result<Value, JsError> {
     let realm = agent.current_realm()?;
+    create_mapped_arguments_object_in_realm(realm, func, args, formals, env)
+}
+
+/// [`create_mapped_arguments_object`] against an explicit realm — the
+/// deferred-materialization path uses the activation's own realm from its
+/// execution context rather than the ambient one.
+pub(crate) fn create_mapped_arguments_object_in_realm(
+    realm: Handle<Realm>,
+    func: Value,
+    args: &[Value],
+    formals: &[JsString],
+    env: EnvRef,
+) -> Result<Value, JsError> {
     let arguments_prototype = realm
         .intrinsics
         .object_prototype()
@@ -4868,6 +4891,79 @@ fn finish_arguments_object(
     roots.root_value(value);
     attach_arguments_iterator(&value, iterator)?;
     Ok(value)
+}
+
+/// Record the activation's materialized `arguments` object on its execution
+/// context (for the legacy `Function.prototype.arguments` accessor). `current`
+/// is the Vm's running function; a leaf run pushes no context of its own, so
+/// skip the record when the running context still names a caller.
+pub(crate) fn record_live_arguments(
+    agent: &mut Agent,
+    current: Option<Value>,
+    value: Value,
+) -> Result<(), JsError> {
+    record_arguments_state(agent, current, ArgumentsState::Live(value))
+}
+
+/// Record that this activation's arguments object was elided at entry: the
+/// legacy accessor materializes the exact object on demand from `args`.
+pub(crate) fn record_deferred_arguments(
+    agent: &mut Agent,
+    current: Option<Value>,
+    args: crate::context::CallArgs,
+) -> Result<(), JsError> {
+    record_arguments_state(agent, current, ArgumentsState::Deferred(args))
+}
+
+fn record_arguments_state(
+    agent: &mut Agent,
+    current: Option<Value>,
+    state: ArgumentsState,
+) -> Result<(), JsError> {
+    let owns_context = current.is_some_and(|current| {
+        agent
+            .running_context()
+            .ok()
+            .and_then(|context| context.function)
+            .is_some_and(|function| crux::ops::same_value(&function, &current))
+    });
+    if owns_context {
+        let context = agent.running_context_mut()?;
+        *context.arguments_state.borrow_mut() = state;
+    }
+    Ok(())
+}
+
+/// Materialize the exact arguments object a deferred activation would have
+/// built at entry, using the activation's own function, realm, environment,
+/// and argument values (spec 10.4.4.2 / 10.4.4.9).
+pub(crate) fn materialize_deferred_arguments(
+    agent: &mut Agent,
+    realm: Handle<Realm>,
+    function: Value,
+    args: &[Value],
+    env: EnvRef,
+) -> Result<Value, JsError> {
+    let record = match function.kind() {
+        ValueKind::Function(func) => agent
+            .ecma_function(&func.id())
+            .map(|data| (data.params.clone(), data.strict)),
+        _ => None,
+    };
+    let Some((params, strict)) = record else {
+        return create_unmapped_arguments_object_in_realm(realm, args);
+    };
+    if strict || !is_simple_parameter_list(&params) {
+        return create_unmapped_arguments_object_in_realm(realm, args);
+    }
+    let mut formals = Vec::with_capacity(params.len());
+    for param in params.iter() {
+        let BindingPattern::Ident(name) = &param.pattern else {
+            return create_unmapped_arguments_object_in_realm(realm, args);
+        };
+        formals.push(crux::lookup(*name));
+    }
+    create_mapped_arguments_object_in_realm(realm, function, args, &formals, env)
 }
 
 /// spec 10.4.4.2 step 25 / 10.4.4.9 step 6: join @@iterator to the realm's
@@ -5217,7 +5313,7 @@ fn ordinary_construct(
                 private_environment: None,
                 source: parse_text,
                 annex_b_hoistable: Default::default(),
-                arguments_object: Default::default(),
+                arguments_state: Default::default(),
                 position: None,
             });
         });
@@ -5241,7 +5337,7 @@ fn ordinary_construct(
                 // Cut 3 continuation (unmapped arguments slice): the body's
                 // `Step::CreateArguments` needs the call's full argument list.
                 if scope.arguments_slot.is_some() {
-                    vm.call_args = args.to_vec();
+                    vm.call_args = crate::context::CallArgs::from_slice(args);
                 }
                 // Cut 3 continuation (this slots): the constructed `this`
                 // lands in the body's `this` slot.
@@ -5387,7 +5483,7 @@ fn ordinary_construct(
             private_environment: data.private_environment,
             source,
             annex_b_hoistable: Default::default(),
-            arguments_object: Default::default(),
+            arguments_state: Default::default(),
             position: None,
         });
     });
@@ -5467,7 +5563,7 @@ fn ordinary_construct(
                     // body's `Step::CreateArguments` needs the call's full
                     // argument list.
                     if scope.arguments_slot.is_some() {
-                        vm.call_args = args.to_vec();
+                        vm.call_args = crate::context::CallArgs::from_slice(args);
                     }
                     // Cut 3 continuation (this slots): the constructed
                     // `this` lands in the body's `this` slot. A derived
@@ -5837,7 +5933,7 @@ pub(crate) fn function_declaration_instantiation(
         // recorded.
         if crate::context::as_object(&arguments_obj).is_some() {
             let context = agent.running_context_mut()?;
-            *context.arguments_object.borrow_mut() = Some(arguments_obj);
+            *context.arguments_state.borrow_mut() = ArgumentsState::Live(arguments_obj);
         }
         param_bindings.push(JsString::from_utf8("arguments"));
     }

@@ -19,7 +19,7 @@ use crux::symbol::Symbol;
 use crux::value::Value;
 use crux::value::ValueKind;
 
-use crate::context::ExecutionContext;
+use crate::context::{ArgumentsState, ExecutionContext};
 use crate::host::HostHooks;
 use crate::job::Job;
 use crate::realm::{Realm, initialize_host_defined_realm_with_global};
@@ -578,6 +578,16 @@ impl ContextStack {
     /// lifetime across their own work.
     pub(crate) fn with<T>(&self, read: impl FnOnce(&[ExecutionContext]) -> T) -> T {
         read(&self.0.borrow())
+    }
+
+    /// Update one context in place after a walk located it by index. The
+    /// caller must not hold a guard across any allocation; this method takes
+    /// its own borrow, so it is safe to call once the work that could collect
+    /// has finished.
+    pub(crate) fn update_context(&self, index: usize, update: impl FnOnce(&mut ExecutionContext)) {
+        if let Some(context) = self.0.borrow_mut().get_mut(index) {
+            update(context);
+        }
     }
 }
 
@@ -3418,33 +3428,60 @@ impl Agent {
 
     /// The arguments object of the innermost running activation of
     /// `function`: the object recorded on the context when it was materialized
-    /// (function instantiation or `Step::CreateArguments`), else whatever the
-    /// activation's environment binds to `arguments` (an environment-path body
-    /// binds it at entry). `None` when the function is not running.
-    pub(crate) fn activation_arguments(&self, function: &Value) -> Option<Value> {
-        let (recorded, env) = self.roots.execution_context_stack.with(|stack| {
-            match stack.iter().rev().find(|context| {
+    /// (function instantiation or `Step::CreateArguments`), or the object
+    /// materialized from a deferred activation (a `Step::DeferArguments` body)
+    /// and cached back as `Live`; else whatever the activation's environment
+    /// binds to `arguments` (an environment-path body binds it at entry).
+    /// `None` when the function is not running.
+    pub(crate) fn activation_arguments(&mut self, function: &Value) -> Option<Value> {
+        let index = self.roots.execution_context_stack.with(|stack| {
+            stack.iter().rposition(|context| {
                 context
                     .function
                     .as_ref()
                     .is_some_and(|callee| crux::ops::same_value(callee, function))
-            }) {
-                Some(context) => (
-                    *context.arguments_object.borrow(),
-                    Some(context.lexical_environment),
-                ),
-                None => (None, None),
+            })
+        })?;
+        let (state, realm, env, context_function) =
+            self.roots.execution_context_stack.with(|stack| {
+                let context = &stack[index];
+                (
+                    context.arguments_state.borrow().clone(),
+                    context.realm,
+                    context.lexical_environment,
+                    context.function,
+                )
+            });
+        match state {
+            ArgumentsState::Unset => {
+                let name = JsString::from_utf8("arguments");
+                if !env.has_binding(&name).ok()? {
+                    return None;
+                }
+                env.get_binding_value(&name, false).ok()
             }
-        });
-        if recorded.is_some() {
-            return recorded;
+            ArgumentsState::Live(value) => Some(value),
+            ArgumentsState::Deferred(args) => {
+                let function_value = context_function?;
+                // The context still holds the deferred marker (and therefore
+                // roots the argument values) across the creation's allocations;
+                // install `Live` only once the object exists.
+                let value = crate::function::materialize_deferred_arguments(
+                    self,
+                    realm,
+                    function_value,
+                    args.as_slice(),
+                    env,
+                )
+                .ok()?;
+                self.roots
+                    .execution_context_stack
+                    .update_context(index, |context| {
+                        *context.arguments_state.borrow_mut() = ArgumentsState::Live(value);
+                    });
+                Some(value)
+            }
         }
-        let env = env?;
-        let name = JsString::from_utf8("arguments");
-        if !env.has_binding(&name).ok()? {
-            return None;
-        }
-        env.get_binding_value(&name, false).ok()
     }
 
     /// A Vm for a new run: a pooled one reset for this env/strict, or a
@@ -4257,7 +4294,7 @@ impl Agent {
             private_environment: None,
             source: None,
             annex_b_hoistable: Default::default(),
-            arguments_object: Default::default(),
+            arguments_state: Default::default(),
             position: None,
         });
     }

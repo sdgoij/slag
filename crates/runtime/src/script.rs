@@ -127,7 +127,7 @@ pub fn script_evaluation(
         private_environment: None,
         source: Some(std::rc::Rc::new(script.source.clone())),
         annex_b_hoistable: Default::default(),
-        arguments_object: Default::default(),
+        arguments_state: Default::default(),
         position: None,
     };
     agent.roots.execution_context_stack.push(context);
@@ -1025,7 +1025,7 @@ pub fn perform_eval(
         private_environment: private_env,
         source: Some(eval_source),
         annex_b_hoistable: Default::default(),
-        arguments_object: Default::default(),
+        arguments_state: Default::default(),
         position: None,
     };
     agent.roots.execution_context_stack.push(eval_context);

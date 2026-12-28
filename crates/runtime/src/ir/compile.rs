@@ -8375,6 +8375,7 @@ fn step_breaks_numeric_stencil(step: &Step) -> bool {
                 | Step::TemplateSub
                 | Step::TemplateJoin { .. }
                 | Step::CreateArguments { .. }
+                | Step::DeferArguments
                 | Step::ArgsBase
                 | Step::ArgsPush
                 | Step::ArgsSpread
@@ -9591,6 +9592,7 @@ pub(crate) fn steps_are_leaf(steps: &[Step]) -> bool {
                 // context's `function` (the caller's, when inlined). Both stay
                 // out of leaves.
                 | Step::CreateArguments { .. }
+                | Step::DeferArguments
         ) && !string_literal_step_reads_body(step)
             // An ACTIVE builder loop must not be leaf-inlined (its
             // builder lives on the running Vm); the inert placeholder
