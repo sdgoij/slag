@@ -1,7 +1,7 @@
 # The arguments/apply program: stop building the arguments object a body only forwards
 
 - Date: 2026-12-28
-- Status: Proposed; Phase 1 in progress — items 1.1 and 1.2 landed 2026-12-28 (raytrace rt22 median 944 vs rt21 852, +10.8%).
+- Status: Proposed; Phase 1 landed 2026-12-28 — 1.1+1.2 (raytrace rt22 median 944 vs rt21 852, +10.8%), 1.3+1.4 (rt23 vs rt22 flat within noise). Phase 2 design gate answered (see 2.4), not started.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `baa9810b` (`main`); baseline binary `/root/slag-re-rt21`.
 - Supersedes: the "Mapped arguments + apply path on raytrace" referee entry of [`core-runtime.md`](core-runtime.md), which recorded 45.9% at `b3a7b5c2` and left the target at <= 10%. This program owns the remaining 15.1% and the mechanism that produces it.
@@ -190,6 +190,12 @@ Also stop building the `seen`/`bindings` `Vec`s in `_create_atoms` when
 1.1 the join is a field write inside `build`; keep one scope for the allocating
 steps, not two.
 
+**Landed 1.3 + 1.4 (2026-12-28, `perf.md` entry):** shared canonical empty
+`ArgumentsSlots` on the canonical map (traced), owned cell only with bindings,
+empty-formals scan skipped, build roots trimmed; raytrace rt23 vs rt22 flat
+within noise (+1.2% mean, -0.5% median, 4 interleaved rounds), corpus
+`mismatches=0`.
+
 ### Phase 2 — stop building the object the body only forwards
 
 2.1 **Classification.** In the compile-time analysis beside `observes_arguments`
@@ -241,6 +247,31 @@ this before landing 2.2, with no per-call allocation:
 The engine's `legacy_eligible` restricts the accessor to sloppy non-method,
 non-async, non-generator functions; that is the wrapper class, so this is not
 avoidable by tier.
+
+**Design memo (2026-12-28, read-only analysis; answers the gate).**
+- `Step::CreateArguments` runs in the VM interpreter (`cold.rs`) and via the JIT
+  helper (`runtime/src/jit.rs::create_arguments`); the register tier does not
+  lower it. Both read `Vm::call_args`; the JIT helper does NOT record
+  `context.arguments_object` today (an existing asymmetry with `cold.rs`).
+- Every ordinary call pushes an `ExecutionContext`; leaf-inlined calls push
+  none. `Vm::call_args` is a per-Vm `Vec<Value>` copied at entry when the scope
+  has an `arguments_slot` (already paid today). Same-Vm nested activations park
+  the caller's args in `InlineCallFrame.call_args`; some Rust-local save/restore
+  windows (`run_nested_call_impl` etc.) are unreachable from `Agent`.
+- `ACTIVE_RUNS` (thread-local, `ir/vm.rs`) holds every running Vm and is already
+  read from `Agent` by `is_running_activation`.
+- Recommended option (a): make `ExecutionContext.arguments_object` a small
+  allocation-free state (`Unset | Live(Value) | Deferred`); the getter on
+  `Deferred` locates the activation's Vm/frame via `ACTIVE_RUNS`, materializes
+  with the existing creators using the matched context's function/realm/lexical
+  env, and caches `Live`; the elided apply step consults the state (forward the
+  materialized object if one appeared, else forward `call_args`). Keeping
+  `call_args` (existing per-call Vec) is what makes this cost no new allocation.
+  Fix the JIT helper's recording asymmetry in the same slice and add
+  interpreter+JIT tests for `f.arguments` during nested calls.
+- Engine coverage for the live accessor: `builtins/function.rs`
+  `restricted_caller_arguments_properties` (interpreter only); test262 only
+  checks descriptors/throws (no live-object return fixture).
 
 ## 5. Measurement plan and acceptance
 

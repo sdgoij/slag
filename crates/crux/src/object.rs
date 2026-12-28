@@ -3192,6 +3192,16 @@ impl JsObject {
         env: Option<crate::heap::GcAny>,
         iterator: Value,
     ) -> Result<(Handle<JsObject>, bool), JsError> {
+        if formals.is_empty() {
+            return Self::mapped_arguments_object_build(
+                prototype,
+                func,
+                Vec::new(),
+                args,
+                env,
+                iterator,
+            );
+        }
         // spec 10.4.4.2 steps 18-24: the last parameter of a duplicated name
         // wins the mapping, and only passed arguments map.
         let mut seen: Vec<&JsString> = Vec::new();
@@ -3225,6 +3235,16 @@ impl JsObject {
         env: Option<crate::heap::GcAny>,
         iterator: Value,
     ) -> Result<(Handle<JsObject>, bool), JsError> {
+        if formals.is_empty() {
+            return Self::mapped_arguments_object_build(
+                prototype,
+                func,
+                Vec::new(),
+                args,
+                env,
+                iterator,
+            );
+        }
         let mut seen: Vec<AtomId> = Vec::new();
         let mut bindings: Vec<ArgumentBinding> = Vec::new();
         for index in (0..formals.len()).rev() {
@@ -3265,28 +3285,45 @@ impl JsObject {
         env: Option<GcAny>,
         iterator: Value,
     ) -> Result<(Handle<JsObject>, bool), JsError> {
-        // `env` is an opaque GC edge no language value reaches, so root it
-        // across the construction; the slots box keeps it alive afterwards.
+        let empty_bindings = bindings.is_empty();
         let mut roots = crate::heap::RootScope::new();
-        if let Some(prototype) = prototype {
-            roots.root_box(prototype);
-        }
+        // `func` and `iterator` are written into the fresh object after its
+        // allocation; binding names are moved into the slots only after the
+        // object-level defines. The prototype is rooted inside
+        // `canonical_arguments_empty_map` and then traced from the rooted map.
         roots.root_value(func);
         roots.root_value(iterator);
-        if let Some(env) = env {
-            roots.root(&ErasedEdge(env));
+        if !empty_bindings {
+            for binding in &bindings {
+                roots.root(&binding.name);
+            }
         }
-        let slots_handle = Handle::new(ArgumentsSlots {
-            bindings: Vec::new(),
-            mapped: true,
-            env,
-        });
-        roots.root_box(slots_handle);
-        for binding in &bindings {
-            roots.root(&binding.name);
+        let slots_handle;
+        let obj;
+        {
+            // `map`, the slots (shared via `map` or owned), and a non-empty
+            // env edge only need to survive the object allocation; the rooted
+            // object covers them afterwards.
+            let mut pre_roots = crate::heap::RootScope::new();
+            let mut map = canonical_arguments_empty_map(prototype);
+            pre_roots.root_box(map);
+            slots_handle = if empty_bindings {
+                // The shared canonical empty cell; never mutated below.
+                map.arguments_empty_slots(true)
+            } else {
+                if let Some(env) = env {
+                    pre_roots.root(&ErasedEdge(env));
+                }
+                let slots = Handle::new(ArgumentsSlots {
+                    bindings: Vec::new(),
+                    mapped: true,
+                    env,
+                });
+                pre_roots.root_box(slots);
+                slots
+            };
+            obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
         }
-        let map = canonical_arguments_empty_map(prototype);
-        let obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
         roots.root_box(obj);
         // spec steps 15-16 (index properties, length), step 26 (the mapped
         // `callee` data property), and the `@@iterator` join. The object is
@@ -3337,8 +3374,10 @@ impl JsObject {
         // The mappings are installed after the object-level defines: while the
         // fresh-define path runs the object has no mappings yet (the spec
         // creates the index properties before the parameter map is populated).
-        let mut slots = slots_handle;
-        slots.bindings = bindings;
+        if !empty_bindings {
+            let mut slots = slots_handle;
+            slots.bindings = bindings;
+        }
         Ok((obj, adopted))
     }
 
@@ -3360,14 +3399,14 @@ impl JsObject {
         }
         roots.root_value(thrower);
         roots.root_value(iterator);
-        let slots_handle = Handle::new(ArgumentsSlots {
-            bindings: Vec::new(),
-            mapped: false,
-            env: None,
-        });
-        roots.root_box(slots_handle);
-        let map = canonical_arguments_empty_map(prototype);
-        let obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
+        let obj;
+        {
+            let mut pre_roots = crate::heap::RootScope::new();
+            let mut map = canonical_arguments_empty_map(prototype);
+            pre_roots.root_box(map);
+            let slots_handle = map.arguments_empty_slots(false);
+            obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
+        }
         roots.root_box(obj);
         let adopted = obj.adopt_arguments_fields(args, Value::Undefined, iterator);
         if !adopted {
@@ -11980,6 +12019,169 @@ mod tests {
         assert!(
             base.arguments_shape(false, INLINE_FIELDS).is_none(),
             "an unmapped count at INLINE_FIELDS keeps the per-property fallback"
+        );
+    }
+
+    #[test]
+    fn empty_arguments_objects_share_canonical_slots() {
+        let iterator_value = Value::Number(5.0);
+        let args = [Value::Number(1.0), Value::Number(2.0)];
+        let slots_addr = |object: &JsObject| {
+            let ObjectKind::Arguments(slots) = &object.kind else {
+                panic!("an arguments exotic");
+            };
+            slots.as_any().addr()
+        };
+
+        let make_mapped = || {
+            JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &args,
+                None,
+                iterator_value,
+            )
+            .unwrap()
+        };
+        let (mapped_a, adopted_a) = make_mapped();
+        let (mapped_b, adopted_b) = make_mapped();
+        assert!(adopted_a && adopted_b);
+        let mapped_slots = slots_addr(&mapped_a);
+        assert_eq!(mapped_slots, slots_addr(&mapped_b));
+        {
+            let ObjectKind::Arguments(slots) = &mapped_a.kind else {
+                panic!("an arguments exotic");
+            };
+            assert!(slots.is_mapped());
+            assert!(slots.bindings.is_empty());
+            assert!(slots.env.is_none());
+        }
+        // Mutating one object's own properties does not touch the other.
+        assert!(mapped_a.set(&key("0"), Value::Number(7.0), false).unwrap());
+        assert!(mapped_a.delete(&key("1")).unwrap());
+        assert_eq!(mapped_b.get(&key("0")).unwrap(), Value::Number(1.0));
+        assert_eq!(mapped_b.get(&key("1")).unwrap(), Value::Number(2.0));
+        assert_eq!(mapped_b.arguments_fast_list(), Some(args.to_vec()));
+        assert_eq!(mapped_slots, slots_addr(&mapped_a));
+
+        let (unmapped_a, _) = JsObject::unmapped_arguments_object_create(
+            None,
+            &args,
+            Value::Undefined,
+            iterator_value,
+        )
+        .unwrap();
+        let (unmapped_b, _) = JsObject::unmapped_arguments_object_create(
+            None,
+            &args,
+            Value::Undefined,
+            iterator_value,
+        )
+        .unwrap();
+        let unmapped_slots = slots_addr(&unmapped_a);
+        assert_eq!(unmapped_slots, slots_addr(&unmapped_b));
+        assert_ne!(mapped_slots, unmapped_slots);
+        {
+            let ObjectKind::Arguments(slots) = &unmapped_a.kind else {
+                panic!("an arguments exotic");
+            };
+            assert!(!slots.is_mapped());
+            assert!(slots.bindings.is_empty());
+            assert!(slots.env.is_none());
+        }
+        assert!(
+            unmapped_a
+                .set(&key("0"), Value::Number(8.0), false)
+                .unwrap()
+        );
+        assert!(unmapped_a.delete(&key("1")).unwrap());
+        assert_eq!(unmapped_b.get(&key("0")).unwrap(), Value::Number(1.0));
+        assert_eq!(unmapped_b.get(&key("1")).unwrap(), Value::Number(2.0));
+        assert_eq!(unmapped_b.arguments_fast_list(), Some(args.to_vec()));
+        assert_eq!(unmapped_slots, slots_addr(&unmapped_a));
+
+        // A mapped object with live formals keeps its own binding-carrying
+        // cell (and its environment edge).
+        let env = install_test_mapped_hook();
+        let formals = [JsString::from_utf8("a")];
+        let (formals_a, _) = JsObject::mapped_arguments_object_create(
+            None,
+            Value::Number(9.0),
+            &formals,
+            &args,
+            env,
+            iterator_value,
+        )
+        .unwrap();
+        let (formals_b, _) = JsObject::mapped_arguments_object_create(
+            None,
+            Value::Number(9.0),
+            &formals,
+            &args,
+            env,
+            iterator_value,
+        )
+        .unwrap();
+        assert_ne!(slots_addr(&formals_a), slots_addr(&formals_b));
+        let ObjectKind::Arguments(formals_slots) = &formals_a.kind else {
+            panic!("an arguments exotic");
+        };
+        assert_eq!(formals_slots.bindings.len(), 1);
+        assert!(formals_slots.env.is_some());
+    }
+
+    #[test]
+    fn shared_empty_arguments_slots_survive_gc_stress() {
+        let iterator_value = Value::Number(5.0);
+        let mut roots = crate::heap::RootScope::new();
+        let mapped;
+        let unmapped;
+        {
+            let _stress = StressGuard::enable();
+            let (object, adopted) = JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &[Value::Number(1.0), Value::Number(2.0)],
+                None,
+                iterator_value,
+            )
+            .unwrap();
+            assert!(adopted);
+            roots.root_box(object);
+            mapped = object;
+            let (object, _) = JsObject::unmapped_arguments_object_create(
+                None,
+                &[Value::Number(3.0)],
+                Value::Undefined,
+                iterator_value,
+            )
+            .unwrap();
+            roots.root_box(object);
+            unmapped = object;
+            // Another allocation under stress forces a collection after both
+            // canonical cells are installed on the map.
+            let _probe = Handle::new(crate::BigInt::from(1u64));
+            assert_eq!(
+                mapped.arguments_fast_list(),
+                Some(vec![Value::Number(1.0), Value::Number(2.0)])
+            );
+            assert_eq!(unmapped.get(&key("0")).unwrap(), Value::Number(3.0));
+        }
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[]);
+        });
+        assert_eq!(mapped.get(&key("0")).unwrap(), Value::Number(1.0));
+        assert_eq!(mapped.get(&key("length")).unwrap(), Value::Number(2.0));
+        assert_eq!(
+            mapped.arguments_fast_list(),
+            Some(vec![Value::Number(1.0), Value::Number(2.0)])
+        );
+        assert_eq!(unmapped.get(&key("0")).unwrap(), Value::Number(3.0));
+        assert_eq!(
+            unmapped.arguments_fast_list(),
+            Some(vec![Value::Number(3.0)])
         );
     }
 

@@ -4044,11 +4044,21 @@ fn write_arguments(
     body.push(REC_ARGUMENTS);
     body.push(u8::from(mapped));
     if mapped {
-        let environment = mapped_environment(slots).ok_or(Unsupported::new(
-            "an arguments object",
-            "its parameter environment is not one this format can name",
-        ))?;
-        write_u32(body, env_serial(realm, environment, serials)?);
+        let environment = match mapped_environment(slots) {
+            Some(environment) => env_serial(realm, environment, serials)?,
+            // The shared mapped-empty cell has no parameter environment: no
+            // binding can read it, so write the "none" the builder already
+            // resolves to the reading realm's global (and the empty-bindings
+            // restore ignores).
+            None if slots.bindings.is_empty() => NO_REF,
+            None => {
+                return Err(Unsupported::new(
+                    "an arguments object",
+                    "its parameter environment is not one this format can name",
+                ));
+            }
+        };
+        write_u32(body, environment);
         write_u32(
             body,
             length_as_u32(slots.bindings.len(), "an arguments object")?,

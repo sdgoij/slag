@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::handle::Handle;
 use crate::heap::{FxHasher, GcAny, Trace};
-use crate::object::{INLINE_FIELDS, JsObject};
+use crate::object::{ArgumentsSlots, INLINE_FIELDS, JsObject};
 use crate::property::PropertyKey;
 use crate::string::AtomId;
 
@@ -167,6 +167,12 @@ pub struct Map {
     /// each child reaches this map through `back_pointer`; a new map is
     /// allocated only when the first arguments shape is cached.
     arguments_shapes: Option<Box<[Option<Handle<Map>>; ARGUMENTS_SHAPE_SLOTS]>>,
+    /// Canonical immutable empty-bindings Arguments slots, indexed by
+    /// mappedness (`[0]` mapped-empty, `[1]` unmapped-empty), created lazily
+    /// on the canonical Arguments empty map and never mutated after creation.
+    /// Every empty-bindings arguments object shares the handle; the entries
+    /// are traced below so a live object's map keeps the cell alive.
+    arguments_empty_slots: [Option<Handle<ArgumentsSlots>>; 2],
     /// Generation counter: bumped when this map's shape changes.
     generation: Cell<u32>,
     /// Direct-mapped hint table for small-map string-key lookups (see
@@ -181,7 +187,7 @@ pub struct Map {
     symbol_keys: u8,
     /// Padding that keeps the payload at 288 bytes (the 304-byte GcBox arena
     /// class) while preserving the compiled `Map::id` offset.
-    _reserved: [u8; 19],
+    _reserved: [u8; 3],
 }
 
 /// A cached transition edge (see `Map::transition_cache`).
@@ -260,6 +266,9 @@ impl Trace for Map {
                 child.trace(visit);
             }
         }
+        for slots in self.arguments_empty_slots.iter().flatten() {
+            slots.trace(visit);
+        }
         for cached in self.transition_cache.iter().flatten() {
             if self.symbol_keys & SYMBOL_CACHE_KEY != 0
                 && let PropertyKey::Symbol(symbol) = &cached.key
@@ -307,6 +316,10 @@ impl Map {
                 );
                 std::ptr::write(std::ptr::addr_of_mut!((*this).composite), None);
                 std::ptr::write(std::ptr::addr_of_mut!((*this).arguments_shapes), None);
+                std::ptr::write(
+                    std::ptr::addr_of_mut!((*this).arguments_empty_slots),
+                    [None, None],
+                );
                 std::ptr::write(std::ptr::addr_of_mut!((*this).back_pointer), back_pointer);
                 std::ptr::write(std::ptr::addr_of_mut!((*this).generation), Cell::new(0));
                 std::ptr::write(
@@ -318,7 +331,7 @@ impl Map {
                     [0; SMALL_LOOKUP_SLOTS],
                 );
                 std::ptr::write(std::ptr::addr_of_mut!((*this).symbol_keys), 0);
-                std::ptr::write(std::ptr::addr_of_mut!((*this)._reserved), [0; 19]);
+                std::ptr::write(std::ptr::addr_of_mut!((*this)._reserved), [0; 3]);
             }
         })
     }
@@ -700,6 +713,27 @@ impl Map {
         let slot = Self::arguments_shape_slot(mapped, count)?;
         let cache = self.arguments_shapes.as_deref()?;
         cache.get(slot).copied().flatten()
+    }
+
+    /// The canonical immutable empty-bindings Arguments slots for `mapped`
+    /// on this map, creating and caching the cell on first use. The cell has
+    /// no bindings and no parameter environment; a young cell stored in a
+    /// possibly-old map is recorded with the write barrier.
+    pub(crate) fn arguments_empty_slots(&mut self, mapped: bool) -> Handle<ArgumentsSlots> {
+        let index = usize::from(!mapped);
+        if let Some(slots) = self.arguments_empty_slots[index] {
+            return slots;
+        }
+        let slots = Handle::new(ArgumentsSlots {
+            bindings: Vec::new(),
+            mapped,
+            env: None,
+        });
+        let mut roots = crate::heap::RootScope::new();
+        roots.root_box(slots);
+        crate::heap::write_barrier_handle(self, slots);
+        self.arguments_empty_slots[index] = Some(slots);
+        slots
     }
 
     /// Record the canonical Arguments shape for `(mapped, count)` on the
@@ -1797,6 +1831,39 @@ mod tests {
         assert!(
             !swept.contains(&young.as_any().addr()),
             "the write barrier must keep a young arguments shape alive across a minor"
+        );
+        assert!(young.as_any().is_live());
+    }
+
+    #[test]
+    fn trace_and_barrier_keep_empty_arguments_slots_reachable() {
+        let mut parent = Map::new_empty(None);
+        let mapped = parent.arguments_empty_slots(true);
+        let unmapped = parent.arguments_empty_slots(false);
+        assert_eq!(
+            mapped.as_any().addr(),
+            parent.arguments_empty_slots(true).as_any().addr()
+        );
+        let mut visited = Vec::new();
+        Trace::trace(&*parent, &mut |any| visited.push(any.addr()));
+        assert!(
+            visited.contains(&mapped.as_any().addr()),
+            "the shared mapped-empty slots must be traced"
+        );
+        assert!(
+            visited.contains(&unmapped.as_any().addr()),
+            "the shared unmapped-empty slots must be traced"
+        );
+
+        let mut old = Map::new_empty(None);
+        let roots = [old.as_any()];
+        let _ = crate::heap::with_heap_mut(|heap| heap.collect(&roots));
+        assert!(!old.as_any().is_young());
+        let young = old.arguments_empty_slots(true);
+        let swept = crate::heap::with_heap_mut(|heap| heap.collect_minor(&[]));
+        assert!(
+            !swept.contains(&young.as_any().addr()),
+            "the write barrier must keep young shared slots alive across a minor"
         );
         assert!(young.as_any().is_live());
     }
