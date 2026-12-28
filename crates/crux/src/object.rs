@@ -1710,6 +1710,13 @@ impl Trace for ObjectExt {
     }
 }
 
+/// `JsObject::flags` bit 0: this object is an immutable prototype exotic
+/// object (spec 9.4.7).
+const FLAG_IMMUTABLE_PROTOTYPE: u8 = 1 << 0;
+/// `JsObject::flags` bit 1: the property vector diverges from the map's
+/// descriptor list (see [`JsObject::vector_diverges`]).
+const FLAG_VECTOR_DIVERGES: u8 = 1 << 1;
+
 /// An ECMAScript object. Equality is identity: each object carries a unique
 /// `id` (mirroring `Symbol`), so `Handle<JsObject>` equality and the derived
 /// `PartialEq` on `Value` are identity tests.
@@ -1756,9 +1763,11 @@ pub struct JsObject {
     pub in_fields: [Cell<Value>; INLINE_FIELDS],
     /// [[Extensible]].
     pub extensible: Cell<bool>,
-    /// Whether this object is an immutable prototype exotic object (spec
-    /// 9.4.7): `[[SetPrototypeOf]]` accepts only a SameValue prototype.
-    immutable_prototype: Cell<bool>,
+    /// Per-object boolean flags (see the `FLAG_*` constants): the immutable
+    /// prototype exotic bit (spec 9.4.7) and the property-vector/map
+    /// divergence bit. Packed into one byte so `JsObject` stays in its
+    /// 304-byte payload / 320-byte arena class.
+    flags: Cell<u8>,
     /// A generation counter bumped by any own-property or prototype change
     /// (Cut 22): the write-side chain cache re-validates a cached "the chain
     /// holds no accessor/non-writable for this key" verdict against the
@@ -2213,6 +2222,13 @@ impl JsObject {
     /// constructor boilerplate path pre-sizes the final shape, so the object
     /// skips the canonical-empty-map lookup.
     fn basic_object_create_with_map(prototype: Option<Handle<JsObject>>, map: Handle<Map>) -> Self {
+        // A non-empty presize map describes keys the empty vector does not
+        // hold yet, so the vector does not mirror it from birth.
+        let vector_diverges_flag = if map.is_empty() {
+            0
+        } else {
+            FLAG_VECTOR_DIVERGES
+        };
         Self {
             id: next_object_id(),
             kind: ObjectKind::Ordinary,
@@ -2223,7 +2239,7 @@ impl JsObject {
             map: Cell::new(Some(map)),
             in_fields: [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
             extensible: Cell::new(true),
-            immutable_prototype: Cell::new(false),
+            flags: Cell::new(vector_diverges_flag),
             generation: Cell::new(0),
             named_version: Cell::new(0),
             store_chain_clean: Cell::new(0),
@@ -2262,6 +2278,9 @@ impl JsObject {
         map: Handle<Map>,
         extensible: bool,
     ) {
+        // A non-empty presize map describes keys the empty vector does not
+        // hold yet, so the vector does not mirror it from birth.
+        let vector_diverges = !map.is_empty();
         // SAFETY: the caller guarantees `this` points at an uninitialized
         // slot sized for `Self`.
         unsafe {
@@ -2287,8 +2306,12 @@ impl JsObject {
                 Cell::new(extensible),
             );
             std::ptr::write(
-                std::ptr::addr_of_mut!((*this).immutable_prototype),
-                Cell::new(false),
+                std::ptr::addr_of_mut!((*this).flags),
+                Cell::new(if vector_diverges {
+                    FLAG_VECTOR_DIVERGES
+                } else {
+                    0
+                }),
             );
             std::ptr::write(std::ptr::addr_of_mut!((*this).generation), Cell::new(0));
             std::ptr::write(std::ptr::addr_of_mut!((*this).named_version), Cell::new(0));
@@ -2508,6 +2531,7 @@ impl JsObject {
         };
         if !property.is_data() {
             self.map.set(None);
+            self.set_vector_diverges(true);
             return;
         }
         let value = property.value().unwrap_or(Value::Undefined);
@@ -2552,6 +2576,7 @@ impl JsObject {
         });
         if !attrs_match {
             self.map.set(None);
+            self.set_vector_diverges(true);
             return;
         }
         let _ = self.map_set(key, value);
@@ -2563,6 +2588,9 @@ impl JsObject {
     fn drop_map_if_mapped(&self, key: &PropertyKey) {
         if self.map.get().is_some_and(|m| m.find(key).is_some()) {
             self.map.set(None);
+            // The vector no longer mirrors the map it dropped; keep the
+            // chain-map proof conservative even if a map is ever reattached.
+            self.set_vector_diverges(true);
         }
     }
 
@@ -2777,10 +2805,7 @@ impl JsObject {
                     [const { Cell::new(Value::uninitialized()) }; INLINE_FIELDS],
                 );
                 std::ptr::write(std::ptr::addr_of_mut!((*this).extensible), Cell::new(true));
-                std::ptr::write(
-                    std::ptr::addr_of_mut!((*this).immutable_prototype),
-                    Cell::new(false),
-                );
+                std::ptr::write(std::ptr::addr_of_mut!((*this).flags), Cell::new(0));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).generation), Cell::new(0));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).named_version), Cell::new(0));
                 std::ptr::write(
@@ -2800,6 +2825,10 @@ impl JsObject {
                     std::ptr::addr_of_mut!((*this).props_deferred),
                     Cell::new(false),
                 );
+                // An Array's clean vector is its creation `length` mirror
+                // alone (pushed just below); the map stays the canonical empty
+                // map.
+                std::ptr::write(std::ptr::addr_of_mut!((*this).flags), Cell::new(0));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).ext), Cell::new(None));
                 std::ptr::write(std::ptr::addr_of_mut!((*this).self_handle), Cell::new(None));
                 std::ptr::write(
@@ -3174,6 +3203,9 @@ impl JsObject {
                 false,
             ),
         ));
+        // The vector now holds a key the canonical empty map does not
+        // describe.
+        object.set_vector_diverges(true);
         // The tag string is young while `object` may already have been promoted
         // by one of the per-allocation collections above; the raw vector push
         // bypasses the store barrier, so record the edge explicitly.
@@ -3792,7 +3824,7 @@ impl JsObject {
         // spec 9.4.7: an immutable prototype exotic object (e.g.
         // %Object.prototype%) never changes its prototype; only a SameValue
         // assignment succeeds (SetImmutablePrototype, spec 9.4.7.1).
-        if self.immutable_prototype.get() {
+        if self.flags.get() & FLAG_IMMUTABLE_PROTOTYPE != 0 {
             return Ok(same);
         }
         if same {
@@ -3847,7 +3879,58 @@ impl JsObject {
     /// Mark this object as an immutable prototype exotic object (spec
     /// 9.4.7): its `[[SetPrototypeOf]]` accepts only a SameValue prototype.
     pub fn mark_immutable_prototype(&self) {
-        self.immutable_prototype.set(true);
+        self.flags.set(self.flags.get() | FLAG_IMMUTABLE_PROTOTYPE);
+    }
+
+    /// Whether the property vector diverges from the map's descriptor list.
+    ///
+    /// When this is `false`, the object is not in the deferred state, has a
+    /// `map`, and — for every admitted kind (Ordinary, Array, IntegerIndexed,
+    /// and a function's Ordinary/Array object part) — its string-keyed own
+    /// properties are exactly the map's descriptors: the property vector
+    /// holds the same keys in the same order and count. An Array is the one
+    /// special shape whose clean vector is the creation `length` mirror alone
+    /// (its map stays the canonical empty map; dense elements live in the slot
+    /// buffer and are excluded by the chain arm's canonical-index check).
+    ///
+    /// Every path that appends a key the map does not describe, rewrites the
+    /// vector so the map's descriptor list no longer mirrors it (a
+    /// non-default-attribute define, a misaligned append, an Array string or
+    /// spilled-index define, an accessor conversion that drops the map), or
+    /// rebuilds the vector sets it `true`; only an exact rebuild from the map
+    /// (`materialize_properties`) clears it. Host objects are not proved from
+    /// this flag (their chain arm keeps the property-vector scan).
+    #[inline]
+    pub fn vector_diverges(&self) -> bool {
+        self.flags.get() & FLAG_VECTOR_DIVERGES != 0
+    }
+
+    /// Set the property-vector divergence bit (see [`Self::vector_diverges`]).
+    #[inline]
+    pub fn set_vector_diverges(&self, diverges: bool) {
+        let flags = self.flags.get();
+        self.flags.set(if diverges {
+            flags | FLAG_VECTOR_DIVERGES
+        } else {
+            flags & !FLAG_VECTOR_DIVERGES
+        });
+    }
+
+    /// Whether a vector key appended at `old_len` on a previously clean
+    /// receiver still leaves the vector mirroring the map's descriptors: the
+    /// map must have forked exactly one new descriptor at that ordinal, and it
+    /// must be `key`. Anything else (a vector-only non-default-attribute
+    /// define, a misaligned/unforkable append, a key the map already described
+    /// or does not describe at that ordinal, a dropped map) is divergence.
+    #[inline]
+    fn append_mirrors_map(&self, key: &PropertyKey, old_len: usize, was_clean: bool) -> bool {
+        was_clean
+            && self.map.get().is_some_and(|map| {
+                map.descriptor_count() == old_len + 1
+                    && map
+                        .descriptor_at(old_len)
+                        .is_some_and(|(stored, _, _)| stored == *key)
+            })
     }
 
     /// OrdinaryGetOwnProperty (spec 10.1.7.1) with exotic fallback: `None`
@@ -4153,6 +4236,9 @@ impl JsObject {
             {
                 *slot = Value::Number((index + 1) as f64);
             }
+            // A spilled index key in the vector no longer matches the Array's
+            // canonical empty map / clean length-only vector.
+            self.set_vector_diverges(true);
             self.bump_generation();
             return Ok(Some(()));
         }
@@ -4421,8 +4507,12 @@ impl JsObject {
         for (name, property) in rest {
             rebuilt.push((name.clone(), property.clone()));
         }
+        // Only the created `length` mirror keeps an Array's vector clean; a
+        // preserved string key or any spilled element is a divergence.
+        let clean = rebuilt.len() == 1;
         *props = rebuilt;
         self.clear_property_index();
+        self.set_vector_diverges(!clean);
         self.bump_generation();
     }
 
@@ -5139,17 +5229,24 @@ impl JsObject {
             // A map-less deferred object cannot rebuild its vector; nothing
             // left to serve (the bit is cleared so the empty vector is
             // authoritative).
+            self.set_vector_diverges(true);
             return;
         };
         let mut props = self.properties.borrow_mut();
         debug_assert!(props.is_empty());
         let mut rebuilt = SmallProps::new();
         let mut saw_string_key = false;
+        // The rebuild is an exact mirror only when every descriptor is
+        // pushed, in ordinal order (no hole skipped, no descriptor past the
+        // inline area).
+        let mut exact = true;
         for i in 0..map.descriptor_count() {
             let Some((key, offset, attrs)) = map.descriptor_at(i) else {
+                exact = false;
                 break;
             };
             if offset >= INLINE_FIELDS {
+                exact = false;
                 break;
             }
             let value = self.in_fields[offset].get();
@@ -5157,7 +5254,9 @@ impl JsObject {
                 // A presize hole the body never wrote: not an own property,
                 // so the rebuild skips it (a fully-written deferred object
                 // has no holes — every descriptor was created by a define
-                // that also wrote the field).
+                // that also wrote the field). The map still describes the
+                // hole, so the vector no longer mirrors the map.
+                exact = false;
                 continue;
             }
             // The vector is now authoritative for these string-keyed own
@@ -5179,9 +5278,11 @@ impl JsObject {
                 ),
             ));
         }
+        let mirrors = exact && rebuilt.len() == map.descriptor_count();
         *props = rebuilt;
         self.clear_property_index();
         drop(props);
+        self.set_vector_diverges(!mirrors);
         if saw_string_key {
             self.bump_named_version();
         }
@@ -5944,6 +6045,7 @@ impl JsObject {
         // skipped boilerplate field earlier) leaves the key vector-only — the
         // map keeps describing only keys whose ordinal equals their vector
         // slot.
+        let was_clean = !self.vector_diverges();
         let field = match self.map.get().and_then(|m| m.find(key)) {
             Some(ord) => {
                 let _ = self.map_set(key, value);
@@ -5976,6 +6078,12 @@ impl JsObject {
         // extension is absent and the index is built lazily.
         self.property_index_insert(key, position);
         self.bump_generation();
+        // A vector-only append (or an append on a diverged receiver) no longer
+        // mirrors the map's descriptor list, so the chain-map proof must fall
+        // back to the exact scan for this receiver.
+        if !self.append_mirrors_map(key, position, was_clean) {
+            self.set_vector_diverges(true);
+        }
         // A vector-only append is not described by the map, so its position
         // is not one a shape-keyed cell may pin — `field` is `None` then.
         Some((field, writable))
@@ -6459,6 +6567,7 @@ fn validate_and_apply(
         };
         barrier_property(obj, &property);
         barrier_key(obj, key);
+        let was_clean = !obj.vector_diverges();
         let mut props = obj.properties.borrow_mut();
         let position = props.len();
         props.push((key.clone(), property.clone()));
@@ -6470,10 +6579,16 @@ fn validate_and_apply(
         // transitions the map when its attributes allow, so the map read
         // path serves it like a `fresh_data_define`.
         obj.sync_map_after_define(key, &property);
+        // Only a map transition that appended `key` at the vector's new end
+        // over a previously clean receiver keeps the vector mirroring the map;
+        // a non-default-attribute define, a misaligned append, a non-Ordinary
+        // kind, or a dropped map diverges.
+        if !obj.append_mirrors_map(key, position, was_clean) {
+            obj.set_vector_diverges(true);
+        }
         // Maintain the lazy index incrementally: an append shifts nothing, so
         // the new key maps to its pushed position (a full rebuild would make
-        // sequential fills O(n^2) — the property-escape fixtures build
-        // 10k-element arrays).
+        // sequential fills O(n^2) — the property-escape fixtures build 10k-element arrays).
         obj.property_index_insert(key, position);
         return Ok(true);
     };
@@ -6942,6 +7057,8 @@ fn array_define_own_property(
             {
                 *slot = Value::Number(index as f64 + 1.0);
             }
+            // A spilled-array index key joined the vector beside `length`.
+            array.set_vector_diverges(true);
             array.bump_generation();
             return Ok(true);
         }
@@ -8318,6 +8435,180 @@ mod tests {
             obj.named_version.get(),
             0,
             "materializing a string key advances the named version"
+        );
+    }
+
+    #[test]
+    fn an_aligned_define_keeps_the_vector_clean_and_a_vector_only_key_diverges() {
+        let proto = JsObject::ordinary_object_create(None);
+        let a = JsObject::ordinary_object_create(Some(proto));
+        let b = JsObject::ordinary_object_create(Some(proto));
+        let x = PropertyKey::from_utf8("x");
+        let y = PropertyKey::from_utf8("y");
+        let z = PropertyKey::from_utf8("z");
+        assert!(
+            a.define_property_key(&x, &PropertyDescriptor::data(Value::Number(1.0)))
+                .unwrap()
+        );
+        assert!(
+            a.define_property_key(&y, &PropertyDescriptor::data(Value::Number(2.0)))
+                .unwrap()
+        );
+        assert!(
+            !a.vector_diverges(),
+            "all-true defines fork the map aligned with the vector"
+        );
+        let map_id = a.map.get().expect("map").id();
+        assert_eq!(a.map.get().expect("map").descriptor_count(), 2);
+        {
+            let props = a.properties.borrow();
+            assert_eq!(props.len(), 2);
+            assert_eq!(props[0].0, x);
+            assert_eq!(props[1].0, y);
+        }
+        // A non-default-attribute define appends a vector-only key while the
+        // map id stays the same; the receiver must mark itself diverged.
+        let non_default = PropertyDescriptor {
+            value: Some(Value::Number(3.0)),
+            writable: Some(false),
+            enumerable: Some(true),
+            configurable: Some(true),
+            get: None,
+            set: None,
+        };
+        assert!(a.define_property_key(&z, &non_default).unwrap());
+        assert_eq!(a.map.get().expect("map").id(), map_id, "map id unchanged");
+        assert!(a.vector_diverges(), "the vector-only key diverges");
+        assert!(a.has_own_property_atom(crate::string::intern_utf8("z")));
+
+        // The same aligned defines on a sibling share the map and remain clean.
+        assert!(
+            b.define_property_key(&x, &PropertyDescriptor::data(Value::Number(1.0)))
+                .unwrap()
+        );
+        assert!(
+            b.define_property_key(&y, &PropertyDescriptor::data(Value::Number(2.0)))
+                .unwrap()
+        );
+        assert_eq!(
+            b.map.get().expect("map").id(),
+            a.map.get().expect("map").id()
+        );
+        assert!(!b.vector_diverges());
+    }
+
+    #[test]
+    fn converting_a_mapped_key_to_an_accessor_drops_the_map_and_diverges() {
+        let obj = JsObject::ordinary_object_create(None);
+        let key = PropertyKey::from_utf8("x");
+        assert!(
+            obj.define_property_key(&key, &PropertyDescriptor::data(Value::Number(1.0)))
+                .unwrap()
+        );
+        assert!(!obj.vector_diverges());
+        let accessor = PropertyDescriptor {
+            value: None,
+            writable: None,
+            get: Some(Value::Undefined),
+            set: Some(Value::Undefined),
+            enumerable: Some(true),
+            configurable: Some(true),
+        };
+        assert!(obj.define_property_key(&key, &accessor).unwrap());
+        assert!(
+            obj.map.get().is_none(),
+            "the accessor conversion drops the map"
+        );
+        assert!(obj.vector_diverges());
+    }
+
+    #[test]
+    fn array_string_and_spilled_keys_diverge_while_a_dense_mirror_stays_clean() {
+        let array = JsObject::array_create(None, 0.0).unwrap();
+        assert!(!array.vector_diverges());
+        assert_eq!(array.properties.borrow().len(), 1);
+        assert!(
+            array
+                .create_data_property_index(0, Value::Number(7.0))
+                .unwrap()
+        );
+        assert!(
+            !array.vector_diverges(),
+            "a dense element lives in the buffer, not the vector"
+        );
+        // A non-index string key joins the vector and diverges (Array string
+        // defines bypass map transitions).
+        let key = PropertyKey::from_utf8("m");
+        let map_id = array.map.get().expect("map").id();
+        let non_default = PropertyDescriptor {
+            value: Some(Value::Number(5.0)),
+            writable: Some(false),
+            enumerable: Some(true),
+            configurable: Some(true),
+            get: None,
+            set: None,
+        };
+        assert!(array.define_property_key(&key, &non_default).unwrap());
+        assert_eq!(array.map.get().expect("map").id(), map_id);
+        assert!(array.vector_diverges());
+
+        // A non-canonical element define spills the dense buffer and injects
+        // index keys into the vector.
+        let spilled = JsObject::array_create(None, 0.0).unwrap();
+        assert!(!spilled.vector_diverges());
+        assert!(
+            spilled
+                .define_property_key(&PropertyKey::from_index(0), &non_default)
+                .unwrap()
+        );
+        assert!(
+            spilled.vector_diverges(),
+            "spilled element keys join the vector"
+        );
+    }
+
+    #[test]
+    fn materializing_deferred_properties_sets_divergence_from_rebuild_exactness() {
+        let base = canonical_empty_map(None);
+        let x = PropertyKey::from_utf8("x");
+        let y = PropertyKey::from_utf8("y");
+        let mut base = base;
+        let mx = base
+            .get_or_create_child(x.clone(), MapAttrs::new(true, true, true))
+            .unwrap();
+        let mut mx = mx;
+        let my = mx
+            .get_or_create_child(y.clone(), MapAttrs::new(true, true, true))
+            .unwrap();
+
+        // Both presize descriptors written: the rebuild mirrors the map.
+        let exact = JsObject::ordinary_object_create_with_map(None, my);
+        assert!(
+            exact.vector_diverges(),
+            "presize map starts ahead of the empty vector"
+        );
+        exact.enter_vector_free();
+        exact.in_fields[0].set(Value::Number(1.0));
+        exact.in_fields[1].set(Value::Number(2.0));
+        assert_eq!(
+            exact.own_property_keys().unwrap(),
+            vec![x.clone(), y.clone()]
+        );
+        assert!(!exact.props_deferred.get());
+        assert!(
+            !exact.vector_diverges(),
+            "an exact rebuild clears divergence"
+        );
+
+        // One presize hole skipped: the vector holds only the written key.
+        let holey = JsObject::ordinary_object_create_with_map(None, my);
+        holey.enter_vector_free();
+        holey.in_fields[1].set(Value::Number(2.0));
+        assert_eq!(holey.own_property_keys().unwrap(), vec![y]);
+        assert!(!holey.props_deferred.get());
+        assert!(
+            holey.vector_diverges(),
+            "a skipped hole leaves the vector short of the map"
         );
     }
 

@@ -1,7 +1,7 @@
 # The member-read cell program: one shape-keyed read cache
 
 - Date: 2026-12-28
-- Status: Proposed; phase 1 attempted and reverted 2026-12-28 except the `named_version` invariant fix (see outcome below); phase 1b (map-mirror proof) next.
+- Status: Proposed; phase 1 attempted and reverted 2026-12-28 except the `named_version` invariant fix; phase 1b (map-mirror divergence flag) landed 2026-12-28 — deltablue +3.3% mean (4/4 pairs), box2d ~-1.5%; phase 2 next.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `c74f2710` (`main`); baseline binary `/root/slag-re-rt26` (release) and `/root/slag-re-rt26fp` (frame-pointer).
 - Supersedes: nothing. Follows the closed `certified-lane.md` program (whose outcome section names this path as the next candidate).
@@ -156,6 +156,13 @@ deltablue; `a637c3 jne` 16.61% + `cmp` 3.37% on box2d (own probe dominates);
    and treat `map_id match && !diverged` as the own-absence proof for every
    admitted shape — this covers ordinary objects with named properties,
    which the `named_version == 0` version did not.
+
+   **Landed 2026-12-28 (`perf.md` entry):** `FLAG_VECTOR_DIVERGES` in
+   `JsObject::flags`; `Vm::chain_map_own_absent` proof; deltablue rt26 -> rt29
+   +3.6% median / +3.3% mean (4/4 pairs), box2d ~-1.5% (per-define flag
+   maintenance plus the dense-array canonical-index check; phase 2 should
+   recover it through the unified read cell). `has_own_property_atom` gone from
+   the deltablue rt29fp sample list.
 2. **Phase 2** (`crates/runtime/src/ir/cells.rs` / `crates/runtime/src/agent.rs`
    `AgentRoots` / `vm.rs`): define a compact `#[repr(C)]` shape-keyed read
    cell, e.g. `MemberReadCell { map_id, name, kind, slot, link_count, links,

@@ -3471,22 +3471,18 @@ impl Vm {
         // (b) Map-keyed (Cut 75): a per-iteration-fresh receiver never hits
         // the identity cell, so every read pays the full [[Get]]. Any
         // receiver whose CURRENT map matches the recorded map id SHARES the
-        // recorded resolution when it does not own `name` (re-checked per
-        // hit with `has_own_property_atom` — authoritative for the materialized
-        // vector state, so a vector-only or accessor-converted own `name`
-        // cannot be masked; a deferred receiver's own keys are exactly its
-        // map descriptors, and the cell was recorded only for a map that does
-        // not describe `name`, so its absence is already proven).
+        // recorded resolution when it does not own `name` (proven per hit by
+        // `chain_map_own_absent`: a clean vector mirrors the map's descriptor
+        // list, and the cell was recorded only for a map that does not
+        // describe `name`; a diverged receiver keeps the exact
+        // `has_own_property_atom` scan).
         // A structural change since the record either transitions the map
-        // (id mismatch), adds an own `name` (the re-check misses), or drops
+        // (id mismatch), adds an own `name` (the proof misses), or drops
         // the object to dictionary mode (map None) — all miss.
         let map = object.map.get()?;
         let map_index = Self::member_map_cell_index(map.id(), name);
         let cell = &agent.member_chain_map_cells[map_index];
-        if cell.id == map.id()
-            && cell.name == name
-            && (object.props_deferred.get() || !object.has_own_property_atom(name))
-        {
+        if cell.id == map.id() && cell.name == name && Self::chain_map_own_absent(&object, name) {
             let cell_slot = cell.slot;
             let cell_link_count = cell.link_count;
             let cell_links = cell.links;
@@ -3700,6 +3696,78 @@ impl Vm {
         !object.has_own_property_atom(name)
     }
 
+    /// Whether the receiver provably owns no `name` when its current map id
+    /// matches a chain-map cell recorded for `name`.
+    ///
+    /// The cell is recorded only for a map whose descriptor list does not
+    /// include `name` (`resolve_chain_cell`'s `map.find(&key).is_none()`
+    /// guard), and a map's descriptors are immutable per map id. A deferred
+    /// receiver's own keys are exactly those map descriptors, so its absence
+    /// is already proven. A non-deferred receiver's own keys are exactly the
+    /// map's descriptors while its `vector_diverges` bit is clear (the
+    /// invariant `JsObject::vector_diverges` documents: every path that makes
+    /// the vector hold an extra, missing, or reordered key sets it, and only
+    /// an exact rebuild from the map clears it), so the map's lack of `name`
+    /// settles own-name absence without scanning the property vector.
+    ///
+    /// Exotic element storage still needs the explicit declines: a dense
+    /// Array element (or a spilled-array index key, which diverges) can be an
+    /// own canonical numeric index outside the map, and an Integer-Indexed
+    /// exotic intercepts every canonical numeric index key from its buffer
+    /// without consulting the prototype. Those names never take the map cell;
+    /// the full Get reads the element or prototype exactly. Host receivers and
+    /// any diverged receiver keep the exact `has_own_property_atom` scan.
+    pub(crate) fn chain_map_own_absent(
+        object: &Handle<crux::object::JsObject>,
+        name: crux::AtomId,
+    ) -> bool {
+        if object.props_deferred.get() {
+            return true;
+        }
+        match &object.kind {
+            crux::object::ObjectKind::Array(slots) => {
+                // An Array always owns `length`; decline the map cell so the
+                // full Get reads its own value.
+                if name == Self::length_atom() {
+                    return false;
+                }
+                if slots.dense.get()
+                    && slots.elem_len.get() > 0
+                    && crux::object::is_canonical_numeric_index(&PropertyKey::String(name))
+                {
+                    // A dense element is an own property outside the vector;
+                    // the index name must go through the full Get.
+                    return false;
+                }
+                if !object.vector_diverges() {
+                    return true;
+                }
+                !object.has_own_property_atom(name)
+            }
+            crux::object::ObjectKind::IntegerIndexed(_) => {
+                if crux::object::is_canonical_numeric_index(&PropertyKey::String(name)) {
+                    // The Integer-Indexed exotic intercepts canonical numeric
+                    // index names from its buffer without consulting the
+                    // prototype.
+                    return false;
+                }
+                if !object.vector_diverges() {
+                    return true;
+                }
+                !object.has_own_property_atom(name)
+            }
+            crux::object::ObjectKind::Ordinary => {
+                if !object.vector_diverges() {
+                    return true;
+                }
+                !object.has_own_property_atom(name)
+            }
+            // Host receivers (the only other kind `chain_object` admits):
+            // their own-property state is their class hook's.
+            _ => !object.has_own_property_atom(name),
+        }
+    }
+
     /// Record a prototype-chain read for `(object, name)` resolved by the
     /// full Get: walk up to two plain prototype links, cache (receiver
     /// generation, the links' (id, generation) up to the link holding the
@@ -3779,8 +3847,8 @@ impl Vm {
                         // this resolution (the identity cell above is
                         // per-receiver and can never serve a fresh
                         // instance). The receiver's map is the sharing key;
-                        // each hit re-checks that the CURRENT receiver does
-                        // not own `name` (has_own_property_atom), so only
+                        // each hit re-proves that the CURRENT receiver does
+                        // not own `name` (`chain_map_own_absent`), so only
                         // the recording instance's own-absence (the entry
                         // guard above) plus the shared map are baked in.
                         //

@@ -326,6 +326,334 @@ fn a_chain_record_caches_the_map_resolution_for_a_dense_array() {
 }
 
 #[test]
+fn a_clean_named_object_uses_the_scan_free_map_chain_proof() {
+    // A vector-backed receiver with ordinary named properties whose vector
+    // mirrors its map needs no property-vector scan on a map-keyed chain hit.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let proto = crux::object::JsObject::ordinary_object_create(None);
+    proto
+        .create_data_property_or_throw(&crux::string::JsString::from_utf8("m"), Value::Number(1.0))
+        .unwrap();
+    let make = || {
+        let obj = crux::object::JsObject::ordinary_object_create(Some(proto));
+        assert!(
+            obj.define_property_key(
+                &crux::property::PropertyKey::from_utf8("x"),
+                &crux::property::PropertyDescriptor::data(Value::Number(7.0)),
+            )
+            .unwrap()
+        );
+        obj
+    };
+    let a = make();
+    let b = make();
+    let map_id = a.map.get().expect("a map").id();
+    assert_eq!(b.map.get().expect("b map").id(), map_id, "same shape map");
+    assert!(!a.vector_diverges(), "the aligned define mirrors the map");
+    assert_ne!(
+        a.named_version.get(),
+        0,
+        "the named own property is on the vector"
+    );
+    let name = crux::intern_utf8("m");
+    let name_js = crux::lookup(name);
+    let a_value = a.self_value();
+    let b_value = b.self_value();
+    assert_eq!(
+        crate::context::get_property(&mut agent, &a_value, &name_js, a_value).unwrap(),
+        Value::Number(1.0)
+    );
+    Vm::resolve_chain_cell(&mut agent, &a_value, name);
+    let index = Vm::member_map_cell_index(map_id, name);
+    assert_eq!(agent.member_chain_map_cells[index].id, map_id);
+    assert_eq!(agent.member_chain_map_cells[index].name, name);
+    assert!(
+        Vm::chain_map_own_absent(&b, name),
+        "a clean named receiver with the recorded map needs no vector scan"
+    );
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &b_value, name),
+        Some(Value::Number(1.0)),
+        "the map-keyed cell serves the clean named receiver"
+    );
+
+    // A vector-only own property leaves the map id unchanged but must
+    // diverge, so the proof declines the cell and the exact path reads it.
+    let key = crux::property::PropertyKey::String(name);
+    assert!(
+        b.define_property_key(
+            &key,
+            &crux::property::PropertyDescriptor {
+                value: Some(Value::Number(5.0)),
+                writable: Some(false),
+                enumerable: Some(true),
+                configurable: Some(true),
+                get: None,
+                set: None,
+            },
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        b.map.get().expect("b map").id(),
+        map_id,
+        "a non-writable define leaves the map id unchanged"
+    );
+    assert!(b.vector_diverges(), "the vector-only key diverges");
+    assert!(!Vm::chain_map_own_absent(&b, name));
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &b_value, name),
+        None,
+        "the diverged receiver declines the map-keyed cell"
+    );
+    assert_eq!(
+        crate::context::get_property(&mut agent, &b_value, &name_js, b_value).unwrap(),
+        Value::Number(5.0)
+    );
+}
+
+#[test]
+fn a_shadowing_own_property_uses_the_exact_path_after_the_map_chain_cell() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                 var proto = { m: 1 };
+                 function base() {
+                     var o = Object.create(proto);
+                     Object.defineProperty(o, 'x', {
+                         value: 10, writable: true, enumerable: true, configurable: true
+                     });
+                     return o;
+                 }
+                 var warm = base();
+                 warm.m;
+                 var assigned = base();
+                 assigned.m = 2;
+                 var nonDefault = base();
+                 Object.defineProperty(nonDefault, 'm', {
+                     value: 3, writable: false, enumerable: true, configurable: true
+                 });
+                 var accessor = base();
+                 Object.defineProperty(accessor, 'm', {
+                     get: function () { return 4; },
+                     enumerable: true,
+                     configurable: true
+                 });
+                 var redefined = base();
+                 Object.defineProperty(redefined, 'm', {
+                     value: 5, writable: false, enumerable: true, configurable: true
+                 });
+                 var before = redefined.m;
+                 delete redefined.m;
+                 Object.defineProperty(redefined, 'm', {
+                     value: 6, writable: true, enumerable: true, configurable: true
+                 });
+                 return [assigned.m, nonDefault.m, accessor.m, before, redefined.m].join(',');
+             })()",
+        )
+        .expect("the shadow script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("2,3,4,5,6".to_string())
+    );
+}
+
+#[test]
+fn a_clean_array_proves_non_index_absence_and_declines_elements() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let proto = crux::object::JsObject::ordinary_object_create(None);
+    proto
+        .create_data_property_or_throw_key(
+            &crux::property::PropertyKey::from_utf8("0"),
+            Value::Number(99.0),
+        )
+        .unwrap();
+    proto
+        .create_data_property_or_throw(&crux::string::JsString::from_utf8("m"), Value::Number(1.0))
+        .unwrap();
+    let ordinary = crux::object::JsObject::ordinary_object_create(Some(proto));
+    let array = crux::object::JsObject::array_create(Some(proto), 0.0).expect("array");
+    let map_id = array.map.get().expect("array map").id();
+    assert_eq!(
+        ordinary.map.get().expect("ordinary map").id(),
+        map_id,
+        "arrays share the canonical map for the prototype"
+    );
+    let ordinary_value = ordinary.self_value();
+    let array_value = array.self_value();
+    assert!(!array.vector_diverges());
+
+    // A dense element owns a canonical numeric index key outside the vector.
+    let index_name = crux::intern_utf8("0");
+    let index_js = crux::lookup(index_name);
+    assert_eq!(
+        crate::context::get_property(&mut agent, &ordinary_value, &index_js, ordinary_value)
+            .unwrap(),
+        Value::Number(99.0)
+    );
+    Vm::resolve_chain_cell(&mut agent, &ordinary_value, index_name);
+    assert_eq!(
+        agent.member_chain_map_cells[Vm::member_map_cell_index(map_id, index_name)].id,
+        map_id
+    );
+    assert!(
+        array
+            .create_data_property_index(0, Value::Number(7.0))
+            .unwrap()
+    );
+    assert!(
+        !array.vector_diverges(),
+        "the dense element stays in the buffer"
+    );
+    assert!(!Vm::chain_map_own_absent(&array, index_name));
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &array_value, index_name),
+        None,
+        "a dense element index must not be masked by the chain cell"
+    );
+    assert_eq!(
+        crate::context::get_property(&mut agent, &array_value, &index_js, array_value).unwrap(),
+        Value::Number(7.0)
+    );
+
+    // A non-index prototype method is served by the clean Array's map cell.
+    let method = crux::intern_utf8("m");
+    let method_js = crux::lookup(method);
+    assert_eq!(
+        crate::context::get_property(&mut agent, &ordinary_value, &method_js, ordinary_value)
+            .unwrap(),
+        Value::Number(1.0)
+    );
+    Vm::resolve_chain_cell(&mut agent, &ordinary_value, method);
+    assert!(Vm::chain_map_own_absent(&array, method));
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &array_value, method),
+        Some(Value::Number(1.0)),
+        "an array with only the length mirror is proven free of a non-index name"
+    );
+    // An own string key on the array marks divergence and takes the exact path.
+    assert!(
+        array
+            .define_property_key(
+                &crux::property::PropertyKey::String(method),
+                &crux::property::PropertyDescriptor {
+                    value: Some(Value::Number(5.0)),
+                    writable: Some(false),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                    get: None,
+                    set: None,
+                },
+            )
+            .unwrap()
+    );
+    assert!(array.vector_diverges());
+    assert!(!Vm::chain_map_own_absent(&array, method));
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &array_value, method),
+        None,
+        "an array string key in the vector declines the map cell"
+    );
+    assert_eq!(
+        crate::context::get_property(&mut agent, &array_value, &method_js, array_value).unwrap(),
+        Value::Number(5.0)
+    );
+}
+
+#[test]
+fn a_deferred_and_a_materialized_receiver_still_take_the_map_chain_cell() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let proto = crux::object::JsObject::ordinary_object_create(None);
+    proto
+        .create_data_property_or_throw(&crux::string::JsString::from_utf8("m"), Value::Number(1.0))
+        .unwrap();
+    let key_x = crux::property::PropertyKey::from_utf8("x");
+    let a = crux::object::JsObject::ordinary_object_create(Some(proto));
+    let b = crux::object::JsObject::ordinary_object_create(Some(proto));
+    assert!(a.fresh_data_define(&key_x, Value::Number(10.0)));
+    assert!(b.fresh_data_define(&key_x, Value::Number(20.0)));
+    assert!(a.props_deferred.get() && b.props_deferred.get());
+    assert_eq!(
+        a.map.get().expect("map").id(),
+        b.map.get().expect("map").id()
+    );
+    let materialized = crux::object::JsObject::ordinary_object_create(Some(proto));
+    assert!(materialized.fresh_data_define(&key_x, Value::Number(30.0)));
+    assert_eq!(materialized.own_property_keys().unwrap(), vec![key_x]);
+    assert!(!materialized.props_deferred.get());
+    assert!(
+        !materialized.vector_diverges(),
+        "an exact rebuild from the map leaves the vector clean"
+    );
+    assert_eq!(
+        materialized.map.get().expect("map").id(),
+        a.map.get().expect("map").id(),
+        "the materialized receiver shares the shape"
+    );
+    let a_value = a.self_value();
+    let b_value = b.self_value();
+    let name = crux::intern_utf8("m");
+    let name_js = crux::lookup(name);
+    assert_eq!(
+        crate::context::get_property(&mut agent, &a_value, &name_js, a_value).unwrap(),
+        Value::Number(1.0)
+    );
+    Vm::resolve_chain_cell(&mut agent, &a_value, name);
+    let map_id = a.map.get().expect("map").id();
+    assert_eq!(
+        agent.member_chain_map_cells[Vm::member_map_cell_index(map_id, name)].id,
+        map_id
+    );
+    assert!(
+        Vm::chain_map_own_absent(&b, name),
+        "the deferred receiver's own keys are its map descriptors"
+    );
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &b_value, name),
+        Some(Value::Number(1.0))
+    );
+    assert!(
+        Vm::chain_map_own_absent(&materialized, name),
+        "a clean materialized receiver with named properties needs no scan"
+    );
+    assert_eq!(
+        Vm::member_chain_get(&mut agent, &materialized.self_value(), name),
+        Some(Value::Number(1.0))
+    );
+}
+
+#[test]
+fn exotic_receivers_keep_exact_member_reads() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                 var ta = new Uint8Array(4);
+                 ta[0] = 7;
+                 var sub = ta.subarray;
+                 Object.defineProperty(ta, 'm', {
+                     value: 5, writable: false, enumerable: true, configurable: true
+                 });
+                 function argsCheck(a, b) {
+                     return arguments[0] === 1 && arguments[1] === 2
+                         && arguments.length === 2 && arguments.callee === argsCheck;
+                 }
+                 var taOk = ta[0] === 7 && ta.length === 4
+                     && typeof sub === 'function' && ta.m === 5;
+                 return taOk && argsCheck(1, 2);
+             })()",
+        )
+        .expect("the exotic receiver script");
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
 fn an_own_value_cell_serves_the_read_before_the_chain_probe() {
     let mut agent = Agent::new();
     agent.initialize_host_defined_realm().unwrap();
