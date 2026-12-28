@@ -92,14 +92,14 @@ const SMALL_MAP_HASH_LIMIT: usize = 16;
 const TRANSITION_CACHE_CAP: usize = 4;
 
 /// Slots in the direct-indexed Arguments shape cache. The mapped form carries
-/// `count` indices plus `length` and `callee`, so its count ranges over
-/// `0..=INLINE_FIELDS - 2`; the unmapped form carries indices plus `length`,
-/// so its count ranges over `0..=INLINE_FIELDS - 1`. The cache is lazily
-/// allocated on the canonical Arguments empty map only, so its size is
-/// bounded by the inline field area rather than by the number of shapes a
-/// program can create.
-const MAPPED_ARGUMENTS_SHAPES: usize = INLINE_FIELDS - 1;
-const UNMAPPED_ARGUMENTS_SHAPES: usize = INLINE_FIELDS;
+/// `count` indices plus `length`, `callee`, and `@@iterator`, so its count
+/// ranges over `0..=INLINE_FIELDS - 3`; the unmapped form carries indices
+/// plus `length` and `@@iterator`, so its count ranges over
+/// `0..=INLINE_FIELDS - 2`. The cache is lazily allocated on the canonical
+/// Arguments empty map only, so its size is bounded by the inline field area
+/// rather than by the number of shapes a program can create.
+const MAPPED_ARGUMENTS_SHAPES: usize = INLINE_FIELDS - 2;
+const UNMAPPED_ARGUMENTS_SHAPES: usize = INLINE_FIELDS - 1;
 const ARGUMENTS_SHAPE_SLOTS: usize = MAPPED_ARGUMENTS_SHAPES + UNMAPPED_ARGUMENTS_SHAPES;
 
 /// A map (V8 hidden class): the shape of objects that share this map.
@@ -162,10 +162,10 @@ pub struct Map {
     /// allocated lazily on the canonical Arguments empty map. The cache is
     /// meaningful only on that map: the key list is fully determined by the
     /// pair (indices `0..count`, then `length`, then `callee` for the mapped
-    /// form), so the common creation path is an array load instead of hashing
-    /// an atom slice. The entries are traced below and each child reaches this
-    /// map through `back_pointer`; a new map is allocated only when the first
-    /// arguments shape is cached.
+    /// form, then `@@iterator` last), so the common creation path is an array
+    /// load instead of hashing an atom slice. The entries are traced below and
+    /// each child reaches this map through `back_pointer`; a new map is
+    /// allocated only when the first arguments shape is cached.
     arguments_shapes: Option<Box<[Option<Handle<Map>>; ARGUMENTS_SHAPE_SLOTS]>>,
     /// Generation counter: bumped when this map's shape changes.
     generation: Cell<u32>,
@@ -693,9 +693,9 @@ impl Map {
     /// Arguments empty map, if the direct cache has recorded it. The cache is
     /// meaningful only on that map and keyed by `(mapped, count)`: the shape
     /// is fully determined by the pair (indices `0..count`, then `length`,
-    /// then `callee` for the mapped form). Counts whose tail does not fit
-    /// `INLINE_FIELDS` return `None` (the caller keeps its per-property
-    /// fallback).
+    /// then `callee` for the mapped form, then `@@iterator` last). Counts
+    /// whose tail does not fit `INLINE_FIELDS` return `None` (the caller keeps
+    /// its per-property fallback).
     pub(crate) fn arguments_shape(&self, mapped: bool, count: usize) -> Option<Handle<Map>> {
         let slot = Self::arguments_shape_slot(mapped, count)?;
         let cache = self.arguments_shapes.as_deref()?;
@@ -1740,29 +1740,29 @@ mod tests {
         assert!(map.arguments_shape(true, 1).is_none());
         assert!(map.arguments_shape(false, 2).is_none());
         assert!(
-            map.arguments_shape(true, INLINE_FIELDS - 1).is_none(),
-            "mapped count leaves only INLINE_FIELDS - 2 index slots"
+            map.arguments_shape(true, INLINE_FIELDS - 2).is_none(),
+            "mapped count leaves only INLINE_FIELDS - 3 index slots"
         );
         assert!(
-            map.arguments_shape(false, INLINE_FIELDS).is_none(),
-            "unmapped count leaves INLINE_FIELDS - 1 index slots"
+            map.arguments_shape(false, INLINE_FIELDS - 1).is_none(),
+            "unmapped count leaves INLINE_FIELDS - 2 index slots"
         );
         let max_mapped = Map::new_empty(None);
         let max_unmapped = Map::new_empty(None);
-        map.set_arguments_shape(true, INLINE_FIELDS - 2, max_mapped);
-        map.set_arguments_shape(false, INLINE_FIELDS - 1, max_unmapped);
+        map.set_arguments_shape(true, INLINE_FIELDS - 3, max_mapped);
+        map.set_arguments_shape(false, INLINE_FIELDS - 2, max_unmapped);
         assert_eq!(
-            map.arguments_shape(true, INLINE_FIELDS - 2).map(|m| m.id()),
+            map.arguments_shape(true, INLINE_FIELDS - 3).map(|m| m.id()),
             Some(max_mapped.id())
         );
         assert_eq!(
-            map.arguments_shape(false, INLINE_FIELDS - 1)
+            map.arguments_shape(false, INLINE_FIELDS - 2)
                 .map(|m| m.id()),
             Some(max_unmapped.id())
         );
         let mut fresh = Map::new_empty(None);
-        fresh.set_arguments_shape(true, INLINE_FIELDS - 1, max_mapped);
-        assert!(fresh.arguments_shape(true, INLINE_FIELDS - 1).is_none());
+        fresh.set_arguments_shape(true, INLINE_FIELDS - 2, max_mapped);
+        assert!(fresh.arguments_shape(true, INLINE_FIELDS - 2).is_none());
         assert!(
             fresh.arguments_shapes.is_none(),
             "an out-of-range record does not allocate the cache"

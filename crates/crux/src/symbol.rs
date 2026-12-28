@@ -112,6 +112,16 @@ fn well_known_description(name: &str) -> JsString {
     JsString::from_utf8(&format!("Symbol.{name}"))
 }
 
+/// The slot of `"iterator"` in [`WELL_KNOWN_SYMBOLS`]; looked up without the
+/// name scan on the iteration hot paths.
+const ITERATOR_SLOT: usize = 5;
+
+/// %Symbol.iterator%: the direct-slot accessor for the hot iteration paths
+/// (`for-of`, arguments-object construction).
+pub fn iterator() -> Handle<Symbol> {
+    well_known_slot(ITERATOR_SLOT)
+}
+
 /// %Symbol.unscopables%: consulted by `with`-statement environment records
 /// (spec 9.2.3.1).
 pub fn unscopables() -> Handle<Symbol> {
@@ -149,6 +159,12 @@ mod tests {
         assert_eq!(descriptive_string(&with_desc), "Symbol(iterator)");
         let no_desc = Symbol::new(None);
         assert_eq!(descriptive_string(&no_desc), "Symbol()");
+    }
+
+    #[test]
+    fn iterator_slot_matches_the_well_known_list() {
+        assert_eq!(WELL_KNOWN_SYMBOLS[ITERATOR_SLOT], "iterator");
+        assert_eq!(iterator(), well_known("iterator"));
     }
 
     #[test]

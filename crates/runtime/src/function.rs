@@ -4758,17 +4758,10 @@ pub(crate) fn create_unmapped_arguments_object(
             "%ThrowTypeError% intrinsic missing".into(),
         )
     })?;
-    let value = Value::Object(JsObject::unmapped_arguments_object_create(
-        arguments_prototype,
-        args,
-        thrower,
-    )?);
-    // The @@iterator join can fork a map (a GC allocation): keep the fresh
-    // arguments object rooted across it.
-    let mut roots = crux::heap::RootScope::new();
-    roots.root_value(value);
-    attach_arguments_iterator(&value, &realm)?;
-    Ok(value)
+    let iterator = arguments_iterator_value(&realm);
+    let (object, adopted) =
+        JsObject::unmapped_arguments_object_create(arguments_prototype, args, thrower, iterator)?;
+    finish_arguments_object(object, adopted, iterator)
 }
 
 /// CreateMappedArgumentsObject (spec 10.4.4.2): the sloppy-mode arguments
@@ -4789,14 +4782,16 @@ pub(crate) fn create_mapped_arguments_object(
         .intrinsics
         .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
-    let value = Value::Object(JsObject::mapped_arguments_object_create(
+    let iterator = arguments_iterator_value(&realm);
+    let (object, adopted) = JsObject::mapped_arguments_object_create(
         arguments_prototype,
         func,
         formals,
         args,
         Some(env.as_any()),
-    )?);
-    finish_arguments_object(value, &realm)
+        iterator,
+    )?;
+    finish_arguments_object(object, adopted, iterator)
 }
 
 /// CreateMappedArgumentsObject from the interned formal-parameter names the
@@ -4813,14 +4808,16 @@ pub(crate) fn create_mapped_arguments_object_atoms(
         .intrinsics
         .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
-    let value = Value::Object(JsObject::mapped_arguments_object_create_atoms(
+    let iterator = arguments_iterator_value(&realm);
+    let (object, adopted) = JsObject::mapped_arguments_object_create_atoms(
         arguments_prototype,
         func,
         formals,
         args,
         Some(env.as_any()),
-    )?);
-    finish_arguments_object(value, &realm)
+        iterator,
+    )?;
+    finish_arguments_object(object, adopted, iterator)
 }
 
 /// Rebuild a mapped arguments object whose live bindings a snapshot recorded.
@@ -4836,38 +4833,53 @@ pub(crate) fn restore_mapped_arguments_object(
         .intrinsics
         .object_prototype()
         .and_then(|value| crate::context::as_object(&value));
-    let value = Value::Object(JsObject::mapped_arguments_object_restore(
+    let iterator = arguments_iterator_value(&realm);
+    let (object, adopted) = JsObject::mapped_arguments_object_restore(
         arguments_prototype,
         func,
         bindings,
         args,
         Some(env.as_any()),
-    )?);
-    finish_arguments_object(value, &realm)
+        iterator,
+    )?;
+    finish_arguments_object(object, adopted, iterator)
 }
 
-/// Root a fresh arguments object across the @@iterator join, which can fork a
-/// map (a GC allocation).
-fn finish_arguments_object(value: Value, realm: &crate::realm::Realm) -> Result<Value, JsError> {
+fn arguments_iterator_value(realm: &crate::realm::Realm) -> Value {
+    realm
+        .intrinsics
+        .array_prototype_values()
+        .unwrap_or(Value::Undefined)
+}
+
+/// Return the fresh arguments object, joining `@@iterator` only when the shared
+/// shape could not carry it (it can fork a map, a GC allocation, so root the
+/// object across the fallback define).
+fn finish_arguments_object(
+    object: Handle<JsObject>,
+    adopted: bool,
+    iterator: Value,
+) -> Result<Value, JsError> {
+    let value = Value::Object(object);
+    if adopted {
+        return Ok(value);
+    }
     let mut roots = crux::heap::RootScope::new();
     roots.root_value(value);
-    attach_arguments_iterator(&value, realm)?;
+    attach_arguments_iterator(&value, iterator)?;
     Ok(value)
 }
 
 /// spec 10.4.4.2 step 25 / 10.4.4.9 step 6: join @@iterator to the realm's
-/// %Array.prototype.values%. The runtime joins it because crux cannot name a
-/// realm intrinsic; the fast define keeps the fresh arguments object's
+/// %Array.prototype.values% when the shared arguments shape did not fit the
+/// inline field area. The runtime supplies the intrinsic because crux cannot
+/// name a realm value; the fast define keeps the fresh arguments object's
 /// deferred property storage without the full define path.
-fn attach_arguments_iterator(value: &Value, realm: &crate::realm::Realm) -> Result<(), JsError> {
+fn attach_arguments_iterator(value: &Value, values: Value) -> Result<(), JsError> {
     let Some(obj) = crate::context::as_object(value) else {
         return Ok(());
     };
-    let values = realm
-        .intrinsics
-        .array_prototype_values()
-        .unwrap_or(Value::Undefined);
-    let key = crux::property::PropertyKey::Symbol(crux::symbol::well_known("iterator"));
+    let key = crux::property::PropertyKey::Symbol(crux::symbol::iterator());
     if !obj.fresh_arguments_data_define(&key, values, true, false, true) {
         obj.define_property_key(
             &key,

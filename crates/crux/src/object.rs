@@ -87,7 +87,16 @@ fn is_well_known_iterator_key(key: &PropertyKey) -> bool {
     if description.as_slice() != ITERATOR_SYMBOL_DESCRIPTION {
         return false;
     }
-    symbol.ptr_eq(crate::symbol::well_known("iterator"))
+    symbol.ptr_eq(crate::symbol::iterator())
+}
+
+/// Whether a materialized Arguments property is the canonical `@@iterator`
+/// data descriptor (writable, non-enumerable, configurable).
+fn is_canonical_iterator_property(key: &PropertyKey, property: &Property) -> bool {
+    is_well_known_iterator_key(key)
+        && !property.enumerable
+        && property.configurable
+        && matches!(property.kind, PropertyKind::Data { writable: true, .. })
 }
 
 thread_local! {
@@ -3181,7 +3190,8 @@ impl JsObject {
         formals: &[JsString],
         args: &[Value],
         env: Option<crate::heap::GcAny>,
-    ) -> Result<Handle<JsObject>, JsError> {
+        iterator: Value,
+    ) -> Result<(Handle<JsObject>, bool), JsError> {
         // spec 10.4.4.2 steps 18-24: the last parameter of a duplicated name
         // wins the mapping, and only passed arguments map.
         let mut seen: Vec<&JsString> = Vec::new();
@@ -3201,7 +3211,7 @@ impl JsObject {
         }
         // The scan runs backwards; the bindings stay in ascending index order.
         bindings.reverse();
-        Self::mapped_arguments_object_build(prototype, func, bindings, args, env)
+        Self::mapped_arguments_object_build(prototype, func, bindings, args, env, iterator)
     }
 
     /// CreateMappedArgumentsObject from interned formal names (the compiled
@@ -3213,7 +3223,8 @@ impl JsObject {
         formals: &[AtomId],
         args: &[Value],
         env: Option<crate::heap::GcAny>,
-    ) -> Result<Handle<JsObject>, JsError> {
+        iterator: Value,
+    ) -> Result<(Handle<JsObject>, bool), JsError> {
         let mut seen: Vec<AtomId> = Vec::new();
         let mut bindings: Vec<ArgumentBinding> = Vec::new();
         for index in (0..formals.len()).rev() {
@@ -3230,7 +3241,7 @@ impl JsObject {
             }
         }
         bindings.reverse();
-        Self::mapped_arguments_object_build(prototype, func, bindings, args, env)
+        Self::mapped_arguments_object_build(prototype, func, bindings, args, env, iterator)
     }
 
     /// Rebuild a mapped arguments object whose live bindings a snapshot
@@ -3240,9 +3251,10 @@ impl JsObject {
         func: Value,
         bindings: &[ArgumentBinding],
         args: &[Value],
-        env: Option<crate::heap::GcAny>,
-    ) -> Result<Handle<JsObject>, JsError> {
-        Self::mapped_arguments_object_build(prototype, func, bindings.to_vec(), args, env)
+        env: Option<GcAny>,
+        iterator: Value,
+    ) -> Result<(Handle<JsObject>, bool), JsError> {
+        Self::mapped_arguments_object_build(prototype, func, bindings.to_vec(), args, env, iterator)
     }
 
     fn mapped_arguments_object_build(
@@ -3251,7 +3263,8 @@ impl JsObject {
         bindings: Vec<ArgumentBinding>,
         args: &[Value],
         env: Option<GcAny>,
-    ) -> Result<Handle<JsObject>, JsError> {
+        iterator: Value,
+    ) -> Result<(Handle<JsObject>, bool), JsError> {
         // `env` is an opaque GC edge no language value reaches, so root it
         // across the construction; the slots box keeps it alive afterwards.
         let mut roots = crate::heap::RootScope::new();
@@ -3259,6 +3272,7 @@ impl JsObject {
             roots.root_box(prototype);
         }
         roots.root_value(func);
+        roots.root_value(iterator);
         if let Some(env) = env {
             roots.root(&ErasedEdge(env));
         }
@@ -3274,11 +3288,12 @@ impl JsObject {
         let map = canonical_arguments_empty_map(prototype);
         let obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
         roots.root_box(obj);
-        // spec steps 15-16 (index properties, length) and step 26 (the mapped
-        // `callee` data property). The object is fresh and its own table has
-        // no keys yet, so these defines skip the [[DefineOwnProperty]] mapping
-        // hooks.
-        if !obj.adopt_arguments_fields(args, func) {
+        // spec steps 15-16 (index properties, length), step 26 (the mapped
+        // `callee` data property), and the `@@iterator` join. The object is
+        // fresh and its own table has no keys yet, so these defines skip the
+        // [[DefineOwnProperty]] mapping hooks.
+        let adopted = obj.adopt_arguments_fields(args, func, iterator);
+        if !adopted {
             for (index, value) in args.iter().enumerate() {
                 let key = PropertyKey::from_index(index as u64);
                 if !obj.fresh_arguments_data_define(&key, *value, true, true, true) {
@@ -3301,7 +3316,8 @@ impl JsObject {
                 )?;
             }
             // spec step 26: `callee` is an ordinary data property on the mapped
-            // form; @@iterator is joined by the runtime (it needs the realm's
+            // form. If the shared shape did not fit, the runtime joins
+            // `@@iterator` after creation (it supplies the realm's
             // %Array.prototype.values%, which crux cannot name).
             let callee_key = PropertyKey::String(callee_atom());
             if !obj.fresh_arguments_data_define(&callee_key, func, true, false, true) {
@@ -3323,23 +3339,27 @@ impl JsObject {
         // creates the index properties before the parameter map is populated).
         let mut slots = slots_handle;
         slots.bindings = bindings;
-        Ok(obj)
+        Ok((obj, adopted))
     }
 
     /// CreateUnmappedArgumentsObject (spec 10.4.4.9): an ordinary object
-    /// with index properties and `length`, plus a throwing `callee` accessor;
-    /// @@iterator is attached by the runtime (it needs the realm's
-    /// %Array.prototype.values%, which crux cannot name).
+    /// with index properties, `length`, `@@iterator`, and a throwing `callee`
+    /// accessor. When the shared shape did not fit, the runtime joins
+    /// `@@iterator` after creation (it supplies the realm's
+    /// %Array.prototype.values%, which crux cannot name) and the second result
+    /// reports that fallback.
     pub fn unmapped_arguments_object_create(
         prototype: Option<Handle<JsObject>>,
         args: &[Value],
         thrower: Value,
-    ) -> Result<Handle<JsObject>, JsError> {
+        iterator: Value,
+    ) -> Result<(Handle<JsObject>, bool), JsError> {
         let mut roots = crate::heap::RootScope::new();
         if let Some(prototype) = prototype {
             roots.root_box(prototype);
         }
         roots.root_value(thrower);
+        roots.root_value(iterator);
         let slots_handle = Handle::new(ArgumentsSlots {
             bindings: Vec::new(),
             mapped: false,
@@ -3349,7 +3369,8 @@ impl JsObject {
         let map = canonical_arguments_empty_map(prototype);
         let obj = Self::create_in_place(ObjectKind::Arguments(slots_handle), prototype, map, true);
         roots.root_box(obj);
-        if !obj.adopt_arguments_fields(args, Value::Undefined) {
+        let adopted = obj.adopt_arguments_fields(args, Value::Undefined, iterator);
+        if !adopted {
             for (index, value) in args.iter().enumerate() {
                 let key = PropertyKey::from_index(index as u64);
                 if !obj.fresh_arguments_data_define(&key, *value, true, true, true) {
@@ -3372,8 +3393,8 @@ impl JsObject {
                 )?;
             }
         }
-        // spec 10.4.4.9 step 7: `callee` is a throwing accessor; @@iterator is
-        // joined by the runtime (it needs the realm's %Array.prototype.values%).
+        // spec 10.4.4.9: `callee` is a throwing accessor; `@@iterator` is in
+        // the shared shape when adoption succeeded, else the runtime joins it.
         let callee_key = PropertyKey::String(callee_atom());
         obj.define_property_key(
             &callee_key,
@@ -3386,7 +3407,7 @@ impl JsObject {
                 configurable: Some(false),
             },
         )?;
-        Ok(obj)
+        Ok((obj, adopted))
     }
 
     /// Validate the canonical index storage of an arguments object with no
@@ -3455,29 +3476,35 @@ impl JsObject {
             return Some((length, ArgumentsFastStorage::DeferredFields));
         }
         // Materialized canonical layouts: the unmapped form keeps its throwing
-        // `callee` accessor and @@iterator vector-only after the map prefix;
-        // the mapped zero-formal form carries its data callee (and @@iterator
-        // once it fits) in both map and vector. Any other shape declines.
+        // `callee` accessor after the map prefix, with @@iterator either in the
+        // map (the shared shape) or vector-only (the fallback); the mapped
+        // zero-formal form carries its data callee (and @@iterator once it
+        // fits) in both map and vector. Any other shape declines.
         let map_tail_start = len_ord + 1;
         let map_tail_len = map.descriptor_count().saturating_sub(map_tail_start);
         if mapped {
             if !(1..=2).contains(&map_tail_len) {
                 return None;
             }
-        } else if map_tail_len != 0 {
+        } else if map_tail_len > 1 {
             return None;
         }
-        let iterator_in_map = mapped && map_tail_len == 2;
+        let mapped_iterator_in_map = mapped && map_tail_len == 2;
         if mapped {
             let (key, _, _) = map.descriptor_at(map_tail_start)?;
             if key != PropertyKey::String(callee_atom()) {
                 return None;
             }
-            if iterator_in_map {
+            if mapped_iterator_in_map {
                 let (key, _, _) = map.descriptor_at(map_tail_start + 1)?;
                 if !is_well_known_iterator_key(&key) {
                     return None;
                 }
+            }
+        } else if map_tail_len == 1 {
+            let (key, _, _) = map.descriptor_at(map_tail_start)?;
+            if !is_well_known_iterator_key(&key) {
+                return None;
             }
         }
         for index in 0..len_ord {
@@ -3493,6 +3520,10 @@ impl JsObject {
         let props_len = props.len();
         if mapped {
             if props_len != map.descriptor_count() {
+                return None;
+            }
+        } else if map_tail_len == 1 {
+            if props_len != len_ord + 3 {
                 return None;
             }
         } else if props_len != len_ord + 2 && props_len != len_ord + 3 {
@@ -3522,50 +3553,44 @@ impl JsObject {
         if length != len_ord {
             return None;
         }
-        let (callee_key_stored, callee_property) = props.get(len_ord + 1)?;
-        if *callee_key_stored != PropertyKey::String(callee_atom()) {
-            return None;
-        }
         if mapped {
+            let (callee_key_stored, callee_property) = props.get(len_ord + 1)?;
+            if *callee_key_stored != PropertyKey::String(callee_atom()) {
+                return None;
+            }
             let PropertyKind::Data { writable, .. } = &callee_property.kind else {
                 return None;
             };
             if !*writable || callee_property.enumerable || !callee_property.configurable {
                 return None;
             }
-            if iterator_in_map {
+            if mapped_iterator_in_map {
                 let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
-                if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
-                    return None;
-                }
-                let PropertyKind::Data {
-                    writable: iterator_writable,
-                    ..
-                } = &iterator_property.kind
-                else {
-                    return None;
-                };
-                if !*iterator_writable || !iterator_property.configurable {
+                if !is_canonical_iterator_property(iterator_key, iterator_property) {
                     return None;
                 }
             }
+        } else if map_tail_len == 1 {
+            let (iterator_key, iterator_property) = props.get(len_ord + 1)?;
+            if !is_canonical_iterator_property(iterator_key, iterator_property) {
+                return None;
+            }
+            let (callee_key_stored, callee_property) = props.get(len_ord + 2)?;
+            if *callee_key_stored != PropertyKey::String(callee_atom())
+                || !callee_property.is_accessor()
+            {
+                return None;
+            }
         } else {
-            if !callee_property.is_accessor() {
+            let (callee_key_stored, callee_property) = props.get(len_ord + 1)?;
+            if *callee_key_stored != PropertyKey::String(callee_atom())
+                || !callee_property.is_accessor()
+            {
                 return None;
             }
             if props_len == len_ord + 3 {
                 let (iterator_key, iterator_property) = props.get(len_ord + 2)?;
-                if !is_well_known_iterator_key(iterator_key) || iterator_property.enumerable {
-                    return None;
-                }
-                let PropertyKind::Data {
-                    writable: iterator_writable,
-                    ..
-                } = &iterator_property.kind
-                else {
-                    return None;
-                };
-                if !*iterator_writable || !iterator_property.configurable {
+                if !is_canonical_iterator_property(iterator_key, iterator_property) {
                     return None;
                 }
             }
@@ -5629,8 +5654,9 @@ impl JsObject {
         self.adopt_vector_free_fields(shape, values)
     }
 
-    /// Adopt the shared arguments shape for `args` plus `length` (and the
-    /// mapped form's data `callee`) in one transition instead of one per key.
+    /// Adopt the shared arguments shape for `args` plus `length`,
+    /// `@@iterator`, and (for the mapped form) the data `callee` in one
+    /// transition instead of one per key. `@@iterator` is the last descriptor.
     /// The descriptor list itself separates the two forms: only the mapped
     /// shape carries `callee`, because the unmapped `callee` accessor is
     /// defined after adoption and never enters the map. The shape is cached in
@@ -5638,7 +5664,7 @@ impl JsObject {
     /// stays isolated from ordinary shapes and is traced with the base map.
     /// Returns false when the shape does not fit the inline field area or a
     /// guard fails; the caller keeps its per-property loop then.
-    fn adopt_arguments_fields(&self, args: &[Value], callee: Value) -> bool {
+    fn adopt_arguments_fields(&self, args: &[Value], callee: Value, iterator: Value) -> bool {
         let ObjectKind::Arguments(slots) = &self.kind else {
             return false;
         };
@@ -5647,7 +5673,7 @@ impl JsObject {
         }
         let mapped = slots.is_mapped();
         let count = args.len();
-        let tail = if mapped { 2 } else { 1 };
+        let tail = if mapped { 3 } else { 2 };
         let Some(total) = count.checked_add(tail) else {
             return false;
         };
@@ -5684,6 +5710,13 @@ impl JsObject {
                         None => return false,
                     }
                 }
+                match shape.get_or_create_child(
+                    PropertyKey::Symbol(crate::symbol::iterator()),
+                    named_attrs,
+                ) {
+                    Some(child) => shape = child,
+                    None => return false,
+                }
                 if shape.descriptor_count() != total {
                     return false;
                 }
@@ -5701,6 +5734,11 @@ impl JsObject {
         if mapped {
             crate::heap::write_barrier(self, callee);
             self.in_fields[count + 1].set(callee);
+            crate::heap::write_barrier(self, iterator);
+            self.in_fields[count + 2].set(iterator);
+        } else {
+            crate::heap::write_barrier(self, iterator);
+            self.in_fields[count + 1].set(iterator);
         }
         crate::heap::write_barrier_handle(self, shape);
         self.map.set(Some(shape));
@@ -11143,8 +11181,10 @@ mod tests {
             &[JsString::from_utf8("a"), JsString::from_utf8("b")],
             &[Value::Number(1.0), Value::Number(2.0)],
             env,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(args.get(&key("0")).unwrap(), Value::Number(1.0));
         assert_eq!(args.get(&key("length")).unwrap(), Value::Number(2.0));
         // Writing the mapped property updates the binding.
@@ -11170,8 +11210,10 @@ mod tests {
             &[],
             &[Value::Number(1.0), Value::Number(2.0)],
             None,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
         };
@@ -11192,8 +11234,10 @@ mod tests {
             &[],
             &[Value::Number(1.0), Value::Number(2.0)],
             None,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         for name in ["0", "length", "callee"] {
             let property = key(name);
             let property_key = PropertyKey::from_js_string(&property);
@@ -11219,8 +11263,10 @@ mod tests {
             &[key("a")],
             &[Value::Number(1.0), Value::Number(2.0)],
             None,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let index_key = PropertyKey::from_index(0);
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
@@ -11260,8 +11306,10 @@ mod tests {
                 &[],
                 &[Value::Number(1.0)],
                 None,
+                Value::Number(5.0),
             )
             .unwrap()
+            .0
         };
         let first = make();
         let second = make();
@@ -11280,15 +11328,19 @@ mod tests {
             &[JsString::from_utf8("a")],
             &[Value::Number(1.0)],
             None,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert!(mapped.arguments_fast_list().is_none());
         let unmapped = JsObject::unmapped_arguments_object_create(
             None,
             &[Value::Number(1.0), Value::Number(2.0)],
             Value::Undefined,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(
             unmapped.arguments_fast_list().unwrap(),
             vec![Value::Number(1.0), Value::Number(2.0)]
@@ -11299,14 +11351,17 @@ mod tests {
 
     #[test]
     fn arguments_fast_path_reads_deferred_mapped_zero_formal_and_attach_iterator() {
-        let args = JsObject::mapped_arguments_object_create(
+        let iterator_value = Value::Number(5.0);
+        let (args, adopted) = JsObject::mapped_arguments_object_create(
             None,
             Value::Number(9.0),
             &[],
             &[Value::Number(1.0), Value::Number(2.0)],
             None,
+            iterator_value,
         )
         .unwrap();
+        assert!(adopted, "the shared mapped shape carries @@iterator");
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
         };
@@ -11314,7 +11369,11 @@ mod tests {
         assert!(slots.bindings.is_empty());
         assert!(args.props_deferred.get());
         assert!(args.properties.is_empty());
-        assert_eq!(args.map.get().unwrap().descriptor_count(), 4);
+        assert_eq!(args.map.get().unwrap().descriptor_count(), 5);
+        let read = args
+            .arguments_fast_read()
+            .expect("fast read accepts the layout");
+        assert_eq!(read.length, 2);
         assert_eq!(
             args.arguments_fast_list(),
             Some(vec![Value::Number(1.0), Value::Number(2.0)])
@@ -11325,14 +11384,17 @@ mod tests {
             out,
             vec![Value::Number(9.0), Value::Number(1.0), Value::Number(2.0)]
         );
-        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
-        assert!(args.fresh_arguments_data_define(&iterator, Value::Number(5.0), true, false, true));
+        let iterator = PropertyKey::Symbol(crate::symbol::iterator());
+        let property = args
+            .ordinary_get_own_property(&iterator)
+            .unwrap()
+            .expect("iterator property");
+        assert_eq!(property.value(), Some(iterator_value));
+        assert_eq!(property.writable(), Some(true));
+        assert!(!property.enumerable);
+        assert!(property.configurable);
         assert!(args.props_deferred.get());
         assert_eq!(args.map.get().unwrap().descriptor_count(), 5);
-        assert_eq!(
-            args.arguments_fast_list(),
-            Some(vec![Value::Number(1.0), Value::Number(2.0)])
-        );
     }
 
     #[test]
@@ -11344,8 +11406,10 @@ mod tests {
                 &[],
                 &[Value::Number(1.0), Value::Number(2.0)],
                 None,
+                Value::Number(5.0),
             )
             .unwrap()
+            .0
         };
         let changed = make();
         assert!(changed.set(&key("0"), Value::Number(7.0), false).unwrap());
@@ -11394,54 +11458,77 @@ mod tests {
 
     #[test]
     fn arguments_fast_path_mapped_zero_formal_counts_across_inline_fields() {
-        let make = |count: usize| {
-            let args: Vec<Value> = (0..count)
-                .map(|index| Value::Number(index as f64 + 1.0))
-                .collect();
-            JsObject::mapped_arguments_object_create(None, Value::Number(9.0), &[], &args, None)
-                .unwrap()
-        };
-        let expected = |count: usize| -> Vec<Value> {
+        let values = |count: usize| -> Vec<Value> {
             (0..count)
                 .map(|index| Value::Number(index as f64 + 1.0))
                 .collect()
         };
-        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
-        for count in 4..=7 {
-            let args = make(count);
-            assert_eq!(args.arguments_fast_list(), Some(expected(count)));
-            assert!(args.fresh_arguments_data_define(
+        let iterator_value = Value::Number(5.0);
+        let iterator = PropertyKey::Symbol(crate::symbol::iterator());
+        let max_inline = INLINE_FIELDS - 3;
+        for count in 0..=max_inline {
+            let args = values(count);
+            let (object, adopted) = JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &args,
+                None,
+                iterator_value,
+            )
+            .unwrap();
+            assert!(adopted, "count {count} fits the shared mapped shape");
+            assert!(object.props_deferred.get());
+            assert!(object.properties.is_empty());
+            assert_eq!(object.map.get().unwrap().descriptor_count(), count + 3);
+            let property = object
+                .ordinary_get_own_property(&iterator)
+                .unwrap()
+                .expect("iterator property");
+            assert_eq!(property.value(), Some(iterator_value));
+            assert_eq!(
+                object.arguments_fast_read().map(|read| read.length),
+                Some(count)
+            );
+            assert_eq!(object.arguments_fast_list(), Some(args));
+        }
+        for count in max_inline + 1..=INLINE_FIELDS {
+            let args = values(count);
+            let (object, adopted) = JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &args,
+                None,
+                iterator_value,
+            )
+            .unwrap();
+            assert!(!adopted, "count {count} overflows the inline field area");
+            assert!(
+                object
+                    .ordinary_get_own_property(&iterator)
+                    .unwrap()
+                    .is_none(),
+                "a failed adoption leaves @@iterator to the runtime"
+            );
+            assert!(object.fresh_arguments_data_define(
                 &iterator,
-                Value::Number(5.0),
+                iterator_value,
                 true,
                 false,
                 true
             ));
-            let map_count = args.map.get().unwrap().descriptor_count();
-            match count {
-                4 => {
-                    assert!(args.props_deferred.get());
-                    assert!(args.properties.is_empty());
-                    assert_eq!(map_count, 7);
-                }
-                5 => {
-                    assert!(!args.props_deferred.get());
-                    assert_eq!(map_count, 8);
-                    assert_eq!(args.properties.borrow().len(), 8);
-                }
-                6 => {
-                    assert!(!args.props_deferred.get());
-                    assert_eq!(map_count, 9);
-                    assert_eq!(args.properties.borrow().len(), 9);
-                }
-                7 => {
-                    assert!(!args.props_deferred.get());
-                    assert_eq!(map_count, 10);
-                    assert_eq!(args.properties.borrow().len(), 10);
-                }
-                _ => unreachable!(),
-            }
-            assert_eq!(args.arguments_fast_list(), Some(expected(count)));
+            let property = object
+                .ordinary_get_own_property(&iterator)
+                .unwrap()
+                .expect("iterator property after the fallback define");
+            assert_eq!(property.value(), Some(iterator_value));
+            assert_eq!(
+                object.get(&key("length")).unwrap(),
+                Value::Number(count as f64)
+            );
+            assert_eq!(object.get(&key("callee")).unwrap(), Value::Number(9.0));
+            assert_eq!(object.arguments_fast_list(), Some(args));
         }
     }
 
@@ -11451,10 +11538,18 @@ mod tests {
             let args: Vec<Value> = (0..count)
                 .map(|index| Value::Number(index as f64 + 1.0))
                 .collect();
-            JsObject::mapped_arguments_object_create(None, Value::Number(9.0), &[], &args, None)
-                .unwrap()
+            JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(9.0),
+                &[],
+                &args,
+                None,
+                Value::Number(5.0),
+            )
+            .unwrap()
+            .0
         };
-        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
+        let iterator = PropertyKey::Symbol(crate::symbol::iterator());
         let materialized = || {
             let args = make(5);
             assert!(args.fresh_arguments_data_define(
@@ -11545,25 +11640,34 @@ mod tests {
 
     #[test]
     fn arguments_fast_path_reads_canonical_unmapped_vector_and_declines_changes() {
+        let iterator_value = Value::Number(5.0);
         let make = || {
             JsObject::unmapped_arguments_object_create(
                 None,
                 &[Value::Number(1.0), Value::Number(2.0)],
                 Value::Undefined,
+                iterator_value,
             )
             .unwrap()
+            .0
         };
         let args = make();
         assert!(!args.props_deferred.get());
-        assert_eq!(args.map.get().unwrap().descriptor_count(), 3);
-        assert_eq!(args.properties.borrow().len(), 4);
+        assert_eq!(args.map.get().unwrap().descriptor_count(), 4);
+        assert_eq!(args.properties.borrow().len(), 5);
         assert_eq!(
             args.arguments_fast_list(),
             Some(vec![Value::Number(1.0), Value::Number(2.0)])
         );
-        let iterator = PropertyKey::Symbol(crate::symbol::well_known("iterator"));
-        assert!(args.fresh_arguments_data_define(&iterator, Value::Number(5.0), true, false, true));
-        assert_eq!(args.properties.borrow().len(), 5);
+        let iterator = PropertyKey::Symbol(crate::symbol::iterator());
+        let property = args
+            .ordinary_get_own_property(&iterator)
+            .unwrap()
+            .expect("iterator property");
+        assert_eq!(property.value(), Some(iterator_value));
+        assert_eq!(property.writable(), Some(true));
+        assert!(!property.enumerable);
+        assert!(property.configurable);
         assert_eq!(
             args.arguments_fast_list(),
             Some(vec![Value::Number(1.0), Value::Number(2.0)])
@@ -11656,8 +11760,10 @@ mod tests {
             &[JsString::from_utf8("a"), JsString::from_utf8("a")],
             &[Value::Number(1.0), Value::Number(2.0)],
             env,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(args.get(&key("callee")).unwrap(), Value::Number(7.0));
         assert!(args.has_own_property(&key("0")).unwrap());
         assert!(args.has_own_property(&key("1")).unwrap());
@@ -11666,8 +11772,14 @@ mod tests {
     #[test]
     fn unmapped_arguments_have_throwing_callee() {
         let thrower = Value::Function(crate::function::throw_type_error(None).unwrap());
-        let args = JsObject::unmapped_arguments_object_create(None, &[Value::Number(1.0)], thrower)
-            .unwrap();
+        let args = JsObject::unmapped_arguments_object_create(
+            None,
+            &[Value::Number(1.0)],
+            thrower,
+            Value::Number(5.0),
+        )
+        .unwrap()
+        .0;
         assert_eq!(args.get(&key("0")).unwrap(), Value::Number(1.0));
         assert!(args.get(&key("callee")).is_err());
         assert!(args.set(&key("callee"), Value::Undefined, false).is_err());
@@ -11677,8 +11789,16 @@ mod tests {
     fn arguments_shapes_are_shared_and_keep_mappedness_distinct() {
         let make_mapped = |formals: &[&str], args: &[Value]| {
             let formals: Vec<JsString> = formals.iter().map(|s| JsString::from_utf8(s)).collect();
-            JsObject::mapped_arguments_object_create(None, Value::Number(7.0), &formals, args, None)
-                .unwrap()
+            JsObject::mapped_arguments_object_create(
+                None,
+                Value::Number(7.0),
+                &formals,
+                args,
+                None,
+                Value::Number(5.0),
+            )
+            .unwrap()
+            .0
         };
         let args = [Value::Number(1.0), Value::Number(2.0)];
         let mapped_a = make_mapped(&["a", "b"], &args);
@@ -11691,10 +11811,22 @@ mod tests {
             mapped_id,
             "the shared shape depends on count and mappedness, not formals"
         );
-        let unmapped_a =
-            JsObject::unmapped_arguments_object_create(None, &args, Value::Undefined).unwrap();
-        let unmapped_b =
-            JsObject::unmapped_arguments_object_create(None, &args, Value::Undefined).unwrap();
+        let unmapped_a = JsObject::unmapped_arguments_object_create(
+            None,
+            &args,
+            Value::Undefined,
+            Value::Number(5.0),
+        )
+        .unwrap()
+        .0;
+        let unmapped_b = JsObject::unmapped_arguments_object_create(
+            None,
+            &args,
+            Value::Undefined,
+            Value::Number(5.0),
+        )
+        .unwrap()
+        .0;
         let unmapped_id = unmapped_a.map.get().expect("unmapped map").id();
         assert_eq!(
             unmapped_b.map.get().expect("unmapped map").id(),
@@ -11722,8 +11854,14 @@ mod tests {
         );
         let unmapped = |count: usize| {
             let args: Vec<Value> = (0..count).map(|i| Value::Number(i as f64)).collect();
-            JsObject::unmapped_arguments_object_create(Some(proto), &args, Value::Undefined)
-                .unwrap()
+            JsObject::unmapped_arguments_object_create(
+                Some(proto),
+                &args,
+                Value::Undefined,
+                Value::Number(5.0),
+            )
+            .unwrap()
+            .0
         };
         let mapped = |count: usize| {
             let args: Vec<Value> = (0..count).map(|i| Value::Number(i as f64)).collect();
@@ -11733,8 +11871,10 @@ mod tests {
                 &[],
                 &args,
                 None,
+                Value::Number(5.0),
             )
             .unwrap()
+            .0
         };
         for count in [0usize, 1, 2] {
             let first = unmapped(count);
@@ -11762,12 +11902,18 @@ mod tests {
         let shape = unmapped(2).map.get().expect("unmapped map");
         assert_eq!(
             (0..shape.descriptor_count())
-                .map(|i| shape.descriptor_at(i).unwrap().0.display_string())
+                .map(|i| shape.descriptor_at(i).unwrap().0)
                 .collect::<Vec<_>>(),
-            ["0", "1", "length"]
+            [
+                PropertyKey::from_index(0),
+                PropertyKey::from_index(1),
+                PropertyKey::String(crate::string::length_atom()),
+                PropertyKey::Symbol(crate::symbol::iterator()),
+            ]
         );
         assert_eq!(shape.attrs_at(0).unwrap(), MapAttrs::new(true, true, true));
         assert_eq!(shape.attrs_at(2).unwrap(), MapAttrs::new(true, false, true));
+        assert_eq!(shape.attrs_at(3).unwrap(), MapAttrs::new(true, false, true));
         let unmapped_names = [
             crate::string::index_atom(0),
             crate::string::index_atom(1),
@@ -11795,8 +11941,10 @@ mod tests {
             &[],
             &args,
             None,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(over.get(&key("5")).unwrap(), Value::Number(5.0));
         assert!(
             base.arguments_shape(true, 6).is_none(),
@@ -11810,8 +11958,10 @@ mod tests {
             Some(proto),
             &unmapped_args,
             Value::Undefined,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         for (index, value) in unmapped_args.iter().enumerate() {
             assert_eq!(unmapped_over.get(&key(&index.to_string())).unwrap(), *value);
         }
@@ -11865,22 +12015,27 @@ mod tests {
     #[test]
     fn arguments_batch_preserves_descriptors_and_order() {
         let thrower = Value::Function(crate::function::throw_type_error(None).unwrap());
+        let iterator_value = Value::Number(5.0);
+        let iterator_key = PropertyKey::Symbol(crate::symbol::iterator());
         let mapped = JsObject::mapped_arguments_object_create(
             None,
             Value::Number(7.0),
             &[JsString::from_utf8("a"), JsString::from_utf8("b")],
             &[Value::Number(1.0), Value::Number(2.0)],
             None,
+            iterator_value,
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(
-            mapped
-                .own_property_keys()
-                .unwrap()
-                .iter()
-                .map(|prop| prop.display_string())
-                .collect::<Vec<_>>(),
-            ["0", "1", "length", "callee"]
+            mapped.own_property_keys().unwrap(),
+            vec![
+                PropertyKey::from_index(0),
+                PropertyKey::from_index(1),
+                PropertyKey::String(crate::string::length_atom()),
+                PropertyKey::String(crate::string::callee_atom()),
+                iterator_key.clone(),
+            ]
         );
         for (name, value) in [("0", 1.0), ("1", 2.0)] {
             let prop = mapped
@@ -11908,21 +12063,33 @@ mod tests {
         assert_eq!(callee.writable(), Some(true));
         assert!(!callee.enumerable);
         assert!(callee.configurable);
+        let iterator = mapped
+            .ordinary_get_own_property(&iterator_key)
+            .unwrap()
+            .expect("iterator property");
+        assert_eq!(iterator.value(), Some(iterator_value));
+        assert_eq!(iterator.writable(), Some(true));
+        assert!(!iterator.enumerable);
+        assert!(iterator.configurable);
 
+        let unmapped_iterator = Value::Number(6.0);
         let unmapped = JsObject::unmapped_arguments_object_create(
             None,
             &[Value::Number(1.0), Value::Number(2.0)],
             thrower,
+            unmapped_iterator,
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(
-            unmapped
-                .own_property_keys()
-                .unwrap()
-                .iter()
-                .map(|prop| prop.display_string())
-                .collect::<Vec<_>>(),
-            ["0", "1", "length", "callee"]
+            unmapped.own_property_keys().unwrap(),
+            vec![
+                PropertyKey::from_index(0),
+                PropertyKey::from_index(1),
+                PropertyKey::String(crate::string::length_atom()),
+                PropertyKey::String(crate::string::callee_atom()),
+                iterator_key.clone(),
+            ]
         );
         let callee = unmapped
             .ordinary_get_own_property(&PropertyKey::from_utf8("callee"))
@@ -11933,6 +12100,14 @@ mod tests {
         assert_eq!(callee.setter(), Some(thrower));
         assert!(!callee.enumerable);
         assert!(!callee.configurable);
+        let iterator = unmapped
+            .ordinary_get_own_property(&iterator_key)
+            .unwrap()
+            .expect("iterator property");
+        assert_eq!(iterator.value(), Some(unmapped_iterator));
+        assert_eq!(iterator.writable(), Some(true));
+        assert!(!iterator.enumerable);
+        assert!(iterator.configurable);
     }
 
     #[test]
@@ -11946,13 +12121,15 @@ mod tests {
                 &[JsString::from_utf8("a")],
                 &[Value::Number(1.0)],
                 env,
+                Value::Number(5.0),
             )
             .unwrap()
+            .0
         };
         let first = make();
         let shape = first.map.get().expect("arguments map");
         let shape_id = shape.id();
-        assert_eq!(shape.descriptor_count(), 3);
+        assert_eq!(shape.descriptor_count(), 4);
         assert!(first.fresh_arguments_data_define(
             &PropertyKey::from_utf8("extra"),
             Value::Number(9.0),
@@ -11961,8 +12138,8 @@ mod tests {
             true
         ));
         assert_ne!(first.map.get().expect("first map").id(), shape_id);
-        assert_eq!(first.map.get().expect("first map").descriptor_count(), 4);
-        assert_eq!(shape.descriptor_count(), 3);
+        assert_eq!(first.map.get().expect("first map").descriptor_count(), 5);
+        assert_eq!(shape.descriptor_count(), 4);
         let second = make();
         assert_eq!(second.map.get().expect("second map").id(), shape_id);
         assert_eq!(second.get(&key("0")).unwrap(), Value::Number(1.0));
@@ -11980,8 +12157,10 @@ mod tests {
             &[JsString::from_utf8("a"), JsString::from_utf8("a")],
             &[Value::Number(1.0), Value::Number(2.0)],
             env,
+            Value::Number(5.0),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let ObjectKind::Arguments(slots) = &args.kind else {
             panic!("an arguments exotic");
         };

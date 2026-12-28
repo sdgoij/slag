@@ -7685,6 +7685,19 @@ mod tests {
         assert_eq!(read("restored.args[0]").as_number(), Some(1.0));
         assert_eq!(read("restored.args[2]").as_number(), Some(3.0));
         assert_eq!(read("restored.read()[1]").as_number(), Some(2.0));
+        assert_eq!(
+            read("restored.args[Symbol.iterator] === Array.prototype.values").as_boolean(),
+            Some(true),
+            "a restored mapped arguments object keeps its @@iterator join"
+        );
+        assert_eq!(
+            read(
+                "(function(){ var d = Object.getOwnPropertyDescriptor(restored.args, Symbol.iterator); return d.writable && !d.enumerable && d.configurable; })()"
+            )
+            .as_boolean(),
+            Some(true),
+            "the restored @@iterator keeps its canonical attributes"
+        );
         // An index writes the parameter...
         assert_eq!(
             read("(restored.args[0] = 9, restored.read()[0])").as_number(),

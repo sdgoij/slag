@@ -1,7 +1,7 @@
 # The arguments/apply program: stop building the arguments object a body only forwards
 
 - Date: 2026-12-28
-- Status: Proposed
+- Status: Proposed; Phase 1 in progress — items 1.1 and 1.2 landed 2026-12-28 (raytrace rt22 median 944 vs rt21 852, +10.8%).
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `baa9810b` (`main`); baseline binary `/root/slag-re-rt21`.
 - Supersedes: the "Mapped arguments + apply path on raytrace" referee entry of [`core-runtime.md`](core-runtime.md), which recorded 45.9% at `b3a7b5c2` and left the target at <= 10%. This program owns the remaining 15.1% and the mechanism that produces it.
@@ -167,6 +167,10 @@ last, so the read path stays valid. Saves the whole `attach_arguments_iterator`
 dedicated `symbol::iterator()` (a const slot index, no name scan) or cache the
 handle in the runtime's realm intrinsics; use it in `attach_arguments_iterator`
 and the 1.1 shape setup.
+
+**Landed 1.1 + 1.2 (2026-12-28, `perf.md` entry):** iterator in the cached
+shape, runtime-supplied value, adoption flag, `symbol::iterator()`; raytrace
+rt21 -> rt22 +10.8% median (4 rounds, 4/4 pairs), corpus `mismatches=0`.
 
 1.3 **Canonical shared empty-bindings `ArgumentsSlots`.**
 When `bindings` is empty the `env` edge is dead (the mapped binding hook only

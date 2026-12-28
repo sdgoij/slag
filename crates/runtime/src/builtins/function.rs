@@ -1171,6 +1171,67 @@ mod tests {
     }
 
     #[test]
+    fn arguments_objects_adopt_the_realm_iterator_in_the_shared_shape() {
+        // Mapped zero-formal fast path: indices, length, callee, and
+        // @@iterator with exact descriptors and identity.
+        assert_eq!(
+            value(
+                "(function () { \
+                 var it = Symbol.iterator; \
+                 var d0 = Object.getOwnPropertyDescriptor(arguments, '0'); \
+                 var dl = Object.getOwnPropertyDescriptor(arguments, 'length'); \
+                 var dc = Object.getOwnPropertyDescriptor(arguments, 'callee'); \
+                 var di = Object.getOwnPropertyDescriptor(arguments, it); \
+                 var syms = Object.getOwnPropertySymbols(arguments); \
+                 return [ \
+                   Object.getOwnPropertyNames(arguments).join(','), \
+                   d0.value + ':' + [d0.writable, d0.enumerable, d0.configurable].join(','), \
+                   dl.value + ':' + [dl.writable, dl.enumerable, dl.configurable].join(','), \
+                   (dc.value === arguments.callee) + ':' + [dc.writable, dc.enumerable, dc.configurable].join(','), \
+                   (di.value === Array.prototype.values) + ':' + [di.writable, di.enumerable, di.configurable].join(','), \
+                   arguments[it] === Array.prototype.values, \
+                   syms.length === 1 && syms[0] === it, \
+                   Array.from(arguments).join('|') \
+                 ].join(';'); \
+                 })(7, 8)"
+            )
+            .as_string()
+            .unwrap()
+            .to_string_lossy(),
+            "0,1,length,callee;7:true,true,true;2:true,false,true;true:true,false,true;true:true,false,true;true;true;7|8"
+        );
+        // An over-inline-fields mapped arguments count falls back and the
+        // runtime still joins @@iterator.
+        assert_eq!(
+            value(
+                "(function () { \
+                 var it = Symbol.iterator; \
+                 var di = Object.getOwnPropertyDescriptor(arguments, it); \
+                 return [ \
+                   arguments.length, \
+                   Object.getOwnPropertyNames(arguments).join(','), \
+                   di.value === Array.prototype.values, \
+                   [di.writable, di.enumerable, di.configurable].join(','), \
+                   Array.from(arguments).join(',') \
+                 ].join(';'); \
+                 })(1, 2, 3, 4, 5, 6, 7, 8)"
+            )
+            .as_string()
+            .unwrap()
+            .to_string_lossy(),
+            "8;0,1,2,3,4,5,6,7,length,callee;true;true,false,true;1,2,3,4,5,6,7,8"
+        );
+        // The zero-formal wrapper's apply fast read still forwards all args.
+        assert_eq!(
+            value(
+                "(function () { return (function (a, b) { return a * 10 + b; }).apply(null, arguments); })(4, 5)"
+            )
+            .as_number(),
+            Some(45.0)
+        );
+    }
+
+    #[test]
     fn apply_forwards_arguments_objects() {
         assert_eq!(
             value(
