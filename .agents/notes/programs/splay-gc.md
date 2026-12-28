@@ -1,7 +1,7 @@
 # The splay allocation/GC program: cut the concat buffers, the marking cost, and the creation volume
 
 - Date: 2026-12-28
-- Status: Active — phase 1 landed 2026-12-28 (splay +66.8% median vs rt31; target >= +12% met, far above it). Phase 2 open.
+- Status: **Closed 2026-12-28 — phase 1 target met; phase 2 kill criterion hit.** Phase 1 landed (splay +66.8% median vs rt31, target >= +12% far exceeded); phase 2 (container trace fast paths + local marker worklist) attempted and reverted: splay flat (~+1% after 2B, rt33 vs rt35 flat), GC+trace self not down 25%. Phases 3-4 not opened.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `fed2db30` (`main`; code `793af40f`); baseline binary `/root/slag-re-rt31` and frame-pointer `/root/slag-re-rt31fp`.
 
@@ -143,6 +143,13 @@ The fix is to allocate and mark less per node, not to tune a helper call.
    ranges. Keep incremental slice fairness, the A2 write-barrier verifier, the
    `--gc-verify` mode and the `slag-gc-rooting` discipline exact; gc-stress
    33/33 + 25/25 and the sweep must stay green.
+   **Attempted and reverted (2026-12-28, `perf.md` entry):** container trace
+   fast paths (`Value::trace_heap` tag-range test, bulk container loops) gave
+   rt33 median 1701 -> rt34 1696.5 (flat; trace self 10.43% -> 9.64%), and a
+   local incremental marker worklist (no TLS/RefCell per box/edge) gave rt34
+   median 1653.5 -> rt35 1693.5 (+2.4% median / +0.9% mean, mixed pairs);
+   GC+trace self stayed ~27% (far short of the 25% referee drop). Both
+   reverted in full; program closed per the phase 2 kill criterion.
 3. **Creation and heap-growth cost.** `object_fast_create`/`array_fast_create`
    helpers (root scopes per creation, `RootScope::root_value` 1.15% in pdfjs,
    `canonical_empty_map_of_kind`, property-vector sizing) and `array_extend_dense`
