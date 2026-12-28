@@ -78,6 +78,23 @@ pub(crate) struct Scope {
 /// already is.
 pub(crate) const MAX_PARSE_DEPTH: u32 = 96;
 
+/// The syntax error for a source whose nesting count exceeds
+/// [`MAX_PARSE_DEPTH`].
+pub(crate) const NESTING_DEPTH_MESSAGE: &str = "Source is nested too deeply";
+
+/// The error when the thread has no native stack left for another
+/// recursive-descent step. Unlike [`NESTING_DEPTH_MESSAGE`] this depends on the
+/// caller's stack, not on the source: the same source can parse on a thread
+/// with more stack, and the public parse entries retry it there.
+pub(crate) const STACK_HEADROOM_MESSAGE: &str =
+    "Source is nested too deeply for the available stack";
+
+/// Whether `error` is the native-stack refusal rather than the source's
+/// nesting-count limit.
+pub(crate) fn is_stack_headroom_error(error: &JsError) -> bool {
+    error.kind == crux::ErrorKind::SyntaxError && error.message == STACK_HEADROOM_MESSAGE
+}
+
 pub struct Parser<'s> {
     pub(crate) stream: TokenStream<'s>,
     /// The source text, for re-materializing raw slices (e.g. directives).
@@ -212,12 +229,19 @@ impl<'s> Parser<'s> {
     /// when one is installed, else the operating system's report of this
     /// thread's remaining stack. Neither is optional — a debug frame is perhaps
     /// twenty times a release one, so a depth that is safe optimized dies
-    /// unoptimized.
+    /// unoptimized. The two refusals carry distinct messages so the public
+    /// parse entries can retry only the stack-headroom case on a larger stack.
     pub(crate) fn enter_nesting(&mut self) -> Result<(), JsError> {
-        if self.depth >= MAX_PARSE_DEPTH || !crux::stack::has_headroom() {
+        if self.depth >= MAX_PARSE_DEPTH {
             return Err(JsError::new(
                 crux::ErrorKind::SyntaxError,
-                "Source is nested too deeply".into(),
+                NESTING_DEPTH_MESSAGE.into(),
+            ));
+        }
+        if !crux::stack::has_headroom() {
+            return Err(JsError::new(
+                crux::ErrorKind::SyntaxError,
+                STACK_HEADROOM_MESSAGE.into(),
             ));
         }
         self.depth += 1;

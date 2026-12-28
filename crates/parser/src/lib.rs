@@ -18,16 +18,95 @@ use syntax::{Module, Program, SourceText};
 
 pub use parser::Parser;
 
+/// The stack the retry parse runs on. Debug parser frames are large (a React
+/// development bundle reaches depth 26), and a host may call into the parser on
+/// a thread with a small stack — Windows' default main-thread stack is 1 MiB.
+/// The retry runs only after the caller's stack probe refuses to descend
+/// further, so ordinary parses never spawn a thread.
+#[cfg(not(target_arch = "wasm32"))]
+const PARSE_RETRY_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+/// Run `parse` once on the caller's stack; when the parser stops on native
+/// stack headroom rather than on the source's nesting count, retry on a thread
+/// with a larger stack. A retry that fails (for a real syntax error or the
+/// depth limit) returns that error; a host that cannot spawn the thread keeps
+/// the headroom error. The parser shares only the process-wide interner across
+/// threads; it carries no thread-local parser state.
+fn parse_with_stack_retry<T, F>(parse: F) -> Result<T, JsError>
+where
+    T: Send,
+    F: Fn() -> Result<T, JsError> + Send + Sync,
+{
+    match parse() {
+        Err(error) if parser::is_stack_headroom_error(&error) => {
+            retry_parse_on_large_stack(&parse).unwrap_or(Err(error))
+        }
+        result => result,
+    }
+}
+
+/// A parser error in a thread-safe shape: `JsError` carries a rooted
+/// `Value`, which is `!Send`, but parse errors never have a thrown value.
+#[cfg(not(target_arch = "wasm32"))]
+struct RetryError {
+    kind: crux::ErrorKind,
+    message: String,
+    span: Option<crux::Span>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RetryError {
+    fn from_error(error: JsError) -> Self {
+        debug_assert!(error.value.is_none(), "parse errors carry no thrown value");
+        Self {
+            kind: error.kind,
+            message: error.message.clone(),
+            span: error.span,
+        }
+    }
+
+    fn into_error(self) -> JsError {
+        let mut error = JsError::new(self.kind, self.message);
+        error.span = self.span;
+        error
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn retry_parse_on_large_stack<T, F>(parse: &F) -> Option<Result<T, JsError>>
+where
+    T: Send,
+    F: Fn() -> Result<T, JsError> + Send + Sync,
+{
+    let joined = std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("slag-parse".to_owned())
+            .stack_size(PARSE_RETRY_STACK_SIZE)
+            .spawn_scoped(scope, || parse().map_err(RetryError::from_error))
+            .ok()?;
+        Some(handle.join())
+    });
+    match joined? {
+        Ok(Ok(value)) => Some(Ok(value)),
+        Ok(Err(error)) => Some(Err(error.into_error())),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn retry_parse_on_large_stack<T, F>(_parse: &F) -> Option<Result<T, JsError>>
+where
+    T: Send,
+    F: Fn() -> Result<T, JsError> + Send + Sync,
+{
+    None
+}
+
 /// Parses a Script (spec 16.1): a statement list with Annex B HTML comments
 /// enabled.
 pub fn parse_script(source: &str) -> Result<Program, JsError> {
-    parse_script_units(
-        &source.encode_utf16().collect::<Vec<u16>>(),
-        false,
-        None,
-        &[],
-        false,
-    )
+    let units: Vec<u16> = source.encode_utf16().collect();
+    parse_with_stack_retry(|| parse_script_units(&units, false, None, &[], false))
 }
 
 /// Parses a statement list under the **module goal**: `import.meta` is legal
@@ -38,6 +117,10 @@ pub fn parse_script(source: &str) -> Result<Program, JsError> {
 /// Module's item list is a different production; this is a Script's statement
 /// list read under a Module's early errors.
 pub fn parse_script_in_module(source: &str) -> Result<Program, JsError> {
+    parse_with_stack_retry(|| parse_script_in_module_inner(source))
+}
+
+fn parse_script_in_module_inner(source: &str) -> Result<Program, JsError> {
     let source = SourceText::from_utf8(source);
     let mut parser = Parser::new(&source, false, false);
     parser.in_module = true;
@@ -58,13 +141,8 @@ pub fn parse_script_in_module(source: &str) -> Result<Program, JsError> {
 /// JSX elements are desugared into `rlx.h(...)` calls. Spec parsing is
 /// untouched — without this entry point `<` stays a relational operator.
 pub fn parse_script_jsx(source: &str) -> Result<Program, JsError> {
-    parse_script_units(
-        &source.encode_utf16().collect::<Vec<u16>>(),
-        false,
-        None,
-        &[],
-        true,
-    )
+    let units: Vec<u16> = source.encode_utf16().collect();
+    parse_with_stack_retry(|| parse_script_units(&units, false, None, &[], true))
 }
 
 /// Like `parse_script`, for UTF-16 source text (the `eval` path, where the
@@ -74,7 +152,7 @@ pub fn parse_script_jsx(source: &str) -> Result<Program, JsError> {
 /// `'use strict';` prefix, which would otherwise push a leading hashbang off
 /// the first position.
 pub fn parse_script_utf16(units: &[u16]) -> Result<Program, JsError> {
-    parse_script_units(units, true, None, &[], false)
+    parse_with_stack_retry(|| parse_script_units(units, true, None, &[], false))
 }
 
 /// The eval-caller context that relaxes the Script early errors for a direct
@@ -104,7 +182,9 @@ pub fn parse_script_utf16_eval(
     eval: &EvalContext,
     caller_private_names: &[crux::AtomId],
 ) -> Result<Program, JsError> {
-    parse_script_units(units, true, Some(*eval), caller_private_names, false)
+    parse_with_stack_retry(|| {
+        parse_script_units(units, true, Some(*eval), caller_private_names, false)
+    })
 }
 
 fn parse_script_units(
@@ -157,6 +237,10 @@ fn parse_script_units(
 /// statement list. Modules are always strict, `await` is reserved, top-level
 /// `await` is allowed, and HTML comments are rejected.
 pub fn parse_module(source: &str) -> Result<Module, JsError> {
+    parse_with_stack_retry(|| parse_module_inner(source))
+}
+
+fn parse_module_inner(source: &str) -> Result<Module, JsError> {
     let source = SourceText::from_utf8(source);
     let mut parser = Parser::new(&source, false, false);
     parser.in_module = true;
@@ -196,6 +280,10 @@ pub fn parse_function(source: &str) -> Result<syntax::ast::Function, JsError> {
 /// in sloppy, non-async, non-generator context; the assembled source is still
 /// parsed afterwards, so context-dependent early errors are unaffected.
 pub fn parse_dynamic_parameters(source: &str) -> Result<(), JsError> {
+    parse_with_stack_retry(|| parse_dynamic_parameters_inner(source))
+}
+
+fn parse_dynamic_parameters_inner(source: &str) -> Result<(), JsError> {
     let text = format!("({source}\n)");
     let text = SourceText::from_utf8(&text);
     let mut parser = Parser::new(&text, true, false);
@@ -229,6 +317,14 @@ pub fn parse_function_in_module(
 }
 
 fn parse_function_goal(
+    source: &str,
+    is_async: bool,
+    in_module: bool,
+) -> Result<syntax::ast::Function, JsError> {
+    parse_with_stack_retry(|| parse_function_goal_inner(source, is_async, in_module))
+}
+
+fn parse_function_goal_inner(
     source: &str,
     is_async: bool,
     in_module: bool,
@@ -2303,6 +2399,39 @@ mod tests {
         // 200 levels used to overflow the native stack and abort the process.
         let source = format!("{}1{}", "(".repeat(200), ")".repeat(200));
         assert!(parse_script(&source).is_err());
+    }
+
+    #[test]
+    fn depth_26_parses_on_a_one_mib_stack() {
+        // An unminified React development bundle reaches parser depth 26; a
+        // debug build's unoptimized frames must not turn that into a
+        // SyntaxError when the caller only has the Windows default 1 MiB stack.
+        let depth = 26;
+        let source = format!("const v = {}1{};", "f(".repeat(depth), ")".repeat(depth));
+        let outcome = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                parse_module(&source)
+                    .map(|_| ())
+                    .map_err(|error| error.message.clone())
+            })
+            .expect("spawn the parser thread")
+            .join()
+            .expect("parser thread panicked");
+        assert!(
+            outcome.is_ok(),
+            "depth-{depth} module failed on a 1 MiB stack: {:?}",
+            outcome.err()
+        );
+    }
+
+    #[test]
+    fn exceeding_max_parse_depth_reports_the_depth_limit() {
+        let depth = parser::MAX_PARSE_DEPTH as usize + 4;
+        let source = format!("const v = {}1{};", "f(".repeat(depth), ")".repeat(depth));
+        let error = parse_module(&source).unwrap_err();
+        assert_eq!(error.kind, crux::ErrorKind::SyntaxError);
+        assert_eq!(error.message, "Source is nested too deeply");
     }
 
     #[test]
