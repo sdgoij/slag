@@ -1,7 +1,7 @@
 # The respec-promotion program: only promote a body to the optimizing tier where it pays
 
 - Date: 2026-12-28
-- Status: Proposed
+- Status: Proposed; phase 1 landed 2026-12-28 (box2d +5.2% mean, gbemu +4.8% mean, deltablue flat/noise; box2d evicted/deopted 4/2 -> 0/0). Phase 2 skipped (phase 1 eliminated box2d's deopts). Phase 3 (deferred opt-tier assemble) next.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `7f6a4c53` (`main`; code `2d1283c4`); baseline binary `/root/slag-re-rt29` and frame-pointer `/root/slag-re-rt29fp`.
 
@@ -116,13 +116,14 @@ gbemu 4808 / 5184 / 5184 (default loses -7.8%), box2d ~1940 / ~2090 / ~2050
 |---|-------|--------|---------|----------|-------------|
 | 0 | Baseline | row, switch matrix, profile deltas (this doc) | rt29 binary | — | recorded |
 | 1 | Respec cost gate | `respec_worth` only sets `force_opt` when the body is one the optimizing tier actually repays: a body-size bound (e.g. <= ~96 steps; deltablue's respec bodies are 6-70, box2d's are 152/170, gbemu's include 122/82) and the numeric-stencil shape gate where applicable. Keep splice recording/resolution in the register tier for the small bodies where it pays; no change to the tier gate itself. | box2d/gbemu rows; opt compile count; `evicted=`/`deopted=`; main `[JIT]` samples/iter | box2d +7-9%, gbemu +4-6%, deltablue preserved | after phase 1: box2d < +3% or gbemu < +2% or deltablue below phase-0 -> stop and record |
-| 2 | Deopt rebuild rule | an opt-promoted body that deopts rebuilds at the register tier (clear the respec-derived `force_opt`; gate-derived promotions keep today's behavior). | deopt count; opt rebuild ms; rows | box2d +1-3% | if phase 1 already eliminates box2d deopts, skip |
+| 2 | Deopt rebuild rule | an opt-promoted body that deopts rebuilds at the register tier (clear the respec-derived `force_opt`; gate-derived promotions keep today's behavior). | deopt count; opt rebuild ms; rows | box2d +1-3% | **skipped**: phase 1 eliminated box2d's deopts (2 -> 0); only gbemu's gate-opt site still deopts (unchanged, happens without respec too) |
 | 3 | Defer opt-tier assemble | split `opt_lower::compile` into `Lowered` + worker assemble (the register path's `Attempt::Lowered` pattern) so the opt-tier Cranelift assembly runs off the main thread; removes the ~103 ms sync box2d opt assemble (~4.5% wall), ~96 ms deltablue, ~155 ms gbemu first-call stalls. | main sync compile ms; opt codegen timings; rows | box2d +2-4%, deltablue +1-3%, gbemu +1-3% | if phase 1 leaves no opt-tier bodies on a row, skip that row |
 | 4 | (contingent) respec cost model | if gbemu's small respec sites still lose after 1-2, gate on warm call density x spliced callee size, validated with the `SLAG_INLINE_RECORD=0`/`SLAG_JIT_RESPEC_HITS` seams. | gbemu/deltablue rows | gbemu +2-4% | only if phases 1-2 leave gbemu short |
 
 ## 4. Slice briefs
 
-1. **Phase 1** (`crates/jit/src/lib.rs::respec_worth` ~775-793; check
+1. **Phase 1** (landed 2026-12-28, `perf.md` entry: `RESPEC_OPT_MAX_STEPS = 80` at `crates/jit/src/lib.rs`; box2d rt29 -> rt31 +5.1% median / +5.2% mean, 4/4 pairs, evicted/deopted 4/2 -> 0/0; gbemu +4.5% / +4.8%, 4/4 pairs; deltablue flat; corpus `mismatches=0`)
+   (`crates/jit/src/lib.rs::respec_worth` ~775-793; check
    `crates/jit/src/compiler.rs::would_splice` ~155-165 and the
    `force_opt`/`respec` fields on `CompiledBody`/`ScopeInfo` in
    `crates/runtime/src/ir/bytecode.rs` ~2372-2380): add the cost gate to the

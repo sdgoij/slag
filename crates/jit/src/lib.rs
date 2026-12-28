@@ -432,6 +432,18 @@ fn cache_capacity() -> usize {
     })
 }
 
+/// The body-size bound (in steps) for a respec-driven promotion to the
+/// optimizing tier. The splice rebuild only repays the optimizing tier's
+/// compile and code quality on small bodies: measured 2026-12-28 at HEAD
+/// `7f6a4c53`, deltablue's respec-promoted bodies are 6-70 steps (default wins
+/// +11% over `SLAG_INLINE=0` and +16% over `SLAG_OPT=0`), while box2d's are
+/// 152 and 170 steps and gbemu's include 122 and 82 steps (default loses
+/// 5-11%: the opt tier's synchronous compile and slower code are not repaid).
+/// 80 keeps every deltablue body eligible and excludes the large bodies. A
+/// body over the bound stays on the register tier; the recording and the
+/// splice resolver are unchanged.
+const RESPEC_OPT_MAX_STEPS: usize = 80;
+
 impl JitCache {
     /// A cache whose compile step uses `helpers` as the slow-path table.
     pub fn new(helpers: JitHelpers) -> Result<Self, String> {
@@ -555,8 +567,9 @@ impl JitCache {
         } else if let Some(entry) = self.entries.get_mut(&key)
             && entry.respec != body.respec.get()
         {
-            // The warm site would not splice: accept the code as it is, once, so
-            // the consult does not re-test the decision on every call.
+            // The warm site would not splice (or the body is over the respec
+            // cost bound): accept the code as it is, once, so the consult does
+            // not re-test the decision on every call.
             entry.respec = body.respec.get();
         }
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -772,7 +785,15 @@ impl JitCache {
     /// register-tier caller whose warm site is spliceable is still rebuilt into
     /// the optimizing tier: the shape gate only controls automatic first-tier
     /// admission, while the splice rebuild is a measured win (deltablue).
+    ///
+    /// The cost gate: a body larger than [`RESPEC_OPT_MAX_STEPS`] is not
+    /// promoted, because the optimizing tier's compile and code quality do not
+    /// repay on large bodies. Returning `false` here also lets `lookup_inner`
+    /// absorb the respec generation without evicting the register-tier entry.
     fn respec_worth(&self, body: &runtime::ir::CompiledBody) -> bool {
+        if body.steps.len() > RESPEC_OPT_MAX_STEPS {
+            return false;
+        }
         let step = body.respec_step.get();
         if step == u32::MAX {
             return false;
@@ -6311,6 +6332,148 @@ outer();";
             body.force_opt.get(),
             "the splice rebuild must force the optimizing tier"
         );
+    }
+
+    /// A hand-built register-shape body with a spliceable warm `CallFast` site
+    /// at step 3 and `ResetCompletion` padding to exactly `total_steps` steps
+    /// (the `Return` is the last step). The warm site's spec cell names
+    /// `callee`.
+    fn respec_body_with_steps(callee: Value, total_steps: usize) -> CompiledBody {
+        const CALL_STEP: usize = 3;
+        assert!(total_steps >= CALL_STEP + 2, "needs the call and a return");
+        let mut steps = vec![
+            Step::Push(Value::Undefined),
+            Step::Push(Value::Undefined),
+            Step::Push(Value::Number(1.0)),
+            Step::CallFast {
+                argc: 1,
+                direct_eval: false,
+                span: crux::Span::empty(0),
+            },
+        ];
+        while steps.len() + 1 < total_steps {
+            steps.push(Step::ResetCompletion);
+        }
+        steps.push(Step::Return);
+        let body = make_body(steps, 0);
+        let mut cells = vec![runtime::feedback::SpecCell::default(); body.steps.len()];
+        cells[CALL_STEP] = runtime::feedback::SpecCell {
+            callee,
+            hits: runtime::feedback::SPEC_REBUILD_HITS,
+            state: runtime::feedback::SpecState::Monomorphic,
+        };
+        *body.spec.borrow_mut() = Some(cells.into_boxed_slice());
+        body.respec_step.set(CALL_STEP as u32);
+        body
+    }
+
+    #[test]
+    fn respec_worth_accepts_a_body_at_the_step_bound() {
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let callee = agent
+            .run_script("function callee(f, x) { return f(x); } callee;")
+            .expect("runs");
+        let body = respec_body_with_steps(callee, RESPEC_OPT_MAX_STEPS);
+        assert_eq!(body.steps.len(), RESPEC_OPT_MAX_STEPS);
+        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        cache.engine = JitEngine::with_opt(true).expect("isa");
+        assert!(
+            cache.engine.prefers_register_tier(&body),
+            "the bounded body starts on the register tier"
+        );
+        let worth =
+            crux::function::with_agent(&mut agent as *mut runtime::Agent as *mut (), || {
+                cache.respec_worth(&body)
+            });
+        assert!(
+            worth,
+            "a body exactly at the bound is still eligible for promotion"
+        );
+        assert!(
+            body.force_opt.get(),
+            "the eligible body forces the optimizing tier"
+        );
+    }
+
+    #[test]
+    fn respec_worth_refuses_a_body_over_the_step_bound() {
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let callee = agent
+            .run_script("function callee(f, x) { return f(x); } callee;")
+            .expect("runs");
+        // 81 is the first step over the bound; 122/152/170 are the measured
+        // box2d/gbemu respec bodies.
+        for steps in [RESPEC_OPT_MAX_STEPS + 1, 122, 152, 170] {
+            let body = respec_body_with_steps(callee, steps);
+            assert_eq!(body.steps.len(), steps);
+            let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+            cache.engine = JitEngine::with_opt(true).expect("isa");
+            assert!(
+                cache.engine.prefers_register_tier(&body),
+                "the {steps}-step body starts on the register tier"
+            );
+            let worth =
+                crux::function::with_agent(&mut agent as *mut runtime::Agent as *mut (), || {
+                    cache.respec_worth(&body)
+                });
+            assert!(!worth, "a {steps}-step body must not be promoted by respec");
+            assert!(
+                !body.force_opt.get(),
+                "a refused {steps}-step body must not force the optimizing tier"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_lookup_does_not_evict_a_respec_refused_large_body() {
+        // A body refused by the respec cost gate must keep its register-tier
+        // entry: no eviction, no second compile, and no repeated decision.
+        let mut agent = runtime::Agent::new();
+        agent.initialize_host_defined_realm().expect("realm");
+        let callee = agent
+            .run_script("function callee(f, x) { return f(x); } callee;")
+            .expect("runs");
+        let body = std::rc::Rc::new(respec_body_with_steps(callee, RESPEC_OPT_MAX_STEPS + 1));
+        let mut cache = JitCache::new(runtime_helpers()).expect("isa");
+        cache.engine = JitEngine::with_opt(true).expect("isa");
+        assert!(cache.engine.prefers_register_tier(&body));
+        // Compile the register-tier body at respec generation 0.
+        let first = cache.lookup_inner(&body, false, false);
+        assert!(!first.is_null(), "the register-tier body compiles");
+        assert_eq!(cache.compiled_count(), 1);
+        assert!(!body.force_opt.get());
+        // Arm the warm site: generation 1. The cost gate refuses the rebuild,
+        // and lookup_inner must absorb the generation instead of evicting.
+        body.respec.set(1);
+        let second =
+            crux::function::with_agent(&mut agent as *mut runtime::Agent as *mut (), || {
+                cache.lookup_inner(&body, false, false)
+            });
+        assert_eq!(second, first, "a refused respec keeps the compiled entry");
+        assert!(
+            !body.force_opt.get(),
+            "the cost gate must not force the optimizing tier"
+        );
+        assert_eq!(
+            body.jit_evictions.get(),
+            0,
+            "a refused respec must not evict"
+        );
+        assert_eq!(
+            cache.compiled_count(),
+            1,
+            "a refused respec must not recompile"
+        );
+        assert!(cache.retired.is_empty(), "no code is retired for a refusal");
+        // The generation was absorbed, so repeated consults stay stable too.
+        let third =
+            crux::function::with_agent(&mut agent as *mut runtime::Agent as *mut (), || {
+                cache.lookup_inner(&body, false, false)
+            });
+        assert_eq!(third, first, "the refusal is decided once");
+        assert_eq!(body.jit_evictions.get(), 0);
     }
 
     #[test]
