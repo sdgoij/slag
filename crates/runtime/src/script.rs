@@ -38,10 +38,10 @@ pub struct ScriptRecord {
     /// for a script compiled without a name, which is what such a script offers
     /// the host.
     pub name: Option<JsString>,
-    /// Whether the source was parsed with the JSX extension (`<a/>`
-    /// desugars to `rlx.h("a", …)` calls). Part of the compiled-body cache
-    /// key: the same text parses to a different program under the two goals.
-    pub jsx: bool,
+    /// The JSX configuration the source was parsed with, if any (`<a/>`
+    /// lowers according to this config). Part of the compiled-body cache key:
+    /// the same text parses to a different program under different goals.
+    pub jsx: Option<parser::JsxConfig>,
 }
 
 impl Trace for ScriptRecord {
@@ -66,7 +66,7 @@ pub(crate) fn named_script_record(
         code,
         source: JsString::from_utf8(""),
         name: Some(name),
-        jsx: false,
+        jsx: None,
     }))
 }
 
@@ -84,26 +84,38 @@ pub fn parse_script(
         code,
         source: JsString::from_utf8(source),
         name,
-        jsx: false,
+        jsx: None,
     }))
 }
 
-/// Like [`parse_script`], with the JSX extension enabled: JSX elements are
-/// desugared to `rlx.h(...)` calls at parse time.
-pub fn parse_script_jsx(
+/// Like [`parse_script`], with the JSX extension enabled and the given
+/// lowering configuration.
+pub fn parse_script_with_jsx(
     source: &str,
     realm: Handle<Realm>,
     name: Option<JsString>,
+    config: &parser::JsxConfig,
 ) -> Result<Handle<ScriptRecord>, JsError> {
     crate::expr::bump_template_parse_generation();
-    let code = parser::parse_script_jsx(source)?;
+    let code = parser::parse_script_with_jsx(source, config)?;
     Ok(Handle::new(ScriptRecord {
         realm,
         code,
         source: JsString::from_utf8(source),
         name,
-        jsx: true,
+        jsx: Some(config.clone()),
     }))
+}
+
+/// Like [`parse_script`], with the JSX extension enabled using the legacy
+/// `rlx.h` configuration.
+pub fn parse_script_jsx(
+    source: &str,
+    realm: Handle<Realm>,
+    name: Option<JsString>,
+) -> Result<Handle<ScriptRecord>, JsError> {
+    let config = parser::JsxConfig::rlx();
+    parse_script_with_jsx(source, realm, name, &config)
 }
 
 /// ScriptEvaluation (spec 16.1.6): establish a script execution context,
@@ -145,7 +157,7 @@ pub fn script_evaluation(
             &script.code,
             strict,
             true,
-            script.jsx,
+            script.jsx.as_ref(),
             Some(&script.source),
         )
     })();
@@ -1034,7 +1046,7 @@ pub fn perform_eval(
     let previous = agent.set_current_script(Some(crate::function::source_identity(source)));
     let result = (|| -> Result<Value, JsError> {
         eval_declaration_instantiation(agent, &program, &variable_env, &lexical_env, strict_eval)?;
-        crate::eval::eval_program(agent, &program, strict_eval, false, false, Some(source))
+        crate::eval::eval_program(agent, &program, strict_eval, false, None, Some(source))
     })();
     agent.set_current_script(previous);
     agent.roots.execution_context_stack.pop();

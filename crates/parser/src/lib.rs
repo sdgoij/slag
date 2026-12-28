@@ -16,6 +16,7 @@ mod token_stream;
 use crux::JsError;
 use syntax::{Module, Program, SourceText};
 
+pub use jsx::{JsxConfig, JsxConfigError, JsxFragment, JsxPath, JsxTransform};
 pub use parser::Parser;
 
 /// The stack the retry parse runs on. Debug parser frames are large (a React
@@ -106,7 +107,7 @@ where
 /// enabled.
 pub fn parse_script(source: &str) -> Result<Program, JsError> {
     let units: Vec<u16> = source.encode_utf16().collect();
-    parse_with_stack_retry(|| parse_script_units(&units, false, None, &[], false))
+    parse_with_stack_retry(|| parse_script_units(&units, false, None, &[], None))
 }
 
 /// Parses a statement list under the **module goal**: `import.meta` is legal
@@ -141,8 +142,15 @@ fn parse_script_in_module_inner(source: &str) -> Result<Program, JsError> {
 /// JSX elements are desugared into `rlx.h(...)` calls. Spec parsing is
 /// untouched — without this entry point `<` stays a relational operator.
 pub fn parse_script_jsx(source: &str) -> Result<Program, JsError> {
+    let config = JsxConfig::rlx();
+    parse_script_with_jsx(source, &config)
+}
+
+/// Parses a Script with the JSX extension enabled and the given lowering
+/// configuration (for example a classic `React.createElement` factory).
+pub fn parse_script_with_jsx(source: &str, config: &JsxConfig) -> Result<Program, JsError> {
     let units: Vec<u16> = source.encode_utf16().collect();
-    parse_with_stack_retry(|| parse_script_units(&units, false, None, &[], true))
+    parse_with_stack_retry(|| parse_script_units(&units, false, None, &[], Some(config)))
 }
 
 /// Like `parse_script`, for UTF-16 source text (the `eval` path, where the
@@ -152,7 +160,7 @@ pub fn parse_script_jsx(source: &str) -> Result<Program, JsError> {
 /// `'use strict';` prefix, which would otherwise push a leading hashbang off
 /// the first position.
 pub fn parse_script_utf16(units: &[u16]) -> Result<Program, JsError> {
-    parse_with_stack_retry(|| parse_script_units(units, true, None, &[], false))
+    parse_with_stack_retry(|| parse_script_units(units, true, None, &[], None))
 }
 
 /// The eval-caller context that relaxes the Script early errors for a direct
@@ -183,7 +191,7 @@ pub fn parse_script_utf16_eval(
     caller_private_names: &[crux::AtomId],
 ) -> Result<Program, JsError> {
     parse_with_stack_retry(|| {
-        parse_script_units(units, true, Some(*eval), caller_private_names, false)
+        parse_script_units(units, true, Some(*eval), caller_private_names, None)
     })
 }
 
@@ -192,11 +200,11 @@ fn parse_script_units(
     allow_hashbang_after_directives: bool,
     eval: Option<EvalContext>,
     caller_private_names: &[crux::AtomId],
-    jsx: bool,
+    jsx: Option<&JsxConfig>,
 ) -> Result<Program, JsError> {
     let source = SourceText::from_utf16(units.to_vec());
     let mut parser = Parser::new(&source, true, allow_hashbang_after_directives);
-    parser.jsx = jsx;
+    parser.jsx = jsx.cloned();
     if let Some(eval) = eval {
         // The eval goal inherits the caller's function/method context: the
         // Script early errors for `new.target`/`super` are relaxed, and a
@@ -237,15 +245,23 @@ fn parse_script_units(
 /// statement list. Modules are always strict, `await` is reserved, top-level
 /// `await` is allowed, and HTML comments are rejected.
 pub fn parse_module(source: &str) -> Result<Module, JsError> {
-    parse_with_stack_retry(|| parse_module_inner(source))
+    parse_with_stack_retry(|| parse_module_inner(source, None))
 }
 
-fn parse_module_inner(source: &str) -> Result<Module, JsError> {
+/// Parses a Module with the JSX extension enabled and the given lowering
+/// configuration. Imports and exports are unchanged; JSX elements only
+/// desugar in statement positions.
+pub fn parse_module_with_jsx(source: &str, config: &JsxConfig) -> Result<Module, JsError> {
+    parse_with_stack_retry(|| parse_module_inner(source, Some(config)))
+}
+
+fn parse_module_inner(source: &str, jsx: Option<&JsxConfig>) -> Result<Module, JsError> {
     let source = SourceText::from_utf8(source);
     let mut parser = Parser::new(&source, false, false);
     parser.in_module = true;
     parser.strict = true;
     parser.top_level_await = true;
+    parser.jsx = jsx.cloned();
     let body = module::parse_module_items(&mut parser)?;
     // The module must be fully consumed.
     let tok = parser.peek()?.clone();

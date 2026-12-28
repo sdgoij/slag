@@ -25,7 +25,9 @@ use crux::error::{ErrorKind, JsError};
 use crux::handle::Handle;
 use crux::value::Value;
 use runtime::api::ModuleStatus;
-use runtime::{Context, HostHooks, JsModule, JsObject, JsString, JsValue, ModuleSourceKind};
+use runtime::{
+    Context, HostHooks, JsModule, JsObject, JsString, JsValue, JsxConfig, ModuleSourceKind,
+};
 
 type Attribute = (syntax::ast::AttributeKey, Arc<[u16]>);
 
@@ -39,6 +41,7 @@ pub fn is_module_path(path: &Path) -> bool {
 /// draining jobs while a top-level await is pending (the test262 async
 /// protocol); without it a pending await is reported immediately.
 pub fn run(context: &mut Context, entry: &Path, source: &str, drain: bool) -> Result<(), JsError> {
+    let jsx = context.jsx_config().cloned();
     let aliases = Rc::new(RefCell::new(HashMap::new()));
     context.set_host_hooks(Box::new(FileModuleHooks {
         aliases: aliases.clone(),
@@ -53,16 +56,17 @@ pub fn run(context: &mut Context, entry: &Path, source: &str, drain: bool) -> Re
         true,
         &mut visited,
         &mut alias_map,
+        jsx.as_ref(),
     );
     if let Some(dir) = Path::new(&entry_key).parent() {
-        register_fixture_siblings(context, dir, &mut visited, &mut alias_map);
+        register_fixture_siblings(context, dir, &mut visited, &mut alias_map, jsx.as_ref());
     }
     drop(alias_map);
     let module = context.compile_module(&entry_key, Some(&entry_key), source)?;
     // A self-import carrying `type: "text"|"bytes"` wants a synthetic module of
     // this file's bytes, not the running JavaScript record; aliasing the entry
     // would answer the cache first and ignore the attribute.
-    if !entry_self_is_synthetic(&entry_key, source, &aliases.borrow()) {
+    if !entry_self_is_synthetic(&entry_key, source, &aliases.borrow(), jsx.as_ref()) {
         // A self-import must find this record, not a second parse of the file.
         context.register_module(&entry_key, &module)?;
     }
@@ -108,6 +112,7 @@ pub fn run(context: &mut Context, entry: &Path, source: &str, drain: bool) -> Re
 /// filesystem. The script's name is the entry key, which is the referrer a
 /// relative dynamic import resolves against.
 pub fn run_script(context: &mut Context, entry: &Path, source: &str) -> Result<(), JsError> {
+    let jsx = context.jsx_config().cloned();
     let aliases = Rc::new(RefCell::new(HashMap::new()));
     context.set_host_hooks(Box::new(FileModuleHooks {
         aliases: aliases.clone(),
@@ -115,7 +120,14 @@ pub fn run_script(context: &mut Context, entry: &Path, source: &str) -> Result<(
     let entry_key = resolve_key(entry);
     let mut visited = HashSet::new();
     let mut alias_map = aliases.borrow_mut();
-    register_dynamic_targets(context, &entry_key, source, &mut visited, &mut alias_map);
+    register_dynamic_targets(
+        context,
+        &entry_key,
+        source,
+        &mut visited,
+        &mut alias_map,
+        jsx.as_ref(),
+    );
     drop(alias_map);
     let script = context.compile_script_named(source, Some(&entry_key))?;
     context.run_compiled_script(&script)?;
@@ -214,11 +226,12 @@ fn register_bytes(
     recurse: bool,
     visited: &mut HashSet<String>,
     aliases: &mut HashMap<String, String>,
+    jsx: Option<&JsxConfig>,
 ) {
     if !visited.insert(key.to_string()) {
         return;
     }
-    context.add_module_source(key, bytes, ModuleSourceKind::Js);
+    add_module_source(context, key, bytes, ModuleSourceKind::Js, jsx);
     if !recurse {
         return;
     }
@@ -228,7 +241,11 @@ fn register_bytes(
     // A dependency that does not parse is registered anyway: its parse error
     // surfaces when the importing module resolves it (test262 resolution-phase
     // negative fixtures depend on that).
-    let Ok(module) = parser::parse_module(text) else {
+    let parsed = match jsx {
+        Some(config) => parser::parse_module_with_jsx(text, config),
+        None => parser::parse_module(text),
+    };
+    let Ok(module) = parsed else {
         return;
     };
     for item in &module.body {
@@ -241,6 +258,7 @@ fn register_bytes(
                     &import.attributes,
                     visited,
                     aliases,
+                    jsx,
                 );
             }
             syntax::ast::ModuleItem::Export(syntax::ast::ExportDecl::From {
@@ -255,6 +273,7 @@ fn register_bytes(
                     attributes,
                     visited,
                     aliases,
+                    jsx,
                 );
             }
             _ => {}
@@ -262,7 +281,20 @@ fn register_bytes(
     }
     let (dynamic, _) = scan_dynamic_imports(text);
     for specifier in dynamic {
-        register_dynamic_request(context, key, &specifier, visited, aliases);
+        register_dynamic_request(context, key, &specifier, visited, aliases, jsx);
+    }
+}
+
+fn add_module_source(
+    context: &mut Context,
+    key: &str,
+    bytes: &[u8],
+    kind: ModuleSourceKind,
+    jsx: Option<&JsxConfig>,
+) {
+    match jsx {
+        Some(config) => context.add_module_source_with_jsx(key, bytes, kind, config),
+        None => context.add_module_source(key, bytes, kind),
     }
 }
 
@@ -272,13 +304,14 @@ fn register_dynamic_targets(
     source: &str,
     visited: &mut HashSet<String>,
     aliases: &mut HashMap<String, String>,
+    jsx: Option<&JsxConfig>,
 ) {
     let (dynamic, _) = scan_dynamic_imports(source);
     for specifier in dynamic {
-        register_dynamic_request(context, referrer, &specifier, visited, aliases);
+        register_dynamic_request(context, referrer, &specifier, visited, aliases, jsx);
     }
     if let Some(dir) = Path::new(referrer).parent() {
-        register_fixture_siblings(context, dir, visited, aliases);
+        register_fixture_siblings(context, dir, visited, aliases, jsx);
     }
 }
 
@@ -289,6 +322,7 @@ fn register_request(
     attributes: &[Attribute],
     visited: &mut HashSet<String>,
     aliases: &mut HashMap<String, String>,
+    jsx: Option<&JsxConfig>,
 ) {
     let referrer = Some(JsString::from_utf8(referrer));
     let Some(path) = resolve_path(specifier, referrer.as_ref(), aliases) else {
@@ -301,7 +335,7 @@ fn register_request(
     };
     let key = resolve_key(&path);
     let recurse = should_recurse(&path, attributes);
-    register_bytes(context, &key, &bytes, recurse, visited, aliases);
+    register_bytes(context, &key, &bytes, recurse, visited, aliases, jsx);
 }
 
 fn register_dynamic_request(
@@ -310,6 +344,7 @@ fn register_dynamic_request(
     specifier: &str,
     visited: &mut HashSet<String>,
     aliases: &mut HashMap<String, String>,
+    jsx: Option<&JsxConfig>,
 ) {
     let referrer = Some(JsString::from_utf8(referrer));
     let Some(path) = resolve_path(specifier, referrer.as_ref(), aliases) else {
@@ -320,8 +355,8 @@ fn register_dynamic_request(
     };
     let key = resolve_key(&path);
     let recurse = should_recurse(&path, &[]);
-    register_bytes(context, &key, &bytes, recurse, visited, aliases);
-    register_alias(context, specifier, &key, &bytes, aliases);
+    register_bytes(context, &key, &bytes, recurse, visited, aliases, jsx);
+    register_alias(context, specifier, &key, &bytes, aliases, jsx);
 }
 
 /// A dynamic import inside a promise reaction has no referrer name, so the
@@ -334,11 +369,12 @@ fn register_alias(
     key: &str,
     bytes: &[u8],
     aliases: &mut HashMap<String, String>,
+    jsx: Option<&JsxConfig>,
 ) {
     if aliases.contains_key(raw) {
         return;
     }
-    context.add_module_source(raw, bytes, ModuleSourceKind::Js);
+    add_module_source(context, raw, bytes, ModuleSourceKind::Js, jsx);
     aliases.insert(raw.to_string(), key.to_string());
 }
 
@@ -348,8 +384,13 @@ fn entry_self_is_synthetic(
     entry_key: &str,
     source: &str,
     aliases: &HashMap<String, String>,
+    jsx: Option<&JsxConfig>,
 ) -> bool {
-    let Ok(module) = parser::parse_module(source) else {
+    let parsed = match jsx {
+        Some(config) => parser::parse_module_with_jsx(source, config),
+        None => parser::parse_module(source),
+    };
+    let Ok(module) = parsed else {
         return false;
     };
     let referrer = Some(JsString::from_utf8(entry_key));
@@ -411,6 +452,7 @@ fn register_fixture_siblings(
     dir: &Path,
     visited: &mut HashSet<String>,
     aliases: &mut HashMap<String, String>,
+    jsx: Option<&JsxConfig>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -429,8 +471,8 @@ fn register_fixture_siblings(
         };
         let recurse = should_recurse(&path, &[]);
         let key = resolve_key(&path);
-        register_bytes(context, &key, &bytes, recurse, visited, aliases);
-        register_alias(context, &format!("./{name}"), &key, &bytes, aliases);
+        register_bytes(context, &key, &bytes, recurse, visited, aliases, jsx);
+        register_alias(context, &format!("./{name}"), &key, &bytes, aliases, jsx);
     }
 }
 

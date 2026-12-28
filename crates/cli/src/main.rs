@@ -29,6 +29,7 @@ use std::time::Instant;
 
 use crux::error::JsError;
 use runtime::embed::{Context, JsValue};
+use runtime::{JsxConfig, JsxPath};
 
 mod module_loader;
 
@@ -58,6 +59,13 @@ struct Options {
     nursery_stress: bool,
     nursery_threshold: Option<usize>,
     jsx: bool,
+    /// `--jsx-factory <path>`: classic JSX factory path (e.g.
+    /// `React.createElement`); without `--jsx-fragment` fragments are
+    /// unsupported. Setting it enables JSX.
+    jsx_factory: Option<String>,
+    /// `--jsx-fragment <path>`: classic JSX fragment path (e.g.
+    /// `React.Fragment`); requires `--jsx-factory`.
+    jsx_fragment: Option<String>,
     /// `--module`: run the file as an ES module. A `.mjs` file selects this
     /// without the flag.
     module: bool,
@@ -124,6 +132,23 @@ fn parse(args: &[String]) -> Command {
             "--dump-ast" => options.dump_ast = true,
             "--dump-tokens" => options.dump_tokens = true,
             "--jsx" => options.jsx = true,
+            "--jsx-factory" => {
+                index += 1;
+                let Some(factory) = args.get(index) else {
+                    eprintln!("slag: --jsx-factory needs a path");
+                    return Command::Help;
+                };
+                options.jsx = true;
+                options.jsx_factory = Some(factory.clone());
+            }
+            "--jsx-fragment" => {
+                index += 1;
+                let Some(fragment) = args.get(index) else {
+                    eprintln!("slag: --jsx-fragment needs a path");
+                    return Command::Help;
+                };
+                options.jsx_fragment = Some(fragment.clone());
+            }
             "--module" | "-m" => options.module = true,
             "--test262-object" => options.test262_object = true,
             "--test262-agent" => options.test262_agent = true,
@@ -186,6 +211,22 @@ fn parse(args: &[String]) -> Command {
             _ => positional.push(arg.clone()),
         }
         index += 1;
+    }
+    if options.jsx_fragment.is_some() && options.jsx_factory.is_none() {
+        eprintln!("slag: --jsx-fragment requires --jsx-factory");
+        return Command::Help;
+    }
+    if let Some(factory) = &options.jsx_factory {
+        if let Err(error) = JsxPath::parse(factory) {
+            eprintln!("slag: --jsx-factory: {error}");
+            return Command::Help;
+        }
+        if let Some(fragment) = &options.jsx_fragment
+            && let Err(error) = JsxPath::parse(fragment)
+        {
+            eprintln!("slag: --jsx-fragment: {error}");
+            return Command::Help;
+        }
     }
     let mut positional = positional.into_iter();
     match positional.next() {
@@ -252,7 +293,15 @@ fn run(command: Command) -> Result<(), u8> {
             eprintln!("  --version, -V");
             eprintln!("  --help, -h");
             eprintln!("  --dump-ast, --dump-tokens");
-            eprintln!("  --jsx                     parse the file/input with the JSX extension");
+            eprintln!(
+                "  --jsx                     parse the file/input with the JSX extension (rlx.h lowering)"
+            );
+            eprintln!(
+                "  --jsx-factory PATH        classic JSX factory path (e.g. React.createElement)"
+            );
+            eprintln!(
+                "  --jsx-fragment PATH       classic JSX fragment path (e.g. React.Fragment)"
+            );
             eprintln!("  --module, -m              run the file as an ES module (.mjs implies it)");
             eprintln!("  --test262-object          install test262's $262 host object");
             eprintln!("  --test262-agent           install $262.agent (worker threads)");
@@ -447,10 +496,13 @@ fn build_context(file: &str, args: &[String], options: &Options) -> Result<Conte
         context.install_fs_in(root.as_deref()).map_err(report)?;
     }
     // JSX desugars to `rlx.h(...)` calls, so the declarative layer is part
-    // of the `--jsx` goal.
-    if options.jsx {
+    // of the legacy `--jsx` goal; a custom factory is an ordinary JS binding
+    // the script must provide itself.
+    let jsx = jsx_config(options);
+    if jsx.as_ref() == Some(&JsxConfig::rlx()) {
         context.install_rlx().map_err(report)?;
     }
+    context.set_jsx_config(jsx);
     // A raylib-enabled build always exposes the `rl` global; the feature is
     // the gate, and installing the module opens no window until the script
     // itself calls `rl.initWindow`. Only embedded assets load unless the host
@@ -493,23 +545,24 @@ fn build_context(file: &str, args: &[String], options: &Options) -> Result<Conte
 }
 
 fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) -> Result<(), u8> {
-    if options.module || module_loader::is_module_path(std::path::Path::new(file)) {
+    let config = jsx_config(options);
+    if is_module_entry(file, options) {
         return run_module_file(file, args, options, source);
     }
     if options.dump_tokens {
         dump_tokens(source)?;
     }
     if options.dump_ast {
-        dump_ast(source)?;
+        dump_ast(source, config.as_ref())?;
     }
     if options.print_bytecode {
-        dump_bytecode(source)?;
+        dump_bytecode(source, config.as_ref())?;
     }
     let mut context = build_context(file, args, options)?;
-    let result = if !options.jsx && module_loader::uses_dynamic_import(source) {
+    let result = if config.is_none() && module_loader::uses_dynamic_import(source) {
         module_loader::run_script(&mut context, std::path::Path::new(file), source)
-    } else if options.jsx {
-        context.eval_jsx(source).map(|_| ())
+    } else if let Some(config) = &config {
+        context.eval_with_jsx(source, config).map(|_| ())
     } else {
         context.eval(source).map(|_| ())
     };
@@ -528,6 +581,38 @@ fn run_file_inner(file: &str, args: &[String], options: &Options, source: &str) 
             Err(1)
         }
     }
+}
+
+/// The active JSX configuration the CLI options select: `--jsx` alone is the
+/// legacy `rlx.h` config, `--jsx-factory` is classic lowering (fragments
+/// unsupported unless `--jsx-fragment` names one).
+fn jsx_config(options: &Options) -> Option<JsxConfig> {
+    if !options.jsx {
+        return None;
+    }
+    match &options.jsx_factory {
+        Some(factory) => Some(
+            match &options.jsx_fragment {
+                Some(fragment) => JsxConfig::classic(factory, fragment),
+                None => JsxConfig::classic_without_fragments(factory),
+            }
+            .expect("the JSX configuration is validated when options are parsed"),
+        ),
+        None => Some(JsxConfig::rlx()),
+    }
+}
+
+/// Whether `file` runs as a module: `--module`, a `.mjs` extension, or a
+/// `.jsx` extension when JSX is enabled.
+fn is_module_entry(file: &str, options: &Options) -> bool {
+    let path = std::path::Path::new(file);
+    if options.module || module_loader::is_module_path(path) {
+        return true;
+    }
+    options.jsx
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsx"))
 }
 
 /// Compile and evaluate a module graph rooted at `file`.
@@ -589,8 +674,12 @@ fn dump_tokens(source: &str) -> Result<(), u8> {
 }
 
 /// Parse `source` and print the AST.
-fn dump_ast(source: &str) -> Result<(), u8> {
-    match parser::parse_script(source) {
+fn dump_ast(source: &str, jsx: Option<&JsxConfig>) -> Result<(), u8> {
+    let parsed = match jsx {
+        Some(config) => parser::parse_script_with_jsx(source, config),
+        None => parser::parse_script(source),
+    };
+    match parsed {
         Ok(program) => {
             println!("{program:#?}");
             Ok(())
@@ -604,8 +693,12 @@ fn dump_ast(source: &str) -> Result<(), u8> {
 
 /// Parse `source` as a fast script, compile it, and print the bytecode
 /// (`--print-bytecode`; the `.notes/bytecode-plan.md` Cut 5 debugging tool).
-fn dump_bytecode(source: &str) -> Result<(), u8> {
-    match parser::parse_script(source) {
+fn dump_bytecode(source: &str, jsx: Option<&JsxConfig>) -> Result<(), u8> {
+    let parsed = match jsx {
+        Some(config) => parser::parse_script_with_jsx(source, config),
+        None => parser::parse_script(source),
+    };
+    match parsed {
         Ok(program) => {
             let strict =
                 runtime::script::script_is_strict(&crux::JsString::from_utf8(source), &program);
@@ -661,10 +754,9 @@ fn repl(options: &Options) -> Result<(), u8> {
             continue;
         }
         let source = std::mem::take(&mut buffer);
-        let result = if options.jsx {
-            context.eval_jsx(&source)
-        } else {
-            context.eval(&source)
+        let result = match jsx_config(options) {
+            Some(config) => context.eval_with_jsx(&source, &config),
+            None => context.eval(&source),
         };
         match result {
             Ok(value) => {
@@ -1650,6 +1742,123 @@ mod tests {
     }
 
     #[test]
+    fn jsx_factory_flags_are_recognized_and_validated() {
+        let options = Options {
+            jsx: true,
+            jsx_factory: Some("React.createElement".into()),
+            ..Options::default()
+        };
+        assert_eq!(
+            parse(&[
+                "--jsx-factory".into(),
+                "React.createElement".into(),
+                "file.jsx".into(),
+            ]),
+            Command::Run {
+                file: "file.jsx".into(),
+                args: vec![],
+                options,
+            }
+        );
+        let options = Options {
+            jsx: true,
+            jsx_factory: Some("React.createElement".into()),
+            jsx_fragment: Some("React.Fragment".into()),
+            ..Options::default()
+        };
+        assert_eq!(
+            parse(&[
+                "--jsx-factory".into(),
+                "React.createElement".into(),
+                "--jsx-fragment".into(),
+                "React.Fragment".into(),
+            ]),
+            Command::Repl(options)
+        );
+        assert_eq!(
+            parse(&["--jsx-fragment".into(), "React.Fragment".into()]),
+            Command::Help
+        );
+        assert_eq!(
+            parse(&["--jsx-factory".into(), "React..createElement".into()]),
+            Command::Help
+        );
+        assert_eq!(parse(&["--jsx-factory".into()]), Command::Help);
+        assert_eq!(parse(&["--jsx-fragment".into()]), Command::Help);
+    }
+
+    #[test]
+    fn runs_a_script_and_a_jsx_module_with_a_custom_factory() {
+        let script =
+            std::env::temp_dir().join(format!("slag_cli_jsx_factory_{}.js", std::process::id()));
+        std::fs::write(
+            &script,
+            "globalThis.React = { \
+               createElement: function (tag, props) { \
+                 var children = Array.prototype.slice.call(arguments, 2); \
+                 return { tag: tag, props: props || {}, children: children }; \
+               }, \
+               Fragment: 'React.Fragment', \
+             }; \
+             const v = <div id=\"x\"><span/></div>; \
+             if (v.tag !== 'div' || v.props.id !== 'x' || v.children[0].tag !== 'span') \
+               throw new Error('bad jsx');",
+        )
+        .unwrap();
+        let options = Options {
+            jsx: true,
+            jsx_factory: Some("React.createElement".into()),
+            jsx_fragment: Some("React.Fragment".into()),
+            ..Options::default()
+        };
+        let script_result = run_file(script.to_str().unwrap(), &[], &options);
+        std::fs::remove_file(&script).ok();
+        assert_eq!(script_result, Ok(()));
+
+        let dir = std::env::temp_dir().join(format!("slag_cli_jsx_module_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.jsx");
+        std::fs::write(
+            &entry,
+            "globalThis.React = { \
+               createElement: function (tag, props) { \
+                 var children = Array.prototype.slice.call(arguments, 2); \
+                 return { tag: tag, props: props || {}, children: children }; \
+               }, \
+               Fragment: 'React.Fragment', \
+             }; \
+             const tree = <section><span/></section>; \
+             if (tree.tag !== 'section' || tree.children[0].tag !== 'span') \
+               throw new Error('bad jsx module');",
+        )
+        .unwrap();
+        let module_result = run_file(entry.to_str().unwrap(), &[], &options);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(module_result, Ok(()));
+    }
+
+    #[test]
+    fn jsx_alone_still_installs_and_uses_rlx() {
+        let path = std::env::temp_dir().join(format!("slag_cli_jsx_rlx_{}.js", std::process::id()));
+        std::fs::write(
+            &path,
+            "const ops = rlx.render(<label>hi</label>); \
+             if (ops[0].text !== 'hi') throw new Error('bad rlx');",
+        )
+        .unwrap();
+        let result = run_file(
+            path.to_str().unwrap(),
+            &[],
+            &Options {
+                jsx: true,
+                ..Options::default()
+            },
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
     fn unknown_flags_report_help() {
         assert_eq!(parse(&["--bogus".into()]), Command::Help);
     }
@@ -1857,7 +2066,7 @@ mod tests {
     #[test]
     fn dumps_tokens_and_ast() {
         assert_eq!(dump_tokens("let x = 1;"), Ok(()));
-        assert_eq!(dump_ast("let x = 1;"), Ok(()));
+        assert_eq!(dump_ast("let x = 1;", None), Ok(()));
     }
 
     #[test]

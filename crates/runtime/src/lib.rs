@@ -62,6 +62,7 @@ pub use crux::{BigInt, SourceLocation};
 pub use embed::{Context, HostCallbacks, JsModule, JsObject, JsValue, ModuleSourceKind};
 pub use env::{EnvRecord, EnvRef};
 pub use host::HostHooks;
+pub use parser::{JsxConfig, JsxConfigError, JsxFragment, JsxPath, JsxTransform};
 pub use realm::{Intrinsics, Realm};
 pub use script::ScriptRecord;
 

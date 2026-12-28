@@ -408,7 +408,7 @@ pub(crate) fn can_start_expression(kind: TokenKind) -> bool {
 /// starts a JSX element there (used after `yield`/`return`/`throw`, where
 /// the decision is made before falling into the expression parser).
 pub(crate) fn can_start_expression_for(parser: &Parser, kind: TokenKind) -> bool {
-    (parser.jsx && kind == TokenKind::LessThan) || can_start_expression(kind)
+    (parser.jsx.is_some() && kind == TokenKind::LessThan) || can_start_expression(kind)
 }
 
 /// `ConditionalExpression` (spec 13.14).
@@ -1240,7 +1240,7 @@ fn is_legacy_octal_literal(raw: Vec<u16>) -> bool {
 
 /// `PrimaryExpression` (spec 13.2).
 fn parse_primary(parser: &mut Parser, allow_in: bool) -> Result<Expr, JsError> {
-    if parser.jsx && parser.at_punct(TokenKind::LessThan)? {
+    if parser.jsx.is_some() && parser.at_punct(TokenKind::LessThan)? {
         return crate::jsx::parse_element(parser);
     }
     let tok = parser.peek()?.clone();

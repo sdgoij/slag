@@ -1,9 +1,9 @@
 //! JSX element parsing, gated behind `Parser.jsx` (default off, so spec
 //! parsing is untouched).
 //!
-//! Each element desugars at parse time into an `rlx.h(type, props,
-//! ...children)` call expression, so the existing expression/bytecode
-//! pipeline needs no new IR.
+//! Each element desugars at parse time into a call to the configured classic
+//! factory (`rlx.h` by default, or e.g. `React.createElement`), so the existing
+//! expression/bytecode pipeline needs no new IR.
 //!
 //! Supported today:
 //!   - element names: single identifiers (`<div>`), dashed/namespaced names
@@ -14,7 +14,8 @@
 //!   - attributes: `name` (true), `name="string"`, `name={expr}`, dashed
 //!     names (`data-id`), and spread attributes (`{...props}`).
 //!   - children: JSXText, nested elements, `{expr}` containers, and
-//!     fragments (`<>...</>`, desugared to an array).
+//!     fragments (`<>...</>`, configurable between an array of children,
+//!     a factory call on a fragment path, or unsupported).
 //!
 //! JSXText is scanned from the raw source between constructs (never
 //! tokenized), so text that would lex as comments, strings, or operators is
@@ -25,6 +26,7 @@
 //! name characters when they abut the preceding identifier (no whitespace),
 //! matching the JSX grammar.
 
+use std::fmt;
 use std::sync::Arc;
 
 use crux::{AtomId, JsError, Span, intern_utf8};
@@ -35,6 +37,143 @@ use syntax::{
 
 use crate::expr::parse_assignment;
 use crate::parser::Parser;
+
+/// A validated dotted JavaScript identifier path, such as `React.createElement`
+/// or `rlx.h`, used as a JSX factory or fragment expression.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JsxPath {
+    segments: Vec<String>,
+}
+
+impl JsxPath {
+    /// Parses and validates a dotted identifier path.
+    pub fn parse(text: &str) -> Result<Self, JsxConfigError> {
+        if text.is_empty() {
+            return Err(JsxConfigError::new("JSX path must not be empty"));
+        }
+        let mut segments = Vec::new();
+        for segment in text.split('.') {
+            if !is_js_identifier(segment) {
+                return Err(JsxConfigError::new(format!(
+                    "invalid JSX identifier path `{text}`"
+                )));
+            }
+            segments.push(segment.to_owned());
+        }
+        Ok(Self { segments })
+    }
+
+    /// The validated path segments, at least one.
+    pub fn segments(&self) -> &[String] {
+        &self.segments
+    }
+}
+
+fn is_js_identifier(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let starts = first == '_' || first == '$' || first.is_alphabetic();
+    starts && chars.all(|c| c == '_' || c == '$' || c.is_alphanumeric())
+}
+
+/// How a JSX fragment (`<>…</>`) lowers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum JsxFragment {
+    /// Legacy rlx behavior: a fragment becomes an array literal.
+    Array,
+    /// A fragment becomes `factory(fragment_path, {}, ...children)`.
+    Element(JsxPath),
+    /// Using a fragment literal is an error naming the missing setting.
+    Unsupported,
+}
+
+/// A JSX lowering configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JsxConfig {
+    /// The active transform. Classic is the only transform today; an automatic
+    /// runtime variant can be added without changing the entry points.
+    pub transform: JsxTransform,
+}
+
+/// The JSX transforms a configuration can select.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum JsxTransform {
+    /// Classic factory lowering: `factory(tag, props, ...children)`.
+    Classic {
+        factory: JsxPath,
+        fragment: JsxFragment,
+    },
+}
+
+impl JsxConfig {
+    /// The legacy configuration: `rlx.h(...)` calls with array fragments.
+    pub fn rlx() -> Self {
+        Self {
+            transform: JsxTransform::Classic {
+                factory: JsxPath {
+                    segments: vec!["rlx".to_owned(), "h".to_owned()],
+                },
+                fragment: JsxFragment::Array,
+            },
+        }
+    }
+
+    /// A classic factory and fragment path, e.g.
+    /// `JsxConfig::classic("React.createElement", "React.Fragment")`.
+    pub fn classic(factory: &str, fragment: &str) -> Result<Self, JsxConfigError> {
+        Ok(Self {
+            transform: JsxTransform::Classic {
+                factory: JsxPath::parse(factory)?,
+                fragment: JsxFragment::Element(JsxPath::parse(fragment)?),
+            },
+        })
+    }
+
+    /// A classic factory with fragments unsupported: using `<>…</>` then
+    /// reports a configuration error instead of lowering to an array.
+    pub fn classic_without_fragments(factory: &str) -> Result<Self, JsxConfigError> {
+        Ok(Self {
+            transform: JsxTransform::Classic {
+                factory: JsxPath::parse(factory)?,
+                fragment: JsxFragment::Unsupported,
+            },
+        })
+    }
+
+    /// Wraps an already-constructed transform (used by snapshot restore).
+    pub fn from_transform(transform: JsxTransform) -> Self {
+        Self { transform }
+    }
+}
+
+/// A JSX configuration error (invalid factory/fragment path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsxConfigError {
+    message: String,
+}
+
+impl JsxConfigError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// The human-readable reason the configuration was rejected.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for JsxConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for JsxConfigError {}
 
 /// A parsed JSX name: its segments (for closing-tag matching and member
 /// paths), whether it was a dotted member path, and its full raw text
@@ -51,15 +190,25 @@ struct JsxName {
 /// Parse one JSX element or fragment (the caller has confirmed `jsx` is
 /// enabled and the current token is `<`).
 pub(crate) fn parse_element(parser: &mut Parser<'_>) -> Result<Expr, JsError> {
+    parser.enter_nesting()?;
+    let result = parse_element_inner(parser);
+    parser.leave_nesting();
+    result
+}
+
+fn parse_element_inner(parser: &mut Parser<'_>) -> Result<Expr, JsError> {
     let start = parser.peek()?.span.start;
+    let Some(config) = parser.jsx.clone() else {
+        return Err(parser.error_at(start, "JSX is not enabled"));
+    };
     if next_unit_is(parser, b'>')? {
-        // A fragment: `<>…</>` desugars to an array literal (render and `h`
-        // already flatten arrays).
+        // A fragment: `<>…</>` lowers according to the configured fragment
+        // strategy (an array of children by default for rlx).
         parser.next()?; // `<`
         parser.next()?; // `>`
         let mut children: Vec<Expr> = Vec::new();
-        let end = parse_children(parser, &[], &mut children)?;
-        return Ok(fragment_expr(children, start, end));
+        let end = parse_children(parser, &config, &[], &mut children)?;
+        return lower_fragment(parser, &config, children, start, end);
     }
     parser.next()?; // `<`
     let name = read_name(parser)?;
@@ -69,10 +218,42 @@ pub(crate) fn parse_element(parser: &mut Parser<'_>) -> Result<Expr, JsError> {
     let end = if self_closing {
         open_end
     } else {
-        parse_children(parser, &name.parts, &mut children)?
+        parse_children(parser, &config, &name.parts, &mut children)?
     };
 
     let tag = element_tag(&name, start, end);
+    let factory = factory_callee(&config, start, end);
+    Ok(build_element_call(
+        factory, tag, props, children, start, end,
+    ))
+}
+
+/// The classic factory callee expression for `config`.
+fn factory_callee(config: &JsxConfig, start: u32, end: u32) -> Expr {
+    match &config.transform {
+        JsxTransform::Classic { factory, .. } => path_expr(factory, start, end),
+    }
+}
+
+/// Builds the dotted identifier expression for a validated JSX path.
+fn path_expr(path: &JsxPath, start: u32, end: u32) -> Expr {
+    let (first, rest) = path
+        .segments()
+        .split_first()
+        .expect("validated JSX path has at least one segment");
+    let properties: Vec<AtomId> = rest.iter().map(|segment| intern_utf8(segment)).collect();
+    member_path(ident_expr(intern_utf8(first), start, end), &properties, end)
+}
+
+/// Builds `factory(tag, props, ...children)` with the element's span.
+fn build_element_call(
+    callee: Expr,
+    tag: Expr,
+    props: Vec<ObjectProperty>,
+    children: Vec<Expr>,
+    start: u32,
+    end: u32,
+) -> Expr {
     let props_expr = Expr {
         span: Span::new(start, end),
         kind: ExprKind::Object(ObjectLiteral {
@@ -85,12 +266,7 @@ pub(crate) fn parse_element(parser: &mut Parser<'_>) -> Result<Expr, JsError> {
     for child in children {
         args.push(Argument::Expr(child));
     }
-    let callee = member_path(
-        ident_expr(intern_utf8("rlx"), start, end),
-        &[intern_utf8("h")],
-        end,
-    );
-    Ok(Expr {
+    Expr {
         span: Span::new(start, end),
         kind: ExprKind::Call(CallExpr {
             callee: Box::new(callee),
@@ -101,7 +277,37 @@ pub(crate) fn parse_element(parser: &mut Parser<'_>) -> Result<Expr, JsError> {
             args_paren: Span::new(start, end),
             span: Span::new(start, end),
         }),
-    })
+    }
+}
+
+/// Lowers a fragment's children according to `config`'s fragment strategy.
+fn lower_fragment(
+    parser: &mut Parser<'_>,
+    config: &JsxConfig,
+    children: Vec<Expr>,
+    start: u32,
+    end: u32,
+) -> Result<Expr, JsError> {
+    let JsxTransform::Classic { factory, fragment } = &config.transform;
+    match fragment {
+        JsxFragment::Array => Ok(fragment_expr(children, start, end)),
+        JsxFragment::Element(fragment_path) => {
+            let callee = path_expr(factory, start, end);
+            let tag = path_expr(fragment_path, start, end);
+            Ok(build_element_call(
+                callee,
+                tag,
+                Vec::new(),
+                children,
+                start,
+                end,
+            ))
+        }
+        JsxFragment::Unsupported => Err(parser.error_at(
+            start,
+            "JSX fragment used without a configured fragment expression",
+        )),
+    }
 }
 
 /// Whether the code unit right after the peeked token is `want`. The token
@@ -255,6 +461,7 @@ fn name_key(name: &JsxName, single_atom: AtomId) -> PropertyName {
 /// ends it. Returns the offset past the close tag's `>`.
 fn parse_children(
     parser: &mut Parser<'_>,
+    config: &JsxConfig,
     open_parts: &[AtomId],
     out: &mut Vec<Expr>,
 ) -> Result<u32, JsError> {
@@ -299,9 +506,13 @@ fn parse_children(
                     parser.stream.seek(end);
                     let start = parser.next()?.span.start; // `<`
                     parser.next()?; // `>`
+                    parser.enter_nesting()?;
                     let mut fragment: Vec<Expr> = Vec::new();
-                    let fragment_end = parse_children(parser, &[], &mut fragment)?;
-                    out.push(fragment_expr(fragment, start, fragment_end));
+                    let fragment_end = parse_children(parser, config, &[], &mut fragment);
+                    parser.leave_nesting();
+                    let fragment_end = fragment_end?;
+                    let lowered = lower_fragment(parser, config, fragment, start, fragment_end)?;
+                    out.push(lowered);
                 } else {
                     parser.stream.seek(end);
                     out.push(parse_element(parser)?);
@@ -337,9 +548,9 @@ fn parse_close_tag(parser: &mut Parser<'_>, open_parts: &[AtomId]) -> Result<u32
     Ok(gt.span.end)
 }
 
-/// A fragment (`<>…</>`) desugars to an array literal: `h` flattens array
-/// children and `render` walks array roots/fragments, so no special element
-/// type is needed.
+/// A fragment (`<>…</>`) in rlx mode desugars to an array literal: `h`
+/// flattens array children and `render` walks array roots/fragments, so no
+/// special element type is needed.
 fn fragment_expr(children: Vec<Expr>, start: u32, end: u32) -> Expr {
     let elements = children.into_iter().map(ArrayElement::Expr).collect();
     Expr {
@@ -466,7 +677,69 @@ fn member_path(mut base: Expr, properties: &[AtomId], end: u32) -> Expr {
 
 #[cfg(test)]
 mod tests {
-    use crate::{parse_script, parse_script_jsx};
+    use super::{JsxConfig, JsxFragment, JsxPath, JsxTransform};
+    use crate::{
+        parse_module, parse_module_with_jsx, parse_script, parse_script_jsx, parse_script_with_jsx,
+    };
+    use syntax::{
+        Argument, Expr, ExprKind, Literal, MemberProperty, ModuleItem, PropertyName, StmtKind,
+    };
+
+    fn expr_of(source: &str, config: &JsxConfig) -> Expr {
+        let program = parse_script_with_jsx(source, config)
+            .unwrap_or_else(|error| panic!("expected {source:?} to parse: {error}"));
+        assert_eq!(program.body.len(), 1);
+        let stmt = program.body.into_iter().next().unwrap();
+        let StmtKind::Expr(expr) = stmt.kind else {
+            panic!("expected an expression statement for {source:?}");
+        };
+        expr
+    }
+
+    fn path_of(expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Ident(atom) => crux::lookup(*atom).to_string_lossy(),
+            ExprKind::Member(member) => {
+                let MemberProperty::Name(atom) = member.property else {
+                    panic!("expected a named member in a JSX path");
+                };
+                format!(
+                    "{}.{}",
+                    path_of(&member.object),
+                    crux::lookup(atom).to_string_lossy()
+                )
+            }
+            other => panic!("expected an identifier path, got {other:?}"),
+        }
+    }
+
+    fn text_of(expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Str(units)) => String::from_utf16_lossy(units),
+            other => panic!("expected a string literal, got {other:?}"),
+        }
+    }
+
+    fn call_parts(expr: &Expr) -> (String, Vec<&Expr>) {
+        let ExprKind::Call(call) = &expr.kind else {
+            panic!("expected a call, got {:?}", expr.kind);
+        };
+        let callee = path_of(&call.callee);
+        let args = call
+            .args
+            .iter()
+            .map(|arg| match arg {
+                Argument::Expr(expr) => expr,
+                Argument::Spread(_) => panic!("expected a plain JSX child argument"),
+            })
+            .collect();
+        (callee, args)
+    }
+
+    fn classic() -> JsxConfig {
+        JsxConfig::classic("React.createElement", "React.Fragment")
+            .expect("valid classic JSX config")
+    }
 
     #[test]
     fn jsx_is_off_by_default() {
@@ -546,5 +819,146 @@ mod tests {
     #[test]
     fn jsx_mode_keeps_relational_operators_working() {
         assert!(parse_script_jsx("const r = a < b && c > d;").is_ok());
+    }
+
+    #[test]
+    fn jsx_config_validates_identifier_paths() {
+        assert!(JsxConfig::classic("React.createElement", "React.Fragment").is_ok());
+        assert!(JsxConfig::classic("h", "Fragment").is_ok());
+        assert!(JsxConfig::classic("globalThis.React.createElement", "F").is_ok());
+        for bad in ["", "a..b", "a b", "a()", "1a", ".a", "a.", "a-b", "a/b"] {
+            assert!(
+                JsxConfig::classic(bad, "F").is_err(),
+                "factory {bad:?} must be invalid"
+            );
+            assert!(
+                JsxConfig::classic("h", bad).is_err(),
+                "fragment {bad:?} must be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn rlx_config_keeps_the_legacy_lowering() {
+        let config = JsxConfig::rlx();
+        let expr = expr_of("<box a=\"x\">hi</box>;", &config);
+        let (callee, args) = call_parts(&expr);
+        assert_eq!(callee, "rlx.h");
+        assert_eq!(args.len(), 3);
+        assert_eq!(text_of(args[0]), "box");
+        let ExprKind::Object(props) = &args[1].kind else {
+            panic!("expected a props object");
+        };
+        assert_eq!(props.props.len(), 1);
+        assert_eq!(text_of(args[2]), "hi");
+        // Array fragments are the legacy rlx shape.
+        let fragment = expr_of("<>a<b/></>;", &config);
+        assert!(matches!(fragment.kind, ExprKind::Array(_)));
+    }
+
+    #[test]
+    fn classic_factory_lowers_elements_props_and_children() {
+        let config = classic();
+        let expr = expr_of("<box a=\"x\" b={1} c {...p}><inner/></box>;", &config);
+        let (callee, args) = call_parts(&expr);
+        assert_eq!(callee, "React.createElement");
+        assert_eq!(args.len(), 3);
+        assert_eq!(text_of(args[0]), "box");
+        let ExprKind::Object(props) = &args[1].kind else {
+            panic!("expected a props object");
+        };
+        assert_eq!(props.props.len(), 4);
+        assert!(matches!(
+            &props.props[0],
+            syntax::ObjectProperty::Init { key: PropertyName::Ident(atom), .. }
+                if crux::lookup(*atom).to_string_lossy() == "a"
+        ));
+        assert!(matches!(props.props[3], syntax::ObjectProperty::Spread(_)));
+        let (child_callee, child_args) = call_parts(args[2]);
+        assert_eq!(child_callee, "React.createElement");
+        assert_eq!(child_args.len(), 2);
+        assert_eq!(text_of(child_args[0]), "inner");
+    }
+
+    #[test]
+    fn classic_fragments_call_the_configured_fragment_path() {
+        let config = classic();
+        let expr = expr_of("<>a<b/></>;", &config);
+        let (callee, args) = call_parts(&expr);
+        assert_eq!(callee, "React.createElement");
+        assert_eq!(args.len(), 4);
+        assert_eq!(path_of(args[0]), "React.Fragment");
+        let ExprKind::Object(props) = &args[1].kind else {
+            panic!("expected an empty props object for the fragment");
+        };
+        assert!(props.props.is_empty());
+        assert_eq!(text_of(args[2]), "a");
+        let (child_callee, _) = call_parts(args[3]);
+        assert_eq!(child_callee, "React.createElement");
+    }
+
+    #[test]
+    fn classic_tags_keep_component_member_and_intrinsic_forms() {
+        let config = JsxConfig::classic("h", "F").unwrap();
+        let component_expr = expr_of("<Box/>;", &config);
+        let (_, component) = call_parts(&component_expr);
+        assert_eq!(path_of(component[0]), "Box");
+        let member_expr = expr_of("<Form.Field/>;", &config);
+        let (_, member) = call_parts(&member_expr);
+        assert_eq!(path_of(member[0]), "Form.Field");
+        let intrinsic_expr = expr_of("<my-box/>;", &config);
+        let (_, intrinsic) = call_parts(&intrinsic_expr);
+        assert_eq!(text_of(intrinsic[0]), "my-box");
+        let dotted_expr = expr_of("<svg:path/>;", &config);
+        let (_, dotted) = call_parts(&dotted_expr);
+        assert_eq!(text_of(dotted[0]), "svg:path");
+    }
+
+    #[test]
+    fn unsupported_fragments_report_a_configuration_error() {
+        let config = JsxConfig::classic_without_fragments("h").unwrap();
+        assert!(parse_script_with_jsx("<box/>;", &config).is_ok());
+        let error = parse_script_with_jsx("<>a</>;", &config).unwrap_err();
+        assert!(
+            error.message.contains("fragment"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert!(parse_script_with_jsx("<box><>a</></box>;", &config).is_err());
+    }
+
+    #[test]
+    fn module_jsx_is_opt_in_and_uses_the_config() {
+        let config = classic();
+        assert!(parse_module("const v = <box/>;").is_err());
+        let module = parse_module_with_jsx(
+            "import x from './x.js';\nconst v = <box/>;\nexport default v;",
+            &config,
+        )
+        .expect("module JSX parses");
+        assert!(matches!(module.body[0], ModuleItem::Import(_)));
+        assert!(matches!(module.body[1], ModuleItem::Stmt(_)));
+        assert!(matches!(module.body[2], ModuleItem::Export(_)));
+    }
+
+    #[test]
+    fn deeply_nested_jsx_is_guarded() {
+        let config = JsxConfig::rlx();
+        let depth = 100;
+        let source = format!("{}x{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert!(parse_script_with_jsx(&source, &config).is_err());
+    }
+
+    #[test]
+    fn jsx_config_derives_equality_and_hash() {
+        let path = JsxPath::parse("a.b.c").unwrap();
+        assert_eq!(path.segments(), ["a", "b", "c"]);
+        assert_eq!(
+            JsxConfig::rlx(),
+            JsxConfig::from_transform(JsxTransform::Classic {
+                factory: JsxPath::parse("rlx.h").unwrap(),
+                fragment: JsxFragment::Array,
+            })
+        );
     }
 }

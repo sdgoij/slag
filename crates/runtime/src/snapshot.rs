@@ -204,7 +204,7 @@ use crate::realm::Realm;
 pub const MAGIC: &[u8; 8] = b"SLAGSNP\0";
 
 /// The format this tree writes and reads.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// magic (8) + version (4) + word size (1) + endianness (1) + reserved (2) +
 /// body length (4) + context count (4).
@@ -380,6 +380,9 @@ pub enum DecodeError {
     BadModuleStatus(u8),
     /// A module record's kind byte is not one this format's.
     BadModuleKind(u8),
+    /// A module record's JSX configuration tag or path is not one this
+    /// format's.
+    BadJsxConfig(u8),
     /// An object record's private-element kind byte is not one this format's.
     BadPrivateElement(u8),
     /// A blob carries a host callback and the load supplied no callbacks.
@@ -447,6 +450,12 @@ impl std::fmt::Display for DecodeError {
                 write!(
                     f,
                     "snapshot module kind byte {byte} is not one of this format's"
+                )
+            }
+            Self::BadJsxConfig(byte) => {
+                write!(
+                    f,
+                    "snapshot module JSX configuration byte {byte} is not one of this format's"
                 )
             }
             Self::BadPrivateElement(byte) => {
@@ -603,6 +612,9 @@ enum Record {
         /// The module kind (JavaScript, JSON, text, bytes) the record was
         /// parsed as; a restored record must be parsed as the same kind.
         kind: u8,
+        /// The JSX lowering configuration the source was parsed with, if any;
+        /// a restored JSX module must recompile with the same transform.
+        jsx: Option<parser::JsxConfig>,
         status: u8,
         environment: u32,
         error: u32,
@@ -1316,6 +1328,62 @@ fn write_units(buffer: &mut Vec<u8>, units: &[u16]) {
 fn write_text(buffer: &mut Vec<u8>, text: &str) {
     write_u32(buffer, text.len() as u32);
     buffer.extend_from_slice(text.as_bytes());
+}
+
+fn write_jsx_path(buffer: &mut Vec<u8>, path: &parser::JsxPath) {
+    write_u32(buffer, path.segments().len() as u32);
+    for segment in path.segments() {
+        write_text(buffer, segment);
+    }
+}
+
+fn write_jsx_config(buffer: &mut Vec<u8>, config: Option<&parser::JsxConfig>) {
+    let Some(config) = config else {
+        buffer.push(0);
+        return;
+    };
+    match &config.transform {
+        parser::JsxTransform::Classic { factory, fragment } => {
+            buffer.push(1);
+            write_jsx_path(buffer, factory);
+            match fragment {
+                parser::JsxFragment::Array => buffer.push(0),
+                parser::JsxFragment::Element(path) => {
+                    buffer.push(1);
+                    write_jsx_path(buffer, path);
+                }
+                parser::JsxFragment::Unsupported => buffer.push(2),
+            }
+        }
+    }
+}
+
+fn read_jsx_path(reader: &mut Reader<'_>) -> Result<parser::JsxPath, DecodeError> {
+    let count = reader.u32().ok_or(DecodeError::Truncated)? as usize;
+    let mut segments = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        segments.push(reader.text().ok_or(DecodeError::Truncated)?);
+    }
+    parser::JsxPath::parse(&segments.join(".")).map_err(|_| DecodeError::BadJsxConfig(1))
+}
+
+fn read_jsx_config(reader: &mut Reader<'_>) -> Result<Option<parser::JsxConfig>, DecodeError> {
+    match reader.u8().ok_or(DecodeError::Truncated)? {
+        0 => Ok(None),
+        1 => {
+            let factory = read_jsx_path(reader)?;
+            let fragment = match reader.u8().ok_or(DecodeError::Truncated)? {
+                0 => parser::JsxFragment::Array,
+                1 => parser::JsxFragment::Element(read_jsx_path(reader)?),
+                2 => parser::JsxFragment::Unsupported,
+                other => return Err(DecodeError::BadJsxConfig(other)),
+            };
+            Ok(Some(parser::JsxConfig::from_transform(
+                parser::JsxTransform::Classic { factory, fragment },
+            )))
+        }
+        other => Err(DecodeError::BadJsxConfig(other)),
+    }
 }
 
 /// A cursor over a blob, answering `None` rather than riding past the end.
@@ -3548,6 +3616,7 @@ fn write_module(
         None => body.push(0),
     }
     body.push(module.kind.byte());
+    write_jsx_config(body, module.jsx.as_ref());
     body.push(module.status.borrow().byte());
     match *module.environment.borrow() {
         Some(environment) => write_u32(body, env_serial(realm, environment, serials)?),
@@ -4561,6 +4630,7 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
             if crate::module::ModuleKind::from_byte(kind).is_none() {
                 return Err(DecodeError::BadModuleKind(kind));
             }
+            let jsx = read_jsx_config(reader)?;
             let status = reader.u8().ok_or(DecodeError::Truncated)?;
             if crate::module::ModuleStatus::from_byte(status).is_none() {
                 return Err(DecodeError::BadModuleStatus(status));
@@ -4572,6 +4642,7 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
                 source,
                 synthetic,
                 kind,
+                jsx,
                 status,
                 environment,
                 error,
@@ -5487,6 +5558,7 @@ impl Builder<'_> {
                 source,
                 synthetic,
                 kind,
+                jsx,
                 status,
                 environment,
                 error,
@@ -5528,6 +5600,7 @@ impl Builder<'_> {
                             name.as_ref(),
                             &source,
                             kind,
+                            jsx.as_ref(),
                         );
                         self.agent.roots.execution_context_stack.pop();
                         compiled.map_err(|error| {
@@ -9020,6 +9093,17 @@ mod tests {
             decode_it(&wrong_version),
             Err(DecodeError::Version { .. })
         ));
+        // A blob from the previous format version (before modules carried
+        // their JSX configuration) is refused rather than misread.
+        let mut old_version = blob.clone();
+        old_version[8..12].copy_from_slice(&(FORMAT_VERSION - 1).to_le_bytes());
+        assert_eq!(
+            decode_it(&old_version),
+            Err(DecodeError::Version {
+                found: FORMAT_VERSION - 1,
+                expected: FORMAT_VERSION,
+            })
+        );
 
         let mut wrong_word = blob.clone();
         wrong_word[12] = 3;

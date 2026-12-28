@@ -31,6 +31,7 @@ pub use runtime::embed::{
 };
 pub use runtime::embed::{OutputFn, RandomFn};
 pub use runtime::sampler;
+pub use runtime::{JsxConfig, JsxConfigError, JsxFragment, JsxPath, JsxTransform};
 
 /// The V8-shaped Rust surface — [`Isolate`](api::Isolate), [`Context`](api::Context),
 /// [`Local`](api::Local), [`Module`](api::Module) and the rest — re-exported so a

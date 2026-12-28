@@ -120,6 +120,9 @@ pub struct SourceTextModule {
     /// The module kind (JavaScript/JSON/text/bytes) selected at resolution
     /// by the import attributes.
     pub(crate) kind: ModuleKind,
+    /// The JSX configuration the source was parsed with, if any. A snapshot
+    /// carries it so a restored JSX module recompiles with the same lowering.
+    pub(crate) jsx: Option<parser::JsxConfig>,
     pub status: RefCell<ModuleStatus>,
     pub environment: RefCell<Option<EnvRef>>,
     pub namespace: RefCell<Option<Value>>,
@@ -224,6 +227,10 @@ impl Trace for SourceTextModule {
 pub struct HostModuleSource {
     pub bytes: Vec<u8>,
     pub(crate) kind: ModuleKind,
+    /// The JSX configuration this source is parsed with, if any. Stored per
+    /// source so changing the agent's config later cannot reparse an already
+    /// registered module under a different transform.
+    pub(crate) jsx: Option<parser::JsxConfig>,
 }
 
 impl Trace for HostModuleSource {
@@ -233,11 +240,23 @@ impl Trace for HostModuleSource {
 impl Agent {
     /// Test/CLI hook: register a module the host can resolve by specifier.
     pub fn add_module(&mut self, specifier: &str, source: &str) {
+        self.add_module_with_jsx(specifier, source, None);
+    }
+
+    /// Like [`Agent::add_module`], registering the module with the JSX
+    /// configuration its source is parsed under.
+    pub fn add_module_with_jsx(
+        &mut self,
+        specifier: &str,
+        source: &str,
+        jsx: Option<&parser::JsxConfig>,
+    ) {
         self.roots.host_modules.borrow_mut().insert(
             JsString::from_utf8(specifier),
             HostModuleSource {
                 bytes: source.as_bytes().to_vec(),
                 kind: ModuleKind::Js,
+                jsx: jsx.cloned(),
             },
         );
     }
@@ -249,6 +268,7 @@ impl Agent {
             HostModuleSource {
                 bytes: bytes.to_vec(),
                 kind: ModuleKind::Js,
+                jsx: None,
             },
         );
     }
@@ -262,6 +282,7 @@ impl Agent {
             HostModuleSource {
                 bytes: source.as_bytes().to_vec(),
                 kind: ModuleKind::Text,
+                jsx: None,
             },
         );
     }
@@ -317,7 +338,8 @@ pub fn parse_module(
     attributes: &[(AttributeKey, JsString)],
 ) -> Result<Handle<SourceTextModule>, JsError> {
     let kind = module_kind(agent, specifier, attributes);
-    parse_module_of_kind(agent, specifier, name, source, kind)
+    let jsx = agent.jsx_config().cloned();
+    parse_module_of_kind(agent, specifier, name, source, kind, jsx.as_ref())
 }
 
 /// Parse a module as `kind`, the form a snapshot restore needs: the kind a
@@ -334,6 +356,7 @@ pub(crate) fn parse_module_of_kind(
     name: Option<&JsString>,
     source: &JsString,
     kind: ModuleKind,
+    jsx: Option<&parser::JsxConfig>,
 ) -> Result<Handle<SourceTextModule>, JsError> {
     let realm = agent.current_realm()?;
     crate::expr::bump_template_parse_generation();
@@ -391,10 +414,17 @@ pub(crate) fn parse_module_of_kind(
                 );
                 parser::parse_module(&wrapped)?
             }
-            ModuleKind::Js => parser::parse_module(&source.to_string_lossy())?,
+            ModuleKind::Js => match jsx {
+                Some(config) => parser::parse_module_with_jsx(&source.to_string_lossy(), config)?,
+                None => parser::parse_module(&source.to_string_lossy())?,
+            },
         }
     };
     let records = collect_module_records(&code);
+    let recorded_jsx = match kind {
+        ModuleKind::Js => jsx.cloned(),
+        _ => None,
+    };
     Ok(module_record(
         realm,
         code,
@@ -402,6 +432,7 @@ pub(crate) fn parse_module_of_kind(
         source.clone(),
         name.cloned(),
         kind,
+        recorded_jsx,
     ))
 }
 
@@ -420,6 +451,18 @@ pub fn module_from_ast(
     source: &JsString,
     code: Module,
 ) -> Result<Handle<SourceTextModule>, JsError> {
+    module_from_ast_with_jsx(agent, name, source, code, None)
+}
+
+/// Like [`module_from_ast`], recording the JSX configuration the host parsed
+/// `code` under (so snapshots and later re-parses keep the same lowering).
+pub fn module_from_ast_with_jsx(
+    agent: &mut Agent,
+    name: Option<&JsString>,
+    source: &JsString,
+    code: Module,
+    jsx: Option<&parser::JsxConfig>,
+) -> Result<Handle<SourceTextModule>, JsError> {
     let realm = agent.current_realm()?;
     crate::expr::bump_template_parse_generation();
     let records = collect_module_records(&code);
@@ -430,6 +473,7 @@ pub fn module_from_ast(
         source.clone(),
         name.cloned(),
         ModuleKind::Js,
+        jsx.cloned(),
     ))
 }
 
@@ -440,6 +484,7 @@ fn module_record(
     source: JsString,
     name: Option<JsString>,
     kind: ModuleKind,
+    jsx: Option<parser::JsxConfig>,
 ) -> Handle<SourceTextModule> {
     Handle::new(SourceTextModule {
         realm,
@@ -447,6 +492,7 @@ fn module_record(
         source,
         name,
         kind,
+        jsx,
         status: RefCell::new(ModuleStatus::Unlinked),
         environment: RefCell::new(None),
         namespace: RefCell::new(None),
@@ -536,6 +582,7 @@ pub fn synthetic_module_create(
         source: JsString::from_utf8(""),
         name: Some(name.clone()),
         kind: ModuleKind::Js,
+        jsx: None,
         status: RefCell::new(ModuleStatus::Unlinked),
         environment: RefCell::new(None),
         namespace: RefCell::new(None),
@@ -603,6 +650,7 @@ pub fn synthetic_module_restore(
         source: JsString::from_utf8(""),
         name: Some(name.clone()),
         kind: ModuleKind::Js,
+        jsx: None,
         status: RefCell::new(ModuleStatus::Unlinked),
         environment: RefCell::new(None),
         namespace: RefCell::new(None),
@@ -859,7 +907,11 @@ pub fn host_resolve_imported_module(
         })?;
     let text = String::from_utf8_lossy(&source.bytes).into_owned();
     let source_text = JsString::from_utf8(&text);
-    let module = parse_module(agent, key, Some(key), &source_text, attributes)?;
+    // A source registered with its own JSX configuration keeps that transform;
+    // a source registered without one uses the agent's current configuration.
+    let jsx = source.jsx.clone().or_else(|| agent.jsx_config().cloned());
+    let kind = module_kind(agent, key, attributes);
+    let module = parse_module_of_kind(agent, key, Some(key), &source_text, kind, jsx.as_ref())?;
     crux::heap::write_barrier_handle(&*realm, module);
     realm
         .loaded_modules

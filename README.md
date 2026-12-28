@@ -118,7 +118,10 @@ JS API is a default-on cargo feature (drop it with
 lists the optional flags and the compiled features (`wasm`, `jit`, ...).
 `--jsx` parses
 the input with the opt-in JSX extension (`<element/>` syntax desugaring to
-`rlx.h(...)` calls). Building the
+`rlx.h(...)` calls); `--jsx-factory PATH` selects a classic factory path such as
+`React.createElement` (with `--jsx-fragment PATH` for fragments such as
+`React.Fragment`), and a `.jsx` file runs as a module when JSX is enabled.
+Building the
 CLI with the `raylib` feature exposes the `rl` host module to every
 script (`cargo run -p cli --features raylib -- game.js`); add `raygui`
 (`--features raylib,raygui`) to also get raygui's controls as `rl.gui*`. The
@@ -196,7 +199,12 @@ trees driven frame-by-frame with `rlx.present`, retained per-path state via
 `rlx.useState`, and control events dispatched to `onClick`/`onChange` —
 that can sit on top of the raylib surface below. `Context::eval_jsx` parses
 scripts with the opt-in JSX extension, which desugars `<element/>` syntax to
-`rlx.h(...)` calls.
+`rlx.h(...)` calls. `Context::eval_with_jsx(source, &JsxConfig)` takes a
+classic factory/fragment configuration instead (`JsxConfig::classic`,
+`classic_without_fragments`, or the legacy `rlx` config), and
+`Context::set_jsx_config` lets `compile_module` and `add_module_source` carry
+the same configuration into ES modules (`add_module_source_with_jsx` sets it
+per source). Snapshots carry each module's JSX configuration with its record.
 
 ### The `rl` host module
 

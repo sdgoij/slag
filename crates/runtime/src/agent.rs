@@ -474,7 +474,13 @@ impl crux::heap::Trace for ErrorStack {
 /// plus (strict, fast_script, jsx) and the script identity the text carries:
 /// `run_script`/`perform_eval` re-parse the same source into a fresh AST each
 /// call, so without this an eval-in-a-loop recompiled the IR per iteration.
-pub(crate) type ScriptBodyKey = (Option<u64>, crux::JsString, bool, bool, bool);
+pub(crate) type ScriptBodyKey = (
+    Option<u64>,
+    crux::JsString,
+    bool,
+    bool,
+    Option<parser::JsxConfig>,
+);
 
 /// One leaf-inline cache cell: the function id it was filled for, then the
 /// verdict — `Some` is the entry the inline call path needs, `None` is a
@@ -2641,6 +2647,10 @@ pub struct Agent {
     /// collection then runs none, which is also V8's shape: a collection never
     /// starts inside one.
     collection_observers: RefCell<Vec<Box<dyn crux::heap::GcObserver>>>,
+    /// The JSX configuration used for new module parses when the host has not
+    /// registered a per-source config (`Context::set_jsx_config`). `None`
+    /// leaves JSX off; plain data, so it needs no GC trace edge.
+    jsx_config: Option<parser::JsxConfig>,
 }
 
 /// A microtask queue a host owns and drains itself (`v8::MicrotaskQueue`).
@@ -3331,6 +3341,7 @@ impl Agent {
             nursery_threshold: Cell::new(DEFAULT_NURSERY_THRESHOLD),
             last_collected_live: Cell::new(0),
             last_collected_live_bytes: Cell::new(0),
+            jsx_config: None,
         }
     }
 
@@ -4853,25 +4864,47 @@ impl Agent {
         source: &str,
         name: Option<JsString>,
     ) -> Result<Value, JsError> {
-        self.run_script_mode(source, false, name)
+        self.run_script_mode(source, None, name)
+    }
+
+    /// Set the JSX configuration used for subsequent module parses and
+    /// `compile_module` calls; `None` disables JSX.
+    pub fn set_jsx_config(&mut self, config: Option<parser::JsxConfig>) {
+        self.jsx_config = config;
+    }
+
+    /// The JSX configuration currently set on this agent.
+    pub fn jsx_config(&self) -> Option<&parser::JsxConfig> {
+        self.jsx_config.as_ref()
     }
 
     /// Like [`Agent::run_script`], parsing with the JSX extension enabled:
     /// JSX elements desugar to `rlx.h(...)` calls at parse time.
     pub fn run_script_jsx(&mut self, source: &str) -> Result<Value, JsError> {
-        self.run_script_mode(source, true, None)
+        let config = parser::JsxConfig::rlx();
+        self.run_script_with_jsx(source, &config)
+    }
+
+    /// Like [`Agent::run_script_jsx`], with a caller-supplied JSX lowering
+    /// configuration (for example a classic `React.createElement` factory).
+    pub fn run_script_with_jsx(
+        &mut self,
+        source: &str,
+        config: &parser::JsxConfig,
+    ) -> Result<Value, JsError> {
+        self.run_script_mode(source, Some(config), None)
     }
 
     fn run_script_mode(
         &mut self,
         source: &str,
-        jsx: bool,
+        jsx: Option<&parser::JsxConfig>,
         name: Option<JsString>,
     ) -> Result<Value, JsError> {
         self.run_script_boundary(|agent| {
             let realm = agent.current_realm()?;
-            if jsx {
-                crate::script::parse_script_jsx(source, realm, name)
+            if let Some(config) = jsx {
+                crate::script::parse_script_with_jsx(source, realm, name, config)
             } else {
                 crate::script::parse_script(source, realm, name)
             }
@@ -4901,7 +4934,7 @@ impl Agent {
                 code,
                 source: JsString::from_utf8(source),
                 name,
-                jsx: false,
+                jsx: None,
             }))
         })
     }

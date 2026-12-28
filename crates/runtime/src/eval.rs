@@ -31,13 +31,14 @@ use crate::script::bound_names;
 /// compiled-body cache — re-evaluating the same source reuses the compiled
 /// IR (the parse still runs; the compile and the JIT machine code do not
 /// repeat). `jsx` is part of that key: the same text desugars differently
-/// under the JSX goal. `None` compiles fresh (modules evaluate once).
+/// under different JSX configurations. `None` compiles fresh (modules evaluate
+/// once).
 pub fn eval_program(
     agent: &mut Agent,
     program: &Program,
     strict: bool,
     fast_script: bool,
-    jsx: bool,
+    jsx: Option<&parser::JsxConfig>,
     source: Option<&crux::JsString>,
 ) -> Result<Value, JsError> {
     let script = agent.current_script();
@@ -47,7 +48,7 @@ pub fn eval_program(
     let cacheable = source.is_some_and(crate::script::cacheable_source);
     let body = match source {
         Some(source) if cacheable => {
-            let key = (script, source.clone(), strict, fast_script, jsx);
+            let key = (script, source.clone(), strict, fast_script, jsx.cloned());
             if let Some(body) = agent.roots.script_bodies.borrow().get(&key).cloned() {
                 body
             } else {
@@ -402,7 +403,7 @@ fn repark_paused(
 /// resolve a breakpoint before the first run.
 pub fn debug_points(agent: &Agent, source: &str) -> Result<Vec<(u32, u32)>, JsError> {
     let realm = agent.current_realm()?;
-    let jsx = false;
+    let jsx = None;
     let script = crate::script::parse_script(source, realm, None)?;
     let strict = crate::script::script_is_strict(&script.source, &script.code);
     // The identity the run of this text will carry, so the body cached here is
@@ -2836,7 +2837,7 @@ mod tests {
             code: program,
             source: crux::string::JsString::from_utf8(""),
             name: None,
-            jsx: false,
+            jsx: None,
         });
         let value = crate::script::script_evaluation(&mut agent, &script).unwrap();
         assert_eq!(value, Value::Number(42.0));

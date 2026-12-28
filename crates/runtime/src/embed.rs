@@ -2042,6 +2042,29 @@ impl Context {
         Ok(JsValue(value))
     }
 
+    /// Like [`Context::eval`], parsing with the JSX extension enabled and the
+    /// given lowering configuration (for example `React.createElement`).
+    pub fn eval_with_jsx(
+        &mut self,
+        source: &str,
+        config: &parser::JsxConfig,
+    ) -> Result<JsValue, JsError> {
+        let value = self.agent.run_script_with_jsx(source, config)?;
+        self.drain_jobs_keeping(value)?;
+        Ok(JsValue(value))
+    }
+
+    /// Set the JSX configuration used for new script and module compiles on
+    /// this context's agent; `None` disables JSX.
+    pub fn set_jsx_config(&mut self, config: Option<parser::JsxConfig>) {
+        self.agent.set_jsx_config(config);
+    }
+
+    /// The JSX configuration currently set on this context's agent.
+    pub fn jsx_config(&self) -> Option<&parser::JsxConfig> {
+        self.agent.jsx_config()
+    }
+
     /// Call a function value with a `this` and arguments, then drain jobs.
     pub fn call(
         &mut self,
@@ -2347,6 +2370,30 @@ impl Context {
     /// (`with { type: "json" }`); `kind` is the fallback for a request with
     /// none.
     pub fn add_module_source(&mut self, specifier: &str, bytes: &[u8], kind: ModuleSourceKind) {
+        self.add_module_source_entry(specifier, bytes, kind, None);
+    }
+
+    /// Like [`Context::add_module_source`], registering the module with the
+    /// JSX configuration its source is parsed under. The configuration is
+    /// stored per source, so changing the context's config later does not
+    /// reparse this module under another transform.
+    pub fn add_module_source_with_jsx(
+        &mut self,
+        specifier: &str,
+        bytes: &[u8],
+        kind: ModuleSourceKind,
+        config: &parser::JsxConfig,
+    ) {
+        self.add_module_source_entry(specifier, bytes, kind, Some(config.clone()));
+    }
+
+    fn add_module_source_entry(
+        &mut self,
+        specifier: &str,
+        bytes: &[u8],
+        kind: ModuleSourceKind,
+        jsx: Option<parser::JsxConfig>,
+    ) {
         let kind = match kind {
             ModuleSourceKind::Js => crate::module::ModuleKind::Js,
             ModuleSourceKind::Json => crate::module::ModuleKind::Json,
@@ -2358,6 +2405,7 @@ impl Context {
             crate::module::HostModuleSource {
                 bytes: bytes.to_vec(),
                 kind,
+                jsx,
             },
         );
     }
@@ -8629,6 +8677,111 @@ local;
             stack.contains("boom (src/main.js:6:"),
             "the restored stack keeps the module path and line: {stack}"
         );
+    }
+
+    #[test]
+    fn modules_compile_and_evaluate_with_classic_jsx() {
+        let mut context = Context::new().unwrap();
+        context
+            .eval(
+                "globalThis.React = { \
+                   createElement: function (tag, props) { \
+                     var children = Array.prototype.slice.call(arguments, 2); \
+                     return { tag: tag, props: props || {}, children: children }; \
+                   }, \
+                   Fragment: 'React.Fragment', \
+                 };",
+            )
+            .unwrap();
+        let config = crate::JsxConfig::classic("React.createElement", "React.Fragment").unwrap();
+        context.set_jsx_config(Some(config.clone()));
+        context.add_module_source_with_jsx(
+            "leaf.js",
+            b"export const leaf = <span id=\"leaf\">hi</span>;",
+            ModuleSourceKind::Js,
+            &config,
+        );
+        let module = context
+            .compile_module(
+                "main.js",
+                Some("main.js"),
+                "import { leaf } from 'leaf.js';\nexport const tree = <div>{leaf}<></></div>;\n",
+            )
+            .unwrap();
+        context.instantiate_module(&module).unwrap();
+        context.evaluate_module(&module).unwrap();
+        let namespace = context
+            .module_namespace(&module, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        context.set_global("namespace", namespace).unwrap();
+        let ok = context
+            .eval(
+                "namespace.tree.tag === 'div' && namespace.tree.children.length === 2 && \
+                 namespace.tree.children[0].tag === 'span' && \
+                 namespace.tree.children[0].props.id === 'leaf' && \
+                 namespace.tree.children[0].children[0] === 'hi' && \
+                 namespace.tree.children[1].tag === 'React.Fragment'",
+            )
+            .unwrap();
+        assert_eq!(ok.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn a_jsx_module_round_trips_through_the_snapshot_with_its_config() {
+        let mut writer = Context::new().unwrap();
+        writer
+            .eval(
+                "delete globalThis.console; \
+                 delete globalThis.setTimeout; delete globalThis.setInterval; \
+                 delete globalThis.clearTimeout; delete globalThis.clearInterval;",
+            )
+            .unwrap();
+        let config = crate::JsxConfig::classic("React.createElement", "React.Fragment").unwrap();
+        writer.set_jsx_config(Some(config));
+        let module = writer
+            .compile_module(
+                "app.jsx",
+                Some("app.jsx"),
+                "export const tree = <section id=\"root\"><span/></section>;\n\
+                 export const frag = <><b/><i/></>;",
+            )
+            .unwrap();
+        // The module is not evaluated in the writer: the restore recompiles
+        // the source, so a lost config makes it fail on `<`.
+        let blob = writer
+            .write_snapshot_with_modules(std::slice::from_ref(&module))
+            .unwrap();
+
+        let mut reader = Context::new().unwrap();
+        let restored = reader.read_snapshot_with_modules(&blob).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].name().as_deref(), Some("app.jsx"));
+        reader
+            .eval(
+                "globalThis.React = { \
+                   createElement: function (tag, props) { \
+                     var children = Array.prototype.slice.call(arguments, 2); \
+                     return { tag: tag, props: props || {}, children: children }; \
+                   }, \
+                   Fragment: 'React.Fragment', \
+                 };",
+            )
+            .unwrap();
+        reader.instantiate_module(&restored[0]).unwrap();
+        reader.evaluate_module(&restored[0]).unwrap();
+        let namespace = reader
+            .module_namespace(&restored[0], ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        reader.set_global("namespace", namespace).unwrap();
+        let ok = reader
+            .eval(
+                "namespace.tree.tag === 'section' && namespace.tree.props.id === 'root' && \
+                 namespace.tree.children.length === 1 && namespace.tree.children[0].tag === 'span' && \
+                 namespace.frag.tag === 'React.Fragment' && namespace.frag.children.length === 2 && \
+                 namespace.frag.children[0].tag === 'b' && namespace.frag.children[1].tag === 'i'",
+            )
+            .unwrap();
+        assert_eq!(ok.as_boolean(), Some(true));
     }
 
     #[test]

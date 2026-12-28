@@ -26,6 +26,7 @@ pub fn install(agent: &mut Agent) -> Result<(), JsError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::JsxConfig;
     use crate::embed::Context;
 
     /// Evaluate `source` and require it to complete to boolean `true`.
@@ -191,6 +192,59 @@ mod tests {
             "(() => { const op = rlx.render(<my-box data-id=\"7\">x</my-box>)[0]; \
              return op.type === 'my-box' && op.props['data-id'] === '7' && op.text === 'x'; })()",
         );
+    }
+
+    #[test]
+    fn eval_with_jsx_uses_the_configured_factory_and_fragment() {
+        let mut context = Context::new().unwrap();
+        context
+            .eval(
+                "globalThis.React = { \
+                   createElement: function (tag, props) { \
+                     var children = Array.prototype.slice.call(arguments, 2); \
+                     return { tag: tag, props: props, children: children }; \
+                   }, \
+                   Fragment: 'React.Fragment', \
+                 };",
+            )
+            .unwrap();
+        let config = JsxConfig::classic("React.createElement", "React.Fragment").unwrap();
+        let value = context
+            .eval_with_jsx(
+                "(() => { const v = <div id=\"x\" count={2}>hi<span/></div>; \
+                 return v.tag === 'div' && v.props.id === 'x' && v.props.count === 2 && \
+                   v.children.length === 2 && v.children[0] === 'hi' && \
+                   v.children[1].tag === 'span'; })()",
+                &config,
+            )
+            .unwrap();
+        assert_eq!(value.as_boolean(), Some(true));
+        let fragment = context
+            .eval_with_jsx(
+                "(() => { const v = <><b/><i/></>; return v.tag === 'React.Fragment' && \
+                 v.props && Object.keys(v.props).length === 0 && \
+                 v.children.length === 2 && v.children[0].tag === 'b' && \
+                 v.children[1].tag === 'i'; })()",
+                &config,
+            )
+            .unwrap();
+        assert_eq!(fragment.as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn the_script_body_cache_keys_on_the_jsx_config() {
+        let mut context = Context::new().unwrap();
+        context
+            .eval("globalThis.h = (tag) => 'h:' + tag; globalThis.g = (tag) => 'g:' + tag;")
+            .unwrap();
+        let h = JsxConfig::classic_without_fragments("h").unwrap();
+        let g = JsxConfig::classic_without_fragments("g").unwrap();
+        let first = context.eval_with_jsx("<box/>", &h).unwrap();
+        assert_eq!(first.as_string().as_deref(), Some("h:box"));
+        let second = context.eval_with_jsx("<box/>", &g).unwrap();
+        assert_eq!(second.as_string().as_deref(), Some("g:box"));
+        let third = context.eval_with_jsx("<box/>", &h).unwrap();
+        assert_eq!(third.as_string().as_deref(), Some("h:box"));
     }
 
     #[test]
