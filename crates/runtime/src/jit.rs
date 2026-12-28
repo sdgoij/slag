@@ -2790,30 +2790,58 @@ mod lane_stats {
         }
     }
 
-    #[inline]
+    /// The on-switch as one relaxed load and a branch: off is the steady
+    /// state, and the env read stays in a cold helper so the lane's per-call
+    /// check never touches the environment.
+    #[inline(always)]
     pub fn on() -> bool {
         match STATE.load(Ordering::Relaxed) {
-            0 => {
-                let on = std::env::var("SLAG_LANE_STATS").is_ok_and(|value| value != "0");
-                STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                on
-            }
             1 => false,
-            _ => true,
+            2 => true,
+            _ => init(),
         }
+    }
+
+    /// Resolve `SLAG_LANE_STATS` once and publish the state word. Cold and
+    /// non-inlined so the off-state fast path stays one load plus a branch.
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        init_from("SLAG_LANE_STATS")
+    }
+
+    // Split out only so the off-state test can drive the state word without
+    // racing the process environment; production always passes the one name.
+    #[cold]
+    #[inline(never)]
+    fn init_from(var: &str) -> bool {
+        let on = std::env::var(var).is_ok_and(|value| value != "0");
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
     }
 
     /// Read the on-switch once and count the call, deciding whether this one is
     /// timed. Returns `(on, sample_t0, mark)`; `on` lets the caller avoid
-    /// re-reading the atomic at its own `note_cached` site.
-    #[inline]
+    /// re-reading the atomic at its own `note_cached` site. Inline so the
+    /// disabled return folds to constants at the call site; the tick and
+    /// timestamp work lives in a cold helper reached only when enabled.
+    #[inline(always)]
     pub fn begin() -> (bool, Option<u64>, Option<u64>) {
-        let on = on();
-        if on && tick() {
+        if on() {
+            begin_sampled()
+        } else {
+            (false, None, None)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin_sampled() -> (bool, Option<u64>, Option<u64>) {
+        if tick() {
             let first = now();
             (true, Some(first), Some(first))
         } else {
-            (on, None, None)
+            (true, None, None)
         }
     }
 
@@ -2856,8 +2884,10 @@ mod lane_stats {
     }
 
     /// Record the ticks since the previous lap into `phase` and advance the
-    /// mark. A no-op on an unsampled call (`mark` is `None`).
-    #[inline]
+    /// mark. A no-op on an unsampled call (`mark` is `None`): the phase
+    /// counter update stays inside the taken branch so the off state folds
+    /// to no instructions.
+    #[inline(always)]
     pub fn lap(mark: &mut Option<u64>, phase: usize) {
         if let Some(prev) = *mark {
             let now = now();
@@ -2902,6 +2932,50 @@ mod lane_stats {
             eprintln!("\tlane\tphase_{name}\t{cyc:.1}");
         }
         eprintln!("\tlane\tphase_restore\t{restore:.1}");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        // The state word is process-wide; serialize the tests that force it
+        // and restore the prior value.
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        #[test]
+        fn forced_off_makes_begin_and_lap_inert() {
+            let _guard = TEST_LOCK.lock().unwrap();
+            let prev = STATE.swap(1, Ordering::Relaxed);
+            let calls_before = CALLS.load(Ordering::Relaxed);
+            let tick_before = TICK.load(Ordering::Relaxed);
+            let phases_before: [u64; PH_COUNT] =
+                std::array::from_fn(|i| PHASES[i].load(Ordering::Relaxed));
+            assert!(!on());
+            let (stats_on, sample_t0, mut mark) = begin();
+            assert!(!stats_on);
+            assert_eq!(sample_t0, None);
+            assert_eq!(mark, None);
+            lap(&mut mark, PH_LOOKUP);
+            assert_eq!(mark, None);
+            assert_eq!(CALLS.load(Ordering::Relaxed), calls_before);
+            assert_eq!(TICK.load(Ordering::Relaxed), tick_before);
+            for (i, before) in phases_before.iter().enumerate() {
+                assert_eq!(PHASES[i].load(Ordering::Relaxed), *before);
+            }
+            STATE.store(prev, Ordering::Relaxed);
+        }
+
+        #[test]
+        fn cold_init_maps_an_absent_env_var_to_off() {
+            let _guard = TEST_LOCK.lock().unwrap();
+            let prev = STATE.swap(0, Ordering::Relaxed);
+            let on = init_from("SLAG_LANE_STATS_TEST_ABSENT_VAR");
+            assert!(!on);
+            assert_eq!(STATE.load(Ordering::Relaxed), 1);
+            assert!(!self::on());
+            STATE.store(prev, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2967,17 +3041,34 @@ mod body_stats {
         }
     }
 
-    #[inline]
+    /// The on-switch as one relaxed load and a branch: off is the steady
+    /// state, and the env read stays in a cold helper so the lane's per-call
+    /// check never touches the environment.
+    #[inline(always)]
     pub fn on() -> bool {
         match STATE.load(Ordering::Relaxed) {
-            0 => {
-                let on = std::env::var("SLAG_BODY_STATS").is_ok_and(|value| value != "0");
-                STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                on
-            }
             1 => false,
-            _ => true,
+            2 => true,
+            _ => init(),
         }
+    }
+
+    /// Resolve `SLAG_BODY_STATS` once and publish the state word. Cold and
+    /// non-inlined so the off-state fast path stays one load plus a branch.
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        init_from("SLAG_BODY_STATS")
+    }
+
+    // Split out only so the off-state test can drive the state word without
+    // racing the process environment; production always passes the one name.
+    #[cold]
+    #[inline(never)]
+    fn init_from(var: &str) -> bool {
+        let on = std::env::var(var).is_ok_and(|value| value != "0");
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
     }
 
     /// A compact identity for an opaque body: the distinct member/ident names
@@ -3091,6 +3182,33 @@ mod body_stats {
                 );
             }
         });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        #[test]
+        fn forced_off_makes_on_false() {
+            let _guard = TEST_LOCK.lock().unwrap();
+            let prev = STATE.swap(1, Ordering::Relaxed);
+            assert!(!on());
+            STATE.store(prev, Ordering::Relaxed);
+        }
+
+        #[test]
+        fn cold_init_maps_an_absent_env_var_to_off() {
+            let _guard = TEST_LOCK.lock().unwrap();
+            let prev = STATE.swap(0, Ordering::Relaxed);
+            let on = init_from("SLAG_BODY_STATS_TEST_ABSENT_VAR");
+            assert!(!on);
+            assert_eq!(STATE.load(Ordering::Relaxed), 1);
+            assert!(!self::on());
+            STATE.store(prev, Ordering::Relaxed);
+        }
     }
 }
 
