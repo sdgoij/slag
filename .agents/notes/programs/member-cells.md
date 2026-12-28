@@ -1,7 +1,7 @@
 # The member-read cell program: one shape-keyed read cache
 
 - Date: 2026-12-28
-- Status: Proposed
+- Status: Proposed; phase 1 attempted and reverted 2026-12-28 except the `named_version` invariant fix (see outcome below); phase 1b (map-mirror proof) next.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `c74f2710` (`main`); baseline binary `/root/slag-re-rt26` (release) and `/root/slag-re-rt26fp` (frame-pointer).
 - Supersedes: nothing. Follows the closed `certified-lane.md` program (whose outcome section names this path as the next candidate).
@@ -138,6 +138,24 @@ deltablue; `a637c3 jne` 16.61% + `cmp` 3.37% on box2d (own probe dominates);
    cell keyed by the receiver's map id (same map => same own string names) or
    prove the map lookup equivalent for the admitted kinds. Keep a `None`
    decline for every shape where it is not exact.
+
+   **Attempted and reverted 2026-12-28 (`perf.md` entry):** used
+   `props_deferred`, an Array <=1-vector / canonical-index decline, and
+   `named_version == 0`. Audit found and fixed a real invariant hole
+   (`materialize_properties` now advances `named_version` for string keys) —
+   kept. The proof itself was flat-to-worse: most receivers carry named
+   properties (`named_version != 0`) and still scan, while the extra proof
+   branches cost more than the scan (deltablue `get_member_name` self 2.53% ->
+   2.92%, `has_own_property_atom` 0.74% -> 0.91%).
+
+   **Phase 1b (replacing the reverted proof):** the map id already proves
+   `name` is not a descriptor; the only hole is a vector-only own key (a
+   non-default-attribute define, a misaligned append, an Array string define
+   — the audit's list). Track that per object with one boolean (set only in
+   those divergence paths, cleared when the vector is rebuilt from the map),
+   and treat `map_id match && !diverged` as the own-absence proof for every
+   admitted shape — this covers ordinary objects with named properties,
+   which the `named_version == 0` version did not.
 2. **Phase 2** (`crates/runtime/src/ir/cells.rs` / `crates/runtime/src/agent.rs`
    `AgentRoots` / `vm.rs`): define a compact `#[repr(C)]` shape-keyed read
    cell, e.g. `MemberReadCell { map_id, name, kind, slot, link_count, links,

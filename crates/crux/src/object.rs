@@ -5144,6 +5144,7 @@ impl JsObject {
         let mut props = self.properties.borrow_mut();
         debug_assert!(props.is_empty());
         let mut rebuilt = SmallProps::new();
+        let mut saw_string_key = false;
         for i in 0..map.descriptor_count() {
             let Some((key, offset, attrs)) = map.descriptor_at(i) else {
                 break;
@@ -5159,6 +5160,15 @@ impl JsObject {
                 // that also wrote the field).
                 continue;
             }
+            // The vector is now authoritative for these string-keyed own
+            // properties. Advancing `named_version` keeps its invariant
+            // (see the field doc): a receiver whose version is still 0 has
+            // never held a string-keyed own property. A presize object filled
+            // through the compiled store does not advance the version while
+            // deferred, so materializing is the step that must.
+            if matches!(&key, PropertyKey::String(_)) {
+                saw_string_key = true;
+            }
             rebuilt.push((
                 key,
                 Property::data(
@@ -5171,6 +5181,10 @@ impl JsObject {
         }
         *props = rebuilt;
         self.clear_property_index();
+        drop(props);
+        if saw_string_key {
+            self.bump_named_version();
+        }
     }
 
     /// Whether `receiver` is this object, which is the phase a host hook is
@@ -8270,6 +8284,40 @@ mod tests {
             object.named_version.get(),
             before_symbol,
             "a symbol key leaves it alone"
+        );
+    }
+
+    #[test]
+    fn materializing_deferred_string_keys_advances_the_named_version() {
+        // A compiler-presized object can be filled through the compiled store
+        // while vector-free: that store writes the field and bumps the
+        // generation but not `named_version`. When the object later
+        // materializes its vector, the string-keyed own property becomes
+        // vector-authoritative, so the named version must advance — a
+        // receiver whose named_version is still 0 must never own a
+        // string-keyed own property.
+        let map = canonical_empty_map(None);
+        let mut map = map;
+        let m1 = map
+            .get_or_create_child(PropertyKey::from_utf8("a"), MapAttrs::new(true, true, true))
+            .unwrap();
+        let obj = JsObject::ordinary_object_create_with_map(None, m1);
+        obj.enter_vector_free();
+        // The compiled presize fill: write the field directly (the machine
+        // store does not advance named_version while deferred).
+        obj.in_fields[0].set(Value::Number(1.0));
+        assert_eq!(obj.named_version.get(), 0);
+        assert!(obj.props_deferred.get());
+        assert_eq!(
+            obj.own_property_keys().unwrap(),
+            vec![PropertyKey::from_utf8("a")]
+        );
+        assert!(!obj.props_deferred.get());
+        assert_eq!(obj.properties.borrow().len(), 1);
+        assert_ne!(
+            obj.named_version.get(),
+            0,
+            "materializing a string key advances the named version"
         );
     }
 
