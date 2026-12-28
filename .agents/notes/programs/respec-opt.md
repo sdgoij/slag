@@ -1,7 +1,7 @@
 # The respec-promotion program: only promote a body to the optimizing tier where it pays
 
 - Date: 2026-12-28
-- Status: Proposed; phase 1 landed 2026-12-28 (box2d +5.2% mean, gbemu +4.8% mean, deltablue flat/noise; box2d evicted/deopted 4/2 -> 0/0). Phase 2 skipped (phase 1 eliminated box2d's deopts). Phase 3 (deferred opt-tier assemble) next.
+- Status: **Closed 2026-12-28.** Phase 1 landed (box2d +5.2% mean, gbemu +4.8% mean, deltablue flat; box2d evicted/deopted 4/2 -> 0/0). Phase 2 skipped (phase 1 eliminated box2d's deopts). Phase 3 attempted and reverted (deltablue -3.2%, gbemu -2.3% median). Phase 4 not opened.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `7f6a4c53` (`main`; code `2d1283c4`); baseline binary `/root/slag-re-rt29` and frame-pointer `/root/slag-re-rt29fp`.
 
@@ -174,3 +174,26 @@ gbemu 4808 / 5184 / 5184 (default loses -7.8%), box2d ~1940 / ~2090 / ~2050
 - Kill criterion: after phase 1, if box2d is below **+3%** or gbemu below
   **+2%** (interleaved medians), or deltablue drops below its phase-0 value,
   stop, record the negative result in `perf.md`, and do not open phases 2-4.
+
+## 7. Program outcome (2026-12-28)
+
+- **Phase 1 landed** (`perf.md` 2026-12-28, commit `793af40f`):
+  `RESPEC_OPT_MAX_STEPS = 80` in `respec_worth`; refused bodies keep their
+  register entry (lookup_inner absorbs the respec generation, no eviction loop).
+  box2d rt29 -> rt31 +5.1% median / +5.2% mean (4/4 pairs; wall 2.43-2.46 ->
+  2.26-2.38 s; compiled 114 -> 112, evicted 4 -> 0, deopted 2 -> 0); gbemu
+  +4.5% median / +4.8% mean (4/4 pairs; wall 3.01-3.63 -> 2.87-2.94 s; evicted
+  11 -> 9); deltablue unchanged (same 77 compiles, diagnostic-verified).
+- **Phase 2 skipped**: phase 1 removed box2d's deopts (2 -> 0); the only
+  remaining deopt is gbemu's gate-opt site, which deopts without respec too.
+- **Phase 3 attempted and reverted** (`perf.md` 2026-12-28): deferring the
+  opt-tier Cranelift assemble to the background worker regressed deltablue
+  -3.2% median (mean -2.6%, lost 3/4 pairs) and gbemu -2.3% median (mean
+  -2.2%, lost 3/4 pairs), box2d flat (no opt bodies left). The synchronous
+  opt compile is cheaper than running the body on the fallback path while the
+  worker assembles; the deferred sentinel flow is the wrong trade for opt-tier
+  bodies that are about to be hot.
+- **Net**: box2d +5.2%, gbemu +4.8%, deltablue and the other rows unchanged.
+  Follow-up on the profile: gbemu's remaining small respec sites (and its
+  gate-opt 232-step body's deopt) are the residual cost; the cost-model
+  respec form of phase 4 was not needed to hit the program's kill bar.
