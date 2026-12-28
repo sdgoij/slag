@@ -23,11 +23,12 @@ pub use runtime::HostHooks;
 pub use runtime::dump;
 pub use runtime::embed::{
     BindingView, BufferInfo, CallbackWindow, CompiledScript, Context, FunctionCall, HostCallbacks,
-    HostFn, JsModule, JsObject, JsValue, ModuleNamespacePhase, ModuleSourceKind, OwnProperty,
-    OwnPropertyView, PROPERTY_DONT_DELETE, PROPERTY_DONT_ENUM, PROPERTY_READ_ONLY, PauseInfo,
-    PauseReason, PausedScopeKind, PromiseHandles, PromiseState, RequestedExports, ScopeView,
-    StepMode, TemplateInstance, TypedArrayInfo, TypedArrayKind, buffer_info, typed_array_info,
-    value_is_constructor, value_type_mask,
+    HostFn, JsModule, JsObject, JsValue, ModuleNamespacePhase, ModuleReplaceError,
+    ModuleSourceKind, ModuleUpdate, OwnProperty, OwnPropertyView, PROPERTY_DONT_DELETE,
+    PROPERTY_DONT_ENUM, PROPERTY_READ_ONLY, PauseInfo, PauseReason, PausedScopeKind,
+    PromiseHandles, PromiseState, RequestedExports, ScopeView, StepMode, TemplateInstance,
+    TypedArrayInfo, TypedArrayKind, buffer_info, typed_array_info, value_is_constructor,
+    value_type_mask,
 };
 pub use runtime::embed::{OutputFn, RandomFn};
 pub use runtime::sampler;
@@ -81,6 +82,9 @@ mod tests {
         let _: Option<SourceLocation> = None;
         let _: Option<Box<dyn GcObserver>> = None;
         let _: Option<SharedBuffer> = None;
+        let update = ModuleUpdate::new("m.js", "export const x = 1;");
+        let _: Result<(), ModuleReplaceError> = Ok(());
+        assert_eq!(update.specifier, "m.js");
     }
 
     #[test]

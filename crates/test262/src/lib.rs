@@ -11186,7 +11186,8 @@ var $DONE = function (error) {
             &[],
         )
         .map_err(|e| e.message.clone())?;
-        for request in &parsed.requested_modules {
+        let requested = parsed.definition().requested_modules.clone();
+        for request in &requested {
             register_module_recursive(
                 &mut agent,
                 fixture_dir,
@@ -11209,7 +11210,7 @@ var $DONE = function (error) {
         // of the fixture's own source, which has no imports and needs no
         // cycle alias — and must not be preempted by the JS entry record
         // (`import-attributes/text-self.js`).
-        let self_is_synthetic = parsed.requested_modules.iter().any(|request| {
+        let self_is_synthetic = requested.iter().any(|request| {
             request.specifier.to_string_lossy() == fixture_specifier
                 && request.attributes.iter().any(|(key, value)| {
                     let key_text = match key {
@@ -11544,7 +11545,8 @@ var $DONE = function (error) {
         else {
             return Ok(());
         };
-        for request in &module.requested_modules {
+        let requested = module.definition().requested_modules.clone();
+        for request in &requested {
             register_module_recursive(agent, &next_dir, &request.specifier.to_string_lossy())?;
         }
         Ok(())

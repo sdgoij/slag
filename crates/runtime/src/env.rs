@@ -1370,6 +1370,25 @@ impl DeclarativeEnv {
         self.note_binding_pushed(name, position);
         Ok(())
     }
+
+    /// Point every indirect import binding whose target environment is an old
+    /// module environment at that environment's staged replacement (development
+    /// hot replacement commit). Returns how many bindings changed.
+    pub(crate) fn retarget_import_bindings(&self, replacements: &HashMap<usize, EnvRef>) -> usize {
+        self.materialize_shared();
+        let mut bindings = self.bindings.borrow_mut();
+        let mut changed = 0;
+        for (_, binding) in bindings.iter_mut() {
+            let Some(indirect) = binding.indirect.as_mut() else {
+                continue;
+            };
+            if let Some(new_target) = replacements.get(&indirect.0.as_any().addr()) {
+                indirect.0 = *new_target;
+                changed += 1;
+            }
+        }
+        changed
+    }
 }
 
 /// An Object Environment Record (spec 9.2.3).

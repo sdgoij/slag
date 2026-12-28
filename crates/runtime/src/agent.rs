@@ -1218,6 +1218,8 @@ pub(crate) struct AgentRoots {
     /// stack): used to detect dependency cycles and find the cycle root.
     pub(crate) module_eval_stack:
         RefCell<Vec<crux::handle::Handle<crate::module::SourceTextModule>>>,
+    /// The staged module records of a development hot replacement in progress.
+    pub(crate) module_staging: RefCell<Option<crate::module::ModuleStaging>>,
     /// Cut 43: per-site compiled bodies, keyed by the shared body `Rc<Block>`
     /// pointer (the canonical site identity `shared_function_body` returns) —
     /// now in [`AgentRoots`], with the rationale.
@@ -1727,6 +1729,7 @@ impl AgentRoots {
             deferred_module_waits: RefCell::new(std::collections::HashMap::new()),
             deferred_module_thens: RefCell::new(std::collections::HashMap::new()),
             module_eval_stack: RefCell::new(Vec::new()),
+            module_staging: RefCell::new(None),
             entered_realm: Cell::new(None),
             disposable_stacks: RefCell::new(IdMap::default()),
             disposable_async_drivers: RefCell::new(std::collections::HashMap::new()),
@@ -2090,6 +2093,13 @@ impl Trace for AgentRoots {
         self.deferred_module_waits.trace(visit);
         self.deferred_module_thens.trace(visit);
         self.module_eval_stack.trace(visit);
+        let Ok(staging) = self.module_staging.try_borrow() else {
+            crux::heap::note_aborted_trace();
+            return;
+        };
+        if let Some(staging) = staging.as_ref() {
+            staging.trace(visit);
+        }
         self.entered_realm.trace(visit);
         self.async_from_sync.trace(visit);
         self.async_generator_awaits.trace(visit);

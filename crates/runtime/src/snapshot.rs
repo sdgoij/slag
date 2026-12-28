@@ -3600,7 +3600,7 @@ fn write_module(
         }
         None => body.push(0),
     }
-    write_units(body, module.source.as_slice());
+    write_units(body, module.definition().source.as_slice());
     // A synthetic module's exports are its host's declaration, so they are
     // written rather than left to be read out of the source — which for a
     // synthetic module is empty, and a reader that compiled it would rebuild a

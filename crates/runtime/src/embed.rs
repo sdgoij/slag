@@ -2470,6 +2470,42 @@ impl Context {
         Ok(JsValue(value))
     }
 
+    /// Replace a batch of already-loaded JavaScript modules in place
+    /// (development hot replacement). Each updated module keeps its handle,
+    /// module identity, cached namespace object and `import.meta`; only its
+    /// definition (AST, source text, import/export records), environment,
+    /// evaluation status and top-level capability are swapped at commit.
+    ///
+    /// Staging parses and links every updated module over the staged records and
+    /// the unchanged live graph, validates that every updated module's export
+    /// interface is unchanged, and evaluates the staged graph synchronously
+    /// before committing. Newly imported modules are compiled from sources
+    /// registered with [`Context::add_module_source`] and become loaded at
+    /// commit. Commit retargets existing importers' indirect bindings from the
+    /// old module environments to the staged ones, so cached namespaces and
+    /// unchanged importers observe the new code without being re-evaluated.
+    ///
+    /// On any error the staged records are discarded and the live graph keeps
+    /// the old modules. Top-level side effects performed before a staged
+    /// evaluation throws are not rolled back.
+    pub fn replace_modules(&mut self, updates: &[ModuleUpdate]) -> Result<(), ModuleReplaceError> {
+        crate::module::replace_modules(&mut self.agent, updates)
+    }
+
+    /// The canonical specifier keys the module `specifier` statically imports
+    /// or re-exports, sorted and deduplicated. `specifier` is a loaded module key
+    /// (the key `loaded_modules` holds); dynamic `import()` sites are not part
+    /// of the static graph.
+    pub fn module_dependencies(&self, specifier: &str) -> Result<Vec<String>, JsError> {
+        crate::module::module_dependencies(&self.agent, specifier)
+    }
+
+    /// The canonical specifier keys of the loaded modules that statically
+    /// import or re-export `specifier`, sorted and deduplicated.
+    pub fn module_importers(&self, specifier: &str) -> Result<Vec<String>, JsError> {
+        crate::module::module_importers(&self.agent, specifier)
+    }
+
     /// Compile `wire_bytes` into a `WebAssembly.Module` object
     /// (`v8::WasmModuleObject::Compile`): decode, validate, and answer the
     /// object the JS-API's own constructor answers.
@@ -4463,6 +4499,59 @@ pub enum ModuleSourceKind {
     Bytes,
 }
 
+/// One module replacement for [`Context::replace_modules`]: the canonical
+/// module key (the key `loaded_modules` holds) and the new JavaScript source
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleUpdate {
+    pub specifier: String,
+    pub source: String,
+}
+
+impl ModuleUpdate {
+    pub fn new(specifier: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            specifier: specifier.into(),
+            source: source.into(),
+        }
+    }
+}
+
+/// Why [`Context::replace_modules`] rejected a batch. A failed batch leaves the
+/// live module graph untouched; top-level side effects performed by an already
+/// staged evaluation are not rolled back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModuleReplaceError {
+    /// The updated module's export interface changed (an export was added,
+    /// removed, retargeted, or renamed): the caller must use a full realm reload.
+    IncompatibleExports { specifier: String, reason: String },
+    /// The module cannot be hot-replaced: it is not an evaluated JavaScript
+    /// source text module, it has a top-level await or an evaluation error, or
+    /// it is currently evaluating.
+    UnsupportedModule { specifier: String, reason: String },
+    /// A specifier in the batch names no loaded module.
+    UnknownModule { specifier: String },
+    /// Parsing, linking, resolving or evaluating a staged module failed.
+    Js { specifier: String, error: JsError },
+}
+
+impl fmt::Display for ModuleReplaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IncompatibleExports { specifier, reason } => {
+                write!(f, "{specifier}: incompatible exports: {reason}")
+            }
+            Self::UnsupportedModule { specifier, reason } => {
+                write!(f, "{specifier}: cannot replace module: {reason}")
+            }
+            Self::UnknownModule { specifier } => write!(f, "{specifier}: module is not loaded"),
+            Self::Js { specifier, error } => write!(f, "{specifier}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ModuleReplaceError {}
+
 /// What a module's import and re-export declarations ask a specifier to
 /// provide: the names it imports (`"default"` for a default import), in source
 /// order without duplicates, and whether it uses a whole-module form (a
@@ -4561,7 +4650,8 @@ impl JsModule {
             syntax::ast::ExportName::Ident(id) => crux::lookup(*id).to_string_lossy(),
             syntax::ast::ExportName::Str(text) => String::from_utf16_lossy(text),
         };
-        for (request, entry, _phase) in &self.module.import_entries {
+        let definition = self.module.definition();
+        for (request, entry, _phase) in &definition.import_entries {
             if !matches(request) {
                 continue;
             }
@@ -4573,7 +4663,7 @@ impl JsModule {
                 syntax::ast::ImportEntry::Namespace { .. } => out.whole_module = true,
             }
         }
-        for export in &self.module.indirect_export_entries {
+        for export in &definition.indirect_export_entries {
             if export.module_request.as_ref().is_some_and(matches) {
                 match &export.import_name {
                     Some(name) => out.names.push(export_name(name)),
@@ -4581,12 +4671,12 @@ impl JsModule {
                 }
             }
         }
-        for export in &self.module.star_export_entries {
+        for export in &definition.star_export_entries {
             if export.module_request.as_ref().is_some_and(matches) {
                 out.whole_module = true;
             }
         }
-        for export in &self.module.local_export_entries {
+        for export in &definition.local_export_entries {
             if export.module_request.as_ref().is_some_and(matches) {
                 out.whole_module = true;
             }
@@ -4606,12 +4696,13 @@ impl JsModule {
 
     /// How many imports the module declares (`Module::GetModuleRequestsLength`).
     pub fn request_count(&self) -> usize {
-        self.module.requested_modules.len()
+        self.module.definition().requested_modules.len()
     }
 
     /// The `index`-th request's specifier (`Module::GetModuleRequest`).
     pub fn request_specifier(&self, index: usize) -> Option<JsString> {
         self.module
+            .definition()
             .requested_modules
             .get(index)
             .map(|request| request.specifier.clone())
@@ -4622,6 +4713,7 @@ impl JsModule {
     /// clause reports none.
     pub fn request_attribute_count(&self, index: usize) -> usize {
         self.module
+            .definition()
             .requested_modules
             .get(index)
             .map_or(0, |request| request.attributes.len())
@@ -4635,7 +4727,8 @@ impl JsModule {
         index: usize,
         attribute: usize,
     ) -> Option<(JsString, JsString)> {
-        let request = self.module.requested_modules.get(index)?;
+        let definition = self.module.definition();
+        let request = definition.requested_modules.get(index)?;
         let (key, value) = request.attributes.get(attribute)?;
         Some((
             JsString::from_utf8(&crate::module::key_string(key)),
@@ -4646,6 +4739,7 @@ impl JsModule {
     /// The `index`-th request's import phase (`ModuleRequest::GetPhase`).
     pub fn request_phase(&self, index: usize) -> Option<syntax::ast::ImportPhase> {
         self.module
+            .definition()
             .requested_modules
             .get(index)
             .map(|request| request.phase)
@@ -4656,6 +4750,7 @@ impl JsModule {
     /// recorded, quotes included.
     pub fn request_offset(&self, index: usize) -> Option<u32> {
         self.module
+            .definition()
             .requested_modules
             .get(index)
             .map(|request| request.span.start)
@@ -4665,7 +4760,8 @@ impl JsModule {
     /// (`Module::SourceOffsetToLocation`). The engine reports 1-based line and
     /// column; V8's `Location` is 0-based in both, which is the bridge's rule.
     pub fn source_offset_to_location(&self, offset: u32) -> crux::SourceLocation {
-        let text = syntax::SourceText::from_utf16(self.module.source.as_slice().to_vec());
+        let text =
+            syntax::SourceText::from_utf16(self.module.definition().source.as_slice().to_vec());
         let location = text.line_column(offset);
         crux::SourceLocation {
             line: location.line.saturating_sub(1),
@@ -8816,5 +8912,488 @@ local;
             module.requested_exports("missing"),
             RequestedExports::default()
         );
+    }
+
+    fn install_module(context: &mut Context, name: &str, source: &str) -> JsModule {
+        let module = context
+            .compile_module(name, Some(name), source)
+            .expect("compile");
+        context.register_module(name, &module).expect("register");
+        module
+    }
+
+    fn evaluate_entry(context: &mut Context, global: &str, module: &JsModule) {
+        context.instantiate_module(module).expect("instantiate");
+        context.evaluate_module(module).expect("evaluate");
+        let namespace = context
+            .module_namespace(module, ModuleNamespacePhase::Evaluation)
+            .expect("namespace");
+        context.set_global(global, namespace).expect("global");
+    }
+
+    #[test]
+    fn module_replacement_updates_importers_and_keeps_namespace_identity() {
+        let mut context = Context::new().unwrap();
+        let dep = install_module(
+            &mut context,
+            "dep.js",
+            "export const value = 1;\nexport function read() { return value; }",
+        );
+        let main = install_module(
+            &mut context,
+            "main.js",
+            "import { value, read } from 'dep.js';\n\
+             export const captured = value;\n\
+             export function seen() { return value + ':' + read(); }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+        let dep_namespace = context
+            .module_namespace(&dep, ModuleNamespacePhase::Evaluation)
+            .expect("dep namespace");
+        context.set_global("depNs", dep_namespace.clone()).unwrap();
+        context.eval("globalThis.oldDepNs = depNs").unwrap();
+        assert_eq!(
+            context
+                .eval("mainNs.seen()")
+                .unwrap()
+                .as_string()
+                .as_deref(),
+            Some("1:1")
+        );
+        assert_eq!(
+            context.eval("mainNs.captured").unwrap().as_number(),
+            Some(1.0)
+        );
+
+        // Collect at every safe point while staging and committing: staged
+        // records must stay rooted and every swapped-in value must be barriered.
+        context.set_gc_stress(true);
+        context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "export const value = 2;\nexport function read() { return value; }",
+            )])
+            .expect("hot replace");
+
+        assert_eq!(
+            context
+                .eval("mainNs.seen()")
+                .unwrap()
+                .as_string()
+                .as_deref(),
+            Some("2:2"),
+            "the unchanged importer's live binding points at the new environment"
+        );
+        assert_eq!(
+            context.eval("mainNs.captured").unwrap().as_number(),
+            Some(1.0),
+            "unchanged top-level code is not re-evaluated"
+        );
+        assert_eq!(context.eval("depNs.value").unwrap().as_number(), Some(2.0));
+        assert_eq!(
+            context
+                .eval("globalThis.oldDepNs === depNs")
+                .unwrap()
+                .as_boolean(),
+            Some(true),
+            "the cached namespace object keeps its identity"
+        );
+        let after = context
+            .module_namespace(&dep, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        assert!(after.is_same_value(&dep_namespace));
+        context.set_gc_stress(false);
+    }
+
+    #[test]
+    fn failed_staged_evaluation_keeps_the_old_graph_live() {
+        let mut context = Context::new().unwrap();
+        let dep = install_module(
+            &mut context,
+            "dep.js",
+            "export const value = 1;\nexport function read() { return value; }",
+        );
+        let main = install_module(
+            &mut context,
+            "main.js",
+            "import { value } from 'dep.js';\nexport function seen() { return value; }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+        let error = context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "globalThis.stagedSideEffect = (globalThis.stagedSideEffect || 0) + 1;\n\
+                 export const value = 9;\n\
+                 export function read() { return value; }\n\
+                 throw new Error('staged boom');",
+            )])
+            .expect_err("the staged evaluation throws");
+        assert!(matches!(
+            error,
+            ModuleReplaceError::Js { ref specifier, .. } if specifier == "dep.js"
+        ));
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(1.0),
+            "the unchanged importer still reads the old module"
+        );
+        assert_eq!(dep.status(), crate::api::ModuleStatus::Evaluated);
+        assert!(dep.exception().is_none());
+        assert_eq!(
+            context
+                .eval("globalThis.stagedSideEffect")
+                .unwrap()
+                .as_number(),
+            Some(1.0),
+            "top-level side effects before the throw are not rolled back"
+        );
+        // A later successful update still works after the failed one.
+        context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "export const value = 4;\nexport function read() { return value; }",
+            )])
+            .expect("recover");
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(4.0)
+        );
+    }
+
+    #[test]
+    fn replacement_compiles_newly_imported_registered_sources() {
+        let mut context = Context::new().unwrap();
+        context.add_module_source(
+            "extra.js",
+            b"globalThis.extraRan = true;\nexport const tag = 3;",
+            ModuleSourceKind::Js,
+        );
+        let dep = install_module(&mut context, "dep.js", "export const value = 1;");
+        let main = install_module(
+            &mut context,
+            "main.js",
+            "import { value } from 'dep.js';\nexport function seen() { return value; }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+        context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "import { tag } from 'extra.js';\nexport const value = tag;",
+            )])
+            .expect("replace");
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(3.0)
+        );
+        assert_eq!(
+            context.eval("globalThis.extraRan").unwrap().as_boolean(),
+            Some(true)
+        );
+        assert_eq!(
+            context.module_dependencies("dep.js").unwrap(),
+            vec!["extra.js".to_owned()]
+        );
+        let loaded = context.loaded_modules().unwrap();
+        assert!(
+            loaded
+                .iter()
+                .any(|module| module.name().as_deref() == Some("extra.js")),
+            "the newly imported module became part of the loaded graph"
+        );
+        assert_eq!(dep.status(), crate::api::ModuleStatus::Evaluated);
+
+        let error = context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "import { missing } from 'missing.js';\nexport const value = missing;",
+            )])
+            .expect_err("a missing import fails the batch");
+        assert!(matches!(error, ModuleReplaceError::Js { .. }));
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(3.0),
+            "the old graph is kept when a new import cannot resolve"
+        );
+    }
+
+    #[test]
+    fn replacement_rejects_interface_changes_and_unsupported_modules() {
+        let mut context = Context::new().unwrap();
+        context.add_module_source("other.js", b"export const value = 1;", ModuleSourceKind::Js);
+        context.add_module_source("third.js", b"export const value = 3;", ModuleSourceKind::Js);
+        let dep = install_module(
+            &mut context,
+            "dep.js",
+            "export { value } from 'other.js';\nexport const stay = 1;",
+        );
+        let main = install_module(
+            &mut context,
+            "main.js",
+            "import { value, stay } from 'dep.js';\nexport function seen() { return value + stay; }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+
+        let added = context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "export { value } from 'other.js';\nexport const stay = 1;\nexport const extra = 2;",
+            )])
+            .expect_err("an added export is incompatible");
+        assert!(matches!(
+            added,
+            ModuleReplaceError::IncompatibleExports { ref specifier, .. } if specifier == "dep.js"
+        ));
+        let removed = context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "export { value } from 'other.js';",
+            )])
+            .expect_err("a removed export is incompatible");
+        assert!(matches!(
+            removed,
+            ModuleReplaceError::IncompatibleExports { .. }
+        ));
+        let retargeted = context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "export { value } from 'third.js';\nexport const stay = 1;",
+            )])
+            .expect_err("a retargeted export is incompatible");
+        assert!(matches!(
+            retargeted,
+            ModuleReplaceError::IncompatibleExports { .. }
+        ));
+        let tla = context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "export { value } from 'other.js';\nexport const stay = 1;\nawait Promise.resolve();",
+            )])
+            .expect_err("top-level await is unsupported");
+        assert!(matches!(tla, ModuleReplaceError::UnsupportedModule { .. }));
+        let unknown = context
+            .replace_modules(&[ModuleUpdate::new("nope.js", "export const x = 1;")])
+            .expect_err("an unloaded module cannot be replaced");
+        assert!(matches!(unknown, ModuleReplaceError::UnknownModule { .. }));
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(2.0),
+            "every rejected batch leaves the old graph live"
+        );
+        assert_eq!(dep.status(), crate::api::ModuleStatus::Evaluated);
+    }
+
+    #[test]
+    fn replacement_retargets_transitive_reexport_bindings() {
+        let mut context = Context::new().unwrap();
+        let dep = install_module(&mut context, "dep.js", "export const value = 1;");
+        install_module(&mut context, "barrel.js", "export { value } from 'dep.js';");
+        let main = install_module(
+            &mut context,
+            "main.js",
+            "import { value } from 'barrel.js';\nexport function seen() { return value; }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+        context
+            .replace_modules(&[ModuleUpdate::new("dep.js", "export const value = 7;")])
+            .expect("replace");
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(7.0)
+        );
+        assert_eq!(dep.status(), crate::api::ModuleStatus::Evaluated);
+    }
+
+    #[test]
+    fn replacement_handles_mutually_importing_modules_and_staged_namespaces() {
+        let mut context = Context::new().unwrap();
+        let a = install_module(
+            &mut context,
+            "a.js",
+            "import { b } from 'b.js';\n\
+             export const top = 'b1';\n\
+             export function a() { return 'a1:' + b(); }",
+        );
+        let b = install_module(
+            &mut context,
+            "b.js",
+            "import { a } from 'a.js';\n\
+             export function b() { return 'b1'; }",
+        );
+        evaluate_entry(&mut context, "aNs", &a);
+        assert_eq!(
+            context.eval("aNs.a()").unwrap().as_string().as_deref(),
+            Some("a1:b1")
+        );
+        context
+            .replace_modules(&[
+                ModuleUpdate::new(
+                    "a.js",
+                    "import * as ns from 'b.js';\n\
+                     export const top = ns.b();\n\
+                     export function a() { return 'a2:' + ns.b(); }",
+                ),
+                ModuleUpdate::new(
+                    "b.js",
+                    "import { a } from 'a.js';\n\
+                     export function b() { return 'b2'; }",
+                ),
+            ])
+            .expect("replace the cycle");
+        assert_eq!(
+            context.eval("aNs.a()").unwrap().as_string().as_deref(),
+            Some("a2:b2")
+        );
+        assert_eq!(
+            context.eval("aNs.top").unwrap().as_string().as_deref(),
+            Some("b2"),
+            "staged top-level code read the staged module through the old namespace object"
+        );
+        assert_eq!(a.status(), crate::api::ModuleStatus::Evaluated);
+        assert_eq!(b.status(), crate::api::ModuleStatus::Evaluated);
+    }
+
+    #[test]
+    fn graph_introspection_lists_static_dependencies_and_importers() {
+        let mut context = Context::new().unwrap();
+        install_module(&mut context, "dep.js", "export const value = 1;");
+        install_module(&mut context, "barrel.js", "export { value } from 'dep.js';");
+        let main = install_module(
+            &mut context,
+            "main.js",
+            "import { value } from 'barrel.js';\nexport const seen = value;\n\
+             export function later() { return import('dynamic.js'); }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+        assert_eq!(
+            context.module_dependencies("main.js").unwrap(),
+            vec!["barrel.js".to_owned()]
+        );
+        assert_eq!(
+            context.module_dependencies("barrel.js").unwrap(),
+            vec!["dep.js".to_owned()]
+        );
+        assert!(context.module_dependencies("dep.js").unwrap().is_empty());
+        assert_eq!(
+            context.module_importers("dep.js").unwrap(),
+            vec!["barrel.js".to_owned()]
+        );
+        assert_eq!(
+            context.module_importers("barrel.js").unwrap(),
+            vec!["main.js".to_owned()]
+        );
+        assert!(context.module_dependencies("missing.js").is_err());
+        assert!(context.module_importers("missing.js").is_err());
+    }
+
+    #[derive(Debug)]
+    struct RelativeResolver;
+
+    impl crate::host::HostHooks for RelativeResolver {
+        fn resolve_imported_specifier(
+            &self,
+            specifier: &JsString,
+            referrer: Option<&JsString>,
+        ) -> Option<JsString> {
+            let specifier = specifier.to_string_lossy();
+            if !specifier.starts_with('.') {
+                return Some(JsString::from_utf8(&specifier));
+            }
+            let referrer = referrer?.to_string_lossy();
+            let base = referrer.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let name = specifier.trim_start_matches("./");
+            let resolved = if base.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{base}/{name}")
+            };
+            Some(JsString::from_utf8(&resolved))
+        }
+    }
+
+    #[test]
+    fn replacement_and_graph_use_resolved_specifier_keys() {
+        let mut context = Context::new().unwrap();
+        context.set_host_hooks(Box::new(RelativeResolver));
+        context.add_module_source(
+            "lib/dep.js",
+            b"export const value = 1;",
+            ModuleSourceKind::Js,
+        );
+        let main = install_module(
+            &mut context,
+            "lib/main.js",
+            "import { value } from './dep.js';\nexport function seen() { return value; }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+        context.set_host_hooks(Box::new(RelativeResolver));
+        assert_eq!(
+            context.module_dependencies("lib/main.js").unwrap(),
+            vec!["lib/dep.js".to_owned()]
+        );
+        assert_eq!(
+            context.module_importers("lib/dep.js").unwrap(),
+            vec!["lib/main.js".to_owned()]
+        );
+        context
+            .replace_modules(&[ModuleUpdate::new("lib/dep.js", "export const value = 5;")])
+            .expect("replace by resolved key");
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(5.0)
+        );
+    }
+
+    #[test]
+    fn replacement_preserves_import_meta_identity() {
+        let mut context = Context::new().unwrap();
+        let dep = install_module(
+            &mut context,
+            "dep.js",
+            "export const value = 1;\nexport const meta = import.meta;",
+        );
+        let main = install_module(
+            &mut context,
+            "main.js",
+            "import { value } from 'dep.js';\nexport function seen() { return value; }",
+        );
+        evaluate_entry(&mut context, "mainNs", &main);
+        let namespace = context
+            .module_namespace(&dep, ModuleNamespacePhase::Evaluation)
+            .unwrap();
+        context.set_global("depNs", namespace).unwrap();
+        context.eval("globalThis.oldMeta = depNs.meta").unwrap();
+        context
+            .replace_modules(&[ModuleUpdate::new(
+                "dep.js",
+                "export const value = 2;\nexport const meta = import.meta;",
+            )])
+            .expect("replace");
+        assert_eq!(
+            context
+                .eval("globalThis.oldMeta === depNs.meta")
+                .unwrap()
+                .as_boolean(),
+            Some(true),
+            "import.meta keeps its identity across replacement"
+        );
+        assert_eq!(
+            context.eval("mainNs.seen()").unwrap().as_number(),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn replacement_rejects_a_module_with_top_level_await() {
+        let mut context = Context::new().unwrap();
+        let dep = install_module(&mut context, "dep.js", "export const value = 1;\nawait 0;");
+        context.instantiate_module(&dep).unwrap();
+        context.evaluate_module(&dep).unwrap();
+        let error = context
+            .replace_modules(&[ModuleUpdate::new("dep.js", "export const value = 2;")])
+            .expect_err("a TLA module is unsupported");
+        assert!(matches!(
+            error,
+            ModuleReplaceError::UnsupportedModule { .. }
+        ));
     }
 }

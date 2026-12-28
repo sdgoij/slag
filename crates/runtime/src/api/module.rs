@@ -239,7 +239,7 @@ impl Module {
     /// anything the host wrote.
     pub fn source_text(&self) -> Option<String> {
         self.is_source_text_module()
-            .then(|| self.module.source.to_string_lossy())
+            .then(|| self.module.definition().source.to_string_lossy())
     }
 
     /// The record's identity hash (v8::Module::GetIdentityHash), for a host that
@@ -324,7 +324,8 @@ impl Module {
     /// check (`Utils::ApiCheck`, `src/api/api.cc:2340`). A synthetic module has
     /// no source, and its offsets are not source offsets.
     pub fn source_offset_to_location(&self, offset: u32) -> crux::SourceLocation {
-        let text = syntax::SourceText::from_utf16(self.module.source.as_slice().to_vec());
+        let text =
+            syntax::SourceText::from_utf16(self.module.definition().source.as_slice().to_vec());
         text.line_column(offset)
     }
 
@@ -337,6 +338,7 @@ impl Module {
     /// The specifiers the module imports or re-exports, in source order.
     pub fn requested_specifiers(&self) -> Vec<String> {
         self.module
+            .definition()
             .requested_modules
             .iter()
             .map(|request| request.specifier.to_string_lossy())
@@ -346,14 +348,15 @@ impl Module {
     /// How many requests the module has (the length of the array
     /// [`requested_modules`](Self::requested_modules) builds).
     pub fn request_count(&self) -> usize {
-        self.module.requested_modules.len()
+        self.module.definition().requested_modules.len()
     }
 
     /// The request at `index`, without building the whole list
     /// (`v8::Module::GetModuleRequests` reads one element at a time through
     /// its array, which is what this pairs with).
     pub fn request(&self, index: usize) -> Option<ModuleRequest> {
-        let request = self.module.requested_modules.get(index)?;
+        let definition = self.module.definition();
+        let request = definition.requested_modules.get(index)?;
         Some(ModuleRequest {
             specifier: request.specifier.to_string_lossy(),
             attributes: request
@@ -375,6 +378,7 @@ impl Module {
     /// (v8::Module::GetModuleRequests).
     pub fn requested_modules(&self) -> Vec<ModuleRequest> {
         self.module
+            .definition()
             .requested_modules
             .iter()
             .map(|request| ModuleRequest {

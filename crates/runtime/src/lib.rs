@@ -59,7 +59,10 @@ pub use crux::string::JsString;
 pub use crux::typed_array::SharedBuffer;
 pub use crux::value::Value;
 pub use crux::{BigInt, SourceLocation};
-pub use embed::{Context, HostCallbacks, JsModule, JsObject, JsValue, ModuleSourceKind};
+pub use embed::{
+    Context, HostCallbacks, JsModule, JsObject, JsValue, ModuleReplaceError, ModuleSourceKind,
+    ModuleUpdate,
+};
 pub use env::{EnvRecord, EnvRef};
 pub use host::HostHooks;
 pub use parser::{JsxConfig, JsxConfigError, JsxFragment, JsxPath, JsxTransform};

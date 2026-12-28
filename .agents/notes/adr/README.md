@@ -69,6 +69,7 @@ Positive and negative. The cost that was accepted, and what it rules out.
 | [016](016-tier-and-perf-gate.md) | A body compiles past a work gate and within a step cap; a perf change is judged per row against a referee | Accepted (gate and router landed; lifetime admission is open) |
 | [017](017-portability.md) | The engine is std plus audited leaf crates; heavier dependencies are opt-in, gated by `deny.toml` | Accepted |
 | [018](018-unicode-tables.md) | The RegExp property tables are generated from `test262` and checked in, not built at compile time | Accepted |
+| [019](019-module-hot-replacement.md) | Development-only module hot replacement stages a batch, validates stable exports, evaluates synchronously and retargets importer bindings at commit | Accepted |
 
 The initial extraction from the archived `../../../.notes/` is complete. A new
 decision that is expensive to reverse takes the next number; a decision that

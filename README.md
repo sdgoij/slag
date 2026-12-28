@@ -193,6 +193,18 @@ back in the order they were written, with `JsModule::name` naming the specifier
 they were compiled under. No host callbacks travel: delete the `console` and
 timers `Context::new` installs before writing.
 
+For development hot replacement, `Context::replace_modules(&[ModuleUpdate])`
+stages a batch of updated JavaScript modules, links and evaluates them
+synchronously over the staged graph and the unchanged live graph, requires every
+updated module's export interface to stay the same, and commits by swapping each
+record's definition and environment while retargeting existing importers'
+indirect bindings. Module identity, cached namespace objects and `import.meta`
+are preserved; a failed stage leaves the old graph intact. Newly imported
+modules come from sources registered with `Context::add_module_source`.
+`Context::module_dependencies` and `Context::module_importers` expose the
+resolved static graph (canonical specifier keys) for planning updates. The
+semantics are recorded in `.agents/notes/adr/019-module-hot-replacement.md`.
+
 For declarative
 UI, `Context::install_rlx` installs a small virtual-element layer — `rlx.h`
 trees driven frame-by-frame with `rlx.present`, retained per-path state via

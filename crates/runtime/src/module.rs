@@ -3,6 +3,7 @@
 //! import.meta, and JSON modules.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -27,7 +28,7 @@ use syntax::ast::{
 use crate::agent::Agent;
 use crate::async_await::AsyncFunctionState;
 use crate::context::{ExecutionContext, ScriptOrModule};
-use crate::env::{EnvRef, create_import_binding, new_module_environment};
+use crate::env::{EnvRecord, EnvRef, create_import_binding, new_module_environment};
 use crate::flow::Completion;
 use crate::ir::{Suspension, VmOutcome};
 use crate::realm::Realm;
@@ -104,13 +105,59 @@ pub struct ExportEntry {
     pub local_name: Option<crux::AtomId>,
 }
 
+/// The replaceable definition of a source text module: its parsed AST, its
+/// source text and its import/export records. Keeping the definition in one
+/// cell lets a development hot replacement swap a module's code at commit while
+/// the record itself (its handle, namespace object and `import.meta`) keeps its
+/// identity.
+#[derive(Debug)]
+pub struct ModuleDefinition {
+    pub code: Module,
+    /// The exact source text, for `Function.prototype.toString`.
+    pub source: JsString,
+    pub requested_modules: Vec<ModuleRequest>,
+    /// (module specifier, entry, phase) of each import.
+    pub import_entries: Vec<ModuleImport>,
+    pub local_export_entries: Vec<ExportEntry>,
+    pub indirect_export_entries: Vec<ExportEntry>,
+    pub star_export_entries: Vec<ExportEntry>,
+}
+
+impl Trace for ModuleDefinition {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        // The module source and the module-record strings (specifiers, import
+        // attributes, export names) are JsStrings: a rope's children are heap
+        // edges. `code` is the parsed AST (plain data), and the attribute keys
+        // and export names copied out of it are plain too — an owned
+        // `Arc<[u16]>` carries no heap edge to trace.
+        self.source.trace(visit);
+        for request in &self.requested_modules {
+            request.specifier.trace(visit);
+            for (_, value) in &request.attributes {
+                value.trace(visit);
+            }
+        }
+        for (specifier, _, _) in &self.import_entries {
+            specifier.trace(visit);
+        }
+        for entry in self
+            .local_export_entries
+            .iter()
+            .chain(&self.indirect_export_entries)
+            .chain(&self.star_export_entries)
+        {
+            if let Some(request) = &entry.module_request {
+                request.trace(visit);
+            }
+        }
+    }
+}
+
 /// A Source Text Module Record.
 #[derive(Debug)]
 pub struct SourceTextModule {
     pub realm: Handle<Realm>,
-    pub code: Module,
-    /// The exact source text, for `Function.prototype.toString`.
-    pub source: JsString,
+    pub(crate) definition: RefCell<ModuleDefinition>,
     /// The name the code was compiled under — the host's `ScriptOrigin`
     /// resource name, or the specifier a host-provided source was resolved
     /// under — recorded for the same reason V8's `Script` records one: a stack
@@ -145,12 +192,6 @@ pub struct SourceTextModule {
     /// the only place the engine knows where the body is. `None` while the body
     /// is running or after it has settled.
     pub stalled_await: RefCell<Option<Span>>,
-    pub requested_modules: Vec<ModuleRequest>,
-    /// (module specifier, entry, phase) of each import.
-    pub import_entries: Vec<ModuleImport>,
-    pub local_export_entries: Vec<ExportEntry>,
-    pub indirect_export_entries: Vec<ExportEntry>,
-    pub star_export_entries: Vec<ExportEntry>,
     pub top_level_capability: RefCell<Option<crate::promise::PromiseCapability>>,
     /// A synthetic module's evaluation promise — what its steps answered —
     /// kept so a second evaluation answers the same promise instead of running
@@ -189,32 +230,16 @@ impl Trace for SourceTextModule {
         self.import_meta.trace(visit);
         self.module_source.trace(visit);
         self.deferred_namespace.trace(visit);
-        // The module source and the module-record strings (specifiers, import
-        // attributes, export names) are JsStrings: a rope's children are heap
-        // edges. `code` is the parsed AST (plain data), and the attribute keys
-        // and export names copied out of it are plain too — an owned
-        // `Arc<[u16]>` carries no heap edge to trace.
-        self.source.trace(visit);
+        self.definition.trace(visit);
         self.name.trace(visit);
-        for request in &self.requested_modules {
-            request.specifier.trace(visit);
-            for (_, value) in &request.attributes {
-                value.trace(visit);
-            }
-        }
-        for (specifier, _, _) in &self.import_entries {
-            specifier.trace(visit);
-        }
-        for entry in self
-            .local_export_entries
-            .iter()
-            .chain(&self.indirect_export_entries)
-            .chain(&self.star_export_entries)
-        {
-            if let Some(request) = &entry.module_request {
-                request.trace(visit);
-            }
-        }
+    }
+}
+
+impl SourceTextModule {
+    /// The module's current definition: its AST, source text and import/export
+    /// records. A hot replacement replaces the whole cell at commit.
+    pub fn definition(&self) -> std::cell::Ref<'_, ModuleDefinition> {
+        self.definition.borrow()
     }
 }
 
@@ -322,6 +347,34 @@ struct ModuleRecords {
     local_export_entries: Vec<ExportEntry>,
     indirect_export_entries: Vec<ExportEntry>,
     star_export_entries: Vec<ExportEntry>,
+}
+
+/// The staged module records of an in-progress hot replacement. While it is
+/// installed, [`host_resolve_imported_module`] resolves a staged key to its
+/// staged record, so linking and evaluating the staged graph never touches the
+/// live graph's records.
+#[derive(Debug, Default)]
+pub(crate) struct ModuleStaging {
+    pub(crate) modules: std::collections::HashMap<JsString, Handle<SourceTextModule>>,
+}
+
+impl Trace for ModuleStaging {
+    fn trace(&self, visit: &mut dyn FnMut(GcAny)) {
+        for (key, module) in &self.modules {
+            key.trace(visit);
+            module.trace(visit);
+        }
+    }
+}
+
+fn empty_module_records() -> ModuleRecords {
+    ModuleRecords {
+        requested_modules: Vec::new(),
+        import_entries: Vec::new(),
+        local_export_entries: Vec::new(),
+        indirect_export_entries: Vec::new(),
+        star_export_entries: Vec::new(),
+    }
 }
 
 /// Parse a module source into a Source Text Module Record. The module kind
@@ -436,6 +489,18 @@ pub(crate) fn parse_module_of_kind(
     ))
 }
 
+fn module_definition(code: Module, source: JsString, records: ModuleRecords) -> ModuleDefinition {
+    ModuleDefinition {
+        code,
+        source,
+        requested_modules: records.requested_modules,
+        import_entries: records.import_entries,
+        local_export_entries: records.local_export_entries,
+        indirect_export_entries: records.indirect_export_entries,
+        star_export_entries: records.star_export_entries,
+    }
+}
+
 /// Install a JavaScript module the host already parsed, so a run costs no lexing
 /// or parsing. The AST is plain data (its text is owned `Arc<[u16]>`), which is
 /// what lets a compile pool parse on a worker and install here — the record, its
@@ -488,19 +553,13 @@ fn module_record(
 ) -> Handle<SourceTextModule> {
     Handle::new(SourceTextModule {
         realm,
-        code,
-        source,
+        definition: RefCell::new(module_definition(code, source, records)),
         name,
         kind,
         jsx,
         status: RefCell::new(ModuleStatus::Unlinked),
         environment: RefCell::new(None),
         namespace: RefCell::new(None),
-        requested_modules: records.requested_modules,
-        import_entries: records.import_entries,
-        local_export_entries: records.local_export_entries,
-        indirect_export_entries: records.indirect_export_entries,
-        star_export_entries: records.star_export_entries,
         top_level_capability: RefCell::new(None),
         synthetic_result: RefCell::new(None),
         synthetic: None,
@@ -578,19 +637,17 @@ pub fn synthetic_module_create(
         realm,
         // An empty program: a synthetic module has no statements, which is
         // what `module_has_tla` and the other AST readers see of it.
-        code: parser::parse_module("")?,
-        source: JsString::from_utf8(""),
+        definition: RefCell::new(module_definition(
+            parser::parse_module("")?,
+            JsString::from_utf8(""),
+            empty_module_records(),
+        )),
         name: Some(name.clone()),
         kind: ModuleKind::Js,
         jsx: None,
         status: RefCell::new(ModuleStatus::Unlinked),
         environment: RefCell::new(None),
         namespace: RefCell::new(None),
-        requested_modules: Vec::new(),
-        import_entries: Vec::new(),
-        local_export_entries: Vec::new(),
-        indirect_export_entries: Vec::new(),
-        star_export_entries: Vec::new(),
         top_level_capability: RefCell::new(None),
         synthetic_result: RefCell::new(None),
         synthetic: Some(SyntheticModule {
@@ -646,19 +703,17 @@ pub fn synthetic_module_restore(
         realm,
         // An empty program, exactly as `synthetic_module_create` makes: a
         // synthetic module has no statements.
-        code: parser::parse_module("")?,
-        source: JsString::from_utf8(""),
+        definition: RefCell::new(module_definition(
+            parser::parse_module("")?,
+            JsString::from_utf8(""),
+            empty_module_records(),
+        )),
         name: Some(name.clone()),
         kind: ModuleKind::Js,
         jsx: None,
         status: RefCell::new(ModuleStatus::Unlinked),
         environment: RefCell::new(None),
         namespace: RefCell::new(None),
-        requested_modules: Vec::new(),
-        import_entries: Vec::new(),
-        local_export_entries: Vec::new(),
-        indirect_export_entries: Vec::new(),
-        star_export_entries: Vec::new(),
         top_level_capability: RefCell::new(None),
         synthetic_result: RefCell::new(None),
         synthetic: Some(SyntheticModule {
@@ -874,6 +929,13 @@ pub fn host_resolve_imported_module(
     // specifier is only reachable when the resolver declines.
     let resolved = crate::host::resolve_imported_specifier(agent, specifier, referrer);
     let key = resolved.as_ref().unwrap_or(specifier);
+    // A development hot replacement overlays staged records on the live graph:
+    // an updated (or newly discovered) module resolves to its staged record,
+    // while every unchanged module falls through to `loaded_modules`.
+    let staging = agent.roots.module_staging.borrow().is_some();
+    if staging && let Some(module) = staged_module(agent, key) {
+        return Ok(module);
+    }
     if let Some(module) = realm.loaded_modules.borrow().get(key) {
         return Ok(*module);
     }
@@ -886,11 +948,15 @@ pub fn host_resolve_imported_module(
     if let Some(loaded) = crate::host::resolve_imported_module(agent, key, &attributes_view) {
         let module = loaded?;
         let handle = module.handle();
-        crux::heap::write_barrier_handle(&*realm, handle);
-        realm
-            .loaded_modules
-            .borrow_mut()
-            .insert(key.clone(), handle);
+        if staging {
+            stage_module(agent, key.clone(), handle);
+        } else {
+            crux::heap::write_barrier_handle(&*realm, handle);
+            realm
+                .loaded_modules
+                .borrow_mut()
+                .insert(key.clone(), handle);
+        }
         return Ok(handle);
     }
     let source = agent
@@ -912,12 +978,31 @@ pub fn host_resolve_imported_module(
     let jsx = source.jsx.clone().or_else(|| agent.jsx_config().cloned());
     let kind = module_kind(agent, key, attributes);
     let module = parse_module_of_kind(agent, key, Some(key), &source_text, kind, jsx.as_ref())?;
-    crux::heap::write_barrier_handle(&*realm, module);
-    realm
-        .loaded_modules
-        .borrow_mut()
-        .insert(key.clone(), module);
+    if staging {
+        stage_module(agent, key.clone(), module);
+    } else {
+        crux::heap::write_barrier_handle(&*realm, module);
+        realm
+            .loaded_modules
+            .borrow_mut()
+            .insert(key.clone(), module);
+    }
     Ok(module)
+}
+
+fn staged_module(agent: &Agent, key: &JsString) -> Option<Handle<SourceTextModule>> {
+    agent
+        .roots
+        .module_staging
+        .borrow()
+        .as_ref()
+        .and_then(|staging| staging.modules.get(key).copied())
+}
+
+fn stage_module(agent: &Agent, key: JsString, module: Handle<SourceTextModule>) {
+    if let Some(staging) = agent.roots.module_staging.borrow_mut().as_mut() {
+        staging.modules.insert(key, module);
+    }
 }
 
 /// Collect the import and export entries of a module's AST.
@@ -1241,7 +1326,7 @@ pub fn module_declaration_instantiation(
     // host error that aborts before any export resolution runs, so an
     // unresolvable specifier surfaces ahead of a transitive linking error
     // (`source-phase-import/import-source.js`).
-    let requested = module.requested_modules.clone();
+    let requested = module.definition().requested_modules.clone();
     let mut resolved: Vec<Handle<SourceTextModule>> = Vec::with_capacity(requested.len());
     for request in &requested {
         let imported = host_resolve_imported_module(
@@ -1261,7 +1346,7 @@ pub fn module_declaration_instantiation(
     // source-phase import binds the imported module's ModuleSource object
     // (spec 16.2.2.4 step 28); a deferred import binds the deferred namespace
     // (lazily evaluated on access).
-    let imports = module.import_entries.clone();
+    let imports = module.definition().import_entries.clone();
     for (specifier, entry, phase) in imports {
         let imported = host_resolve_imported_module(agent, &specifier, module.name.as_ref(), &[])?;
         module_declaration_instantiation(agent, &imported)?;
@@ -1384,7 +1469,7 @@ pub fn module_declaration_instantiation(
     instantiate_module_declarations(agent, module, &env)?;
 
     // Local export bindings.
-    let local_exports = module.local_export_entries.clone();
+    let local_exports = module.definition().local_export_entries.clone();
     for export in &local_exports {
         if let Some(module_request) = &export.module_request {
             // `export * as ns from ...`: bind the imported module's namespace
@@ -1412,7 +1497,7 @@ pub fn module_declaration_instantiation(
     // validates that each re-export resolves; the binding itself is read
     // through ResolveExport at namespace access time (spec 16.2.1.7.3.1
     // step 1).
-    let indirect_exports = module.indirect_export_entries.clone();
+    let indirect_exports = module.definition().indirect_export_entries.clone();
     for export in &indirect_exports {
         let specifier = export.module_request.as_ref().ok_or_else(|| {
             JsError::new(ErrorKind::TypeError, "indirect export has no module".into())
@@ -1576,7 +1661,8 @@ fn instantiate_module_declarations(
             }
             // The function's own source span, not the whole module text
             // (Function.prototype.toString, spec 20.2.3.5).
-            let module_text = module.source.as_slice();
+            let module_source = module.definition().source.clone();
+            let module_text = module_source.as_slice();
             let (start, end) = (function.span.start as usize, function.span.end as usize);
             let source = (start < end && end <= module_text.len())
                 .then(|| JsString::from_utf16(&module_text[start..end]));
@@ -1604,7 +1690,7 @@ fn instantiate_module_declarations(
             {
                 record.declaring_script_or_module =
                     Some(crate::context::ScriptOrModule::Module(*module));
-                record.set_parse_text(module.source.clone());
+                record.set_parse_text(module_source.clone());
             }
             env.initialize_binding(&name, func)?;
         }
@@ -1650,13 +1736,16 @@ fn instantiate_module_declarations(
     // the temporal dead zone until the module body evaluates it (spec
     // 15.2.3.11 InitializeBoundName). A default function/class declaration
     // was already instantiated and bound by the earlier loops.
-    for export in &module.local_export_entries {
-        if let Some(local) = export.local_name
-            && crux::lookup(local) == JsString::from_utf8("*default*")
-        {
-            let name = JsString::from_utf8("*default*");
-            if !env.has_binding(&name)? {
-                env.create_mutable_binding(&name, false)?;
+    {
+        let definition = module.definition();
+        for export in &definition.local_export_entries {
+            if let Some(local) = export.local_name
+                && crux::lookup(local) == JsString::from_utf8("*default*")
+            {
+                let name = JsString::from_utf8("*default*");
+                if !env.has_binding(&name)? {
+                    env.create_mutable_binding(&name, false)?;
+                }
             }
         }
     }
@@ -1666,7 +1755,8 @@ fn instantiate_module_declarations(
 /// The module's executable statements (declarations of `export ...` included).
 fn module_statements(module: &Handle<SourceTextModule>) -> Vec<Stmt> {
     let mut stmts = Vec::new();
-    for item in &module.code.body {
+    let definition = module.definition();
+    for item in &definition.code.body {
         match item {
             ModuleItem::Stmt(stmt) => stmts.push(stmt.clone()),
             ModuleItem::Export(ExportDecl::Declaration(stmt)) => stmts.push(stmt.clone()),
@@ -1800,7 +1890,7 @@ pub fn module_evaluation(
     // Evaluate the module's dependencies depth-first (spec 16.2.1.6.1.3.1
     // steps 11-12). A dependency that is already evaluating is a cycle: its
     // body finishes on the current evaluation stack, so it is skipped here.
-    let dependencies = module.requested_modules.clone();
+    let dependencies = module.definition().requested_modules.clone();
     let dependencies_result = (|| -> Result<(), JsError> {
         // A source- or deferred-phase request is not evaluated by the wave
         // (`import source`/`import defer` do not evaluate their target). A
@@ -1973,7 +2063,7 @@ fn execute_module_body(
         lexical_environment: env,
         variable_environment: env,
         private_environment: None,
-        source: Some(std::rc::Rc::new(module.source.clone())),
+        source: Some(std::rc::Rc::new(module.definition().source.clone())),
         annex_b_hoistable: Default::default(),
         arguments_state: Default::default(),
         position: None,
@@ -2845,7 +2935,7 @@ fn module_sync_ready(
     if module_has_tla(agent, module)? {
         return Ok(false);
     }
-    let requested = module.requested_modules.clone();
+    let requested = module.definition().requested_modules.clone();
     for request in &requested {
         let imported =
             host_resolve_imported_module(agent, &request.specifier, module.name.as_ref(), &[])?;
@@ -2969,7 +3059,8 @@ pub fn module_graph_has_tla(
         let mut reached = Vec::new();
         {
             let loaded = module.realm.loaded_modules.borrow();
-            for request in &module.requested_modules {
+            let definition = module.definition();
+            for request in &definition.requested_modules {
                 if let Some(reached_module) = loaded.get(&request.specifier) {
                     reached.push(*reached_module);
                 }
@@ -3036,7 +3127,8 @@ fn collect_stalled(
     }
     let reached = {
         let loaded = module.realm.loaded_modules.borrow();
-        module
+        let definition = module.definition();
+        definition
             .requested_modules
             .iter()
             .filter(|request| request.phase == ImportPhase::Import)
@@ -3324,7 +3416,7 @@ fn gather_async_transitive_dependencies(
         result.push(*module);
         return Ok(result);
     }
-    let requested = module.requested_modules.clone();
+    let requested = module.definition().requested_modules.clone();
     for request in &requested {
         let imported =
             host_resolve_imported_module(agent, &request.specifier, module.name.as_ref(), &[])?;
@@ -3354,27 +3446,29 @@ fn collect_exported_names(
         return Ok(());
     }
     stack.push(*module);
-    for export in &module.local_export_entries {
+    let definition = module.definition();
+    for export in &definition.local_export_entries {
         if let Ok(name) = export_name_string(export.export_name.as_ref())
             && !out.contains(&name)
         {
             out.push(name);
         }
     }
-    for export in &module.indirect_export_entries {
+    for export in &definition.indirect_export_entries {
         if let Ok(name) = export_name_string(export.export_name.as_ref())
             && !out.contains(&name)
         {
             out.push(name);
         }
     }
-    for export in &module.star_export_entries {
+    for export in &definition.star_export_entries {
         let specifier = export.module_request.as_ref().ok_or_else(|| {
             JsError::new(ErrorKind::TypeError, "star export has no module".into())
         })?;
         let imported = host_resolve_imported_module(agent, specifier, module.name.as_ref(), &[])?;
         collect_exported_names(agent, &imported, stack, out)?;
     }
+    drop(definition);
     stack.pop();
     Ok(())
 }
@@ -3445,7 +3539,8 @@ fn resolve_export(
             .any(|declared| declared == name)
             .then(|| ResolvedBinding::Local(*module, name.clone())));
     }
-    for export in &module.local_export_entries {
+    let definition = module.definition();
+    for export in &definition.local_export_entries {
         if export_name_string(export.export_name.as_ref())
             .ok()
             .as_ref()
@@ -3463,7 +3558,7 @@ fn resolve_export(
             return Ok(Some(ResolvedBinding::Namespace(imported)));
         }
     }
-    for export in &module.indirect_export_entries {
+    for export in &definition.indirect_export_entries {
         if export_name_string(export.export_name.as_ref())
             .ok()
             .as_ref()
@@ -3500,7 +3595,7 @@ fn resolve_export(
         return Ok(None);
     }
     let mut star_resolution: Option<ResolvedBinding> = None;
-    for export in &module.star_export_entries {
+    for export in &definition.star_export_entries {
         let specifier = export.module_request.as_ref().ok_or_else(|| {
             JsError::new(ErrorKind::TypeError, "star export has no module".into())
         })?;
@@ -3571,6 +3666,748 @@ pub fn resolve_export_for_host(
             None => ResolvedExport::NotFound,
         },
     )
+}
+
+/// The normalized target of an export resolution, compared across a staged
+/// update. Module identities are normalized to the handle that will remain
+/// the module's identity after commit (an updated staged record maps to its
+/// old handle; a brand-new staged record keeps its own).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportTarget {
+    Local(usize, JsString),
+    Namespace(usize),
+    DeferredNamespace(usize),
+    Source(usize),
+}
+
+impl ExportTarget {
+    fn from_binding(
+        binding: Option<ResolvedBinding>,
+        aliases: &HashMap<usize, Handle<SourceTextModule>>,
+    ) -> Option<Self> {
+        let identity = |module: Handle<SourceTextModule>| -> usize {
+            let address = module.as_any().addr();
+            aliases
+                .get(&address)
+                .map_or(address, |old| old.as_any().addr())
+        };
+        match binding {
+            Some(ResolvedBinding::Local(module, name)) => Some(Self::Local(identity(module), name)),
+            Some(ResolvedBinding::Namespace(module)) => Some(Self::Namespace(identity(module))),
+            Some(ResolvedBinding::DeferredNamespace(module)) => {
+                Some(Self::DeferredNamespace(identity(module)))
+            }
+            Some(ResolvedBinding::Source(module)) => Some(Self::Source(identity(module))),
+            None => None,
+        }
+    }
+}
+
+type ExportInterface = BTreeMap<Vec<u16>, (JsString, Option<ExportTarget>)>;
+
+fn module_export_interface(
+    agent: &mut Agent,
+    module: &Handle<SourceTextModule>,
+    aliases: &HashMap<usize, Handle<SourceTextModule>>,
+) -> Result<ExportInterface, JsError> {
+    let mut names = Vec::new();
+    let mut stack = Vec::new();
+    collect_exported_names(agent, module, &mut stack, &mut names)?;
+    names.sort_by(|left, right| left.as_slice().cmp(right.as_slice()));
+    names.dedup();
+    let mut interface = ExportInterface::new();
+    for name in names {
+        let mut resolve_set = Vec::new();
+        let binding = resolve_export(agent, module, &name, &mut resolve_set)?;
+        interface.insert(
+            name.as_slice().to_vec(),
+            (name, ExportTarget::from_binding(binding, aliases)),
+        );
+    }
+    Ok(interface)
+}
+
+fn compare_export_interfaces(old: &ExportInterface, new: &ExportInterface) -> Result<(), String> {
+    for (key, (_, new_target)) in new {
+        let name = String::from_utf16_lossy(key);
+        match old.get(key) {
+            None => return Err(format!("export `{name}` was added")),
+            Some((_, old_target)) if old_target != new_target => {
+                return Err(format!("export `{name}` resolves to a different binding"));
+            }
+            Some(_) => {}
+        }
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            let name = String::from_utf16_lossy(key);
+            return Err(format!("export `{name}` was removed"));
+        }
+    }
+    Ok(())
+}
+
+struct ReplacePair {
+    key: JsString,
+    specifier: String,
+    old: Handle<SourceTextModule>,
+    staged: Handle<SourceTextModule>,
+    old_interface: ExportInterface,
+}
+
+fn replace_js_error(specifier: &str, error: JsError) -> crate::embed::ModuleReplaceError {
+    crate::embed::ModuleReplaceError::Js {
+        specifier: specifier.to_owned(),
+        error,
+    }
+}
+
+fn is_staged(staging: &ModuleStaging, module: &Handle<SourceTextModule>) -> bool {
+    staging
+        .modules
+        .values()
+        .any(|staged| Handle::ptr_eq(*staged, *module))
+}
+
+fn commit_handle(
+    module: Handle<SourceTextModule>,
+    aliases: &HashMap<usize, Handle<SourceTextModule>>,
+) -> Handle<SourceTextModule> {
+    aliases
+        .get(&module.as_any().addr())
+        .copied()
+        .unwrap_or(module)
+}
+
+fn value_object_id(value: Value) -> Option<u64> {
+    value.as_object().map(|object| object.id())
+}
+
+/// Restore the value-object maps that staging temporarily pointed at a staged
+/// record for an updated module, and adopt a staged namespace/import meta when
+/// the old record had none (only on commit).
+fn settle_updated_value_maps(agent: &Agent, pair: &ReplacePair, commit: bool) {
+    let old = pair.old;
+    let staged = pair.staged;
+    let old_namespace = *old.namespace.borrow();
+    if let Some(value) = old_namespace {
+        if let Some(id) = value_object_id(value) {
+            agent.roots.module_namespaces.borrow_mut().insert(id, old);
+        }
+    } else if commit {
+        let staged_namespace = *staged.namespace.borrow();
+        if let Some(value) = staged_namespace {
+            crux::heap::write_barrier(&*old, value);
+            old.namespace.replace(Some(value));
+            if let Some(id) = value_object_id(value) {
+                agent.roots.module_namespaces.borrow_mut().insert(id, old);
+            }
+        }
+    }
+    let old_deferred = *old.deferred_namespace.borrow();
+    if let Some(value) = old_deferred {
+        if let Some(id) = value_object_id(value) {
+            agent.roots.deferred_namespaces.borrow_mut().insert(id, old);
+        }
+    } else if commit {
+        let staged_deferred = *staged.deferred_namespace.borrow();
+        if let Some(value) = staged_deferred {
+            crux::heap::write_barrier(&*old, value);
+            old.deferred_namespace.replace(Some(value));
+            if let Some(id) = value_object_id(value) {
+                agent.roots.deferred_namespaces.borrow_mut().insert(id, old);
+            }
+        }
+    }
+    let old_source = *old.module_source.borrow();
+    if let Some(value) = old_source {
+        if let Some(id) = value_object_id(value) {
+            agent.roots.module_sources.borrow_mut().insert(id, old);
+        }
+    } else if commit {
+        let staged_source = *staged.module_source.borrow();
+        if let Some(value) = staged_source {
+            crux::heap::write_barrier(&*old, value);
+            old.module_source.replace(Some(value));
+            if let Some(id) = value_object_id(value) {
+                agent.roots.module_sources.borrow_mut().insert(id, old);
+            }
+        }
+    }
+    if commit && old.import_meta.borrow().is_none() {
+        let staged_meta = *staged.import_meta.borrow();
+        if let Some(value) = staged_meta {
+            crux::heap::write_barrier(&*old, value);
+            old.import_meta.replace(Some(value));
+        }
+    }
+}
+
+fn remove_staged_value_map_entries(agent: &Agent, staged: &HashSet<usize>) {
+    agent
+        .roots
+        .module_namespaces
+        .borrow_mut()
+        .retain(|_, module| !staged.contains(&module.as_any().addr()));
+    agent
+        .roots
+        .deferred_namespaces
+        .borrow_mut()
+        .retain(|_, module| !staged.contains(&module.as_any().addr()));
+    agent
+        .roots
+        .module_sources
+        .borrow_mut()
+        .retain(|_, module| !staged.contains(&module.as_any().addr()));
+}
+
+fn staged_entries(staging: &ModuleStaging) -> Vec<(JsString, Handle<SourceTextModule>)> {
+    let mut entries: Vec<(JsString, Handle<SourceTextModule>)> = staging
+        .modules
+        .iter()
+        .map(|(key, module)| (key.clone(), *module))
+        .collect();
+    entries.sort_by(|left, right| left.0.as_slice().cmp(right.0.as_slice()));
+    entries
+}
+
+/// Replace a batch of loaded JavaScript modules in place for development hot
+/// replacement. See [`Context::replace_modules`](crate::embed::Context::replace_modules)
+/// for the host-facing contract.
+#[allow(clippy::mutable_key_type)]
+pub(crate) fn replace_modules(
+    agent: &mut Agent,
+    updates: &[crate::embed::ModuleUpdate],
+) -> Result<(), crate::embed::ModuleReplaceError> {
+    use crate::embed::ModuleReplaceError;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let realm = agent.current_realm().map_err(|error| {
+        replace_js_error(
+            updates
+                .first()
+                .map_or("", |update| update.specifier.as_str()),
+            error,
+        )
+    })?;
+    let mut seen_keys: Vec<JsString> = Vec::with_capacity(updates.len());
+    let mut pairs: Vec<ReplacePair> = Vec::with_capacity(updates.len());
+    for update in updates {
+        let key = JsString::from_utf8(&update.specifier);
+        if seen_keys.contains(&key) {
+            return Err(replace_js_error(
+                &update.specifier,
+                JsError::new(
+                    ErrorKind::TypeError,
+                    format!("duplicate module update for `{}`", update.specifier),
+                ),
+            ));
+        }
+        seen_keys.push(key.clone());
+        let old = {
+            let loaded = realm.loaded_modules.borrow();
+            loaded.get(&key).copied()
+        };
+        let Some(old) = old else {
+            return Err(ModuleReplaceError::UnknownModule {
+                specifier: update.specifier.clone(),
+            });
+        };
+        if old.synthetic.is_some() || old.kind != ModuleKind::Js {
+            return Err(ModuleReplaceError::UnsupportedModule {
+                specifier: update.specifier.clone(),
+                reason: "only evaluated JavaScript source text modules can be replaced".into(),
+            });
+        }
+        let unsupported = |reason: &str| ModuleReplaceError::UnsupportedModule {
+            specifier: update.specifier.clone(),
+            reason: reason.into(),
+        };
+        if old.evaluation_error.borrow().is_some() {
+            return Err(unsupported("module has an evaluation error"));
+        }
+        match *old.status.borrow() {
+            ModuleStatus::Evaluated => {}
+            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => {
+                return Err(unsupported("module is currently evaluating"));
+            }
+            ModuleStatus::Unlinked | ModuleStatus::Linking | ModuleStatus::Linked => {
+                return Err(unsupported("module is not evaluated"));
+            }
+        }
+        if agent
+            .roots
+            .module_eval_stack
+            .borrow()
+            .iter()
+            .any(|module| Handle::ptr_eq(*module, old))
+        {
+            return Err(unsupported("module is currently evaluating"));
+        }
+        if let Some(root) = *old.cycle_root.borrow()
+            && (*root.status.borrow() != ModuleStatus::Evaluated
+                || root.evaluation_error.borrow().is_some())
+        {
+            return Err(unsupported("module is part of an active cycle"));
+        }
+        if *old.pending_async.borrow() != 0 {
+            return Err(unsupported("module has pending asynchronous dependencies"));
+        }
+        if module_has_tla(agent, &old)
+            .map_err(|error| replace_js_error(&update.specifier, error))?
+        {
+            return Err(unsupported("module uses top-level await"));
+        }
+        let old_interface = module_export_interface(agent, &old, &HashMap::new())
+            .map_err(|error| replace_js_error(&update.specifier, error))?;
+        let name = old.name.clone();
+        let jsx = old.jsx.clone();
+        let source = JsString::from_utf8(&update.source);
+        let staged = parse_module_of_kind(
+            agent,
+            &key,
+            name.as_ref(),
+            &source,
+            ModuleKind::Js,
+            jsx.as_ref(),
+        )
+        .map_err(|error| replace_js_error(&update.specifier, error))?;
+        if module_has_tla(agent, &staged)
+            .map_err(|error| replace_js_error(&update.specifier, error))?
+        {
+            return Err(unsupported("module uses top-level await"));
+        }
+        pairs.push(ReplacePair {
+            key,
+            specifier: update.specifier.clone(),
+            old,
+            staged,
+            old_interface,
+        });
+    }
+
+    let mut roots = crux::heap::RootScope::new();
+    for pair in &pairs {
+        roots.root_box(pair.old);
+        roots.root_box(pair.staged);
+    }
+    {
+        let mut staging = agent.roots.module_staging.borrow_mut();
+        let modules = pairs
+            .iter()
+            .map(|pair| (pair.key.clone(), pair.staged))
+            .collect();
+        *staging = Some(ModuleStaging { modules });
+    }
+
+    // Point the cached namespace/deferred-namespace/source objects of updated
+    // modules at their staged records while staging runs, so staged code that
+    // reads through a namespace import sees staged values. The old values are
+    // restored (or adopted by the old record) after the batch settles.
+    for pair in &pairs {
+        let old = pair.old;
+        let staged = pair.staged;
+        if let Some(value) = *old.namespace.borrow() {
+            crux::heap::write_barrier(&*staged, value);
+            staged.namespace.replace(Some(value));
+            if let Some(id) = value_object_id(value) {
+                agent
+                    .roots
+                    .module_namespaces
+                    .borrow_mut()
+                    .insert(id, staged);
+            }
+        }
+        if let Some(value) = *old.deferred_namespace.borrow() {
+            crux::heap::write_barrier(&*staged, value);
+            staged.deferred_namespace.replace(Some(value));
+            if let Some(id) = value_object_id(value) {
+                agent
+                    .roots
+                    .deferred_namespaces
+                    .borrow_mut()
+                    .insert(id, staged);
+            }
+        }
+        if let Some(value) = *old.module_source.borrow() {
+            crux::heap::write_barrier(&*staged, value);
+            staged.module_source.replace(Some(value));
+            if let Some(id) = value_object_id(value) {
+                agent.roots.module_sources.borrow_mut().insert(id, staged);
+            }
+        }
+        if let Some(value) = *old.import_meta.borrow() {
+            crux::heap::write_barrier(&*staged, value);
+            staged.import_meta.replace(Some(value));
+        }
+    }
+
+    let aliases: HashMap<usize, Handle<SourceTextModule>> = pairs
+        .iter()
+        .map(|pair| (pair.staged.as_any().addr(), pair.old))
+        .collect();
+
+    let run = (|| -> Result<(), ModuleReplaceError> {
+        // Link every staged module (including modules the staged graph newly
+        // imports and resolved from the registered source table while linking).
+        let mut queue = staged_entries(agent.roots.module_staging.borrow().as_ref().ok_or_else(
+            || replace_js_error("", JsError::new(ErrorKind::TypeError, "no staging".into())),
+        )?);
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let (key, module) = queue[cursor].clone();
+            cursor += 1;
+            module_declaration_instantiation(agent, &module)
+                .map_err(|error| replace_js_error(&key.to_string_lossy(), error))?;
+            let snapshot = {
+                let mut current = Vec::new();
+                if let Some(staging) = agent.roots.module_staging.borrow().as_ref() {
+                    current = staged_entries(staging);
+                }
+                current
+            };
+            for (key, staged) in snapshot {
+                if !queue
+                    .iter()
+                    .any(|(_, queued)| Handle::ptr_eq(*queued, staged))
+                {
+                    queue.push((key, staged));
+                }
+            }
+        }
+
+        // The export interface of every updated module must be unchanged.
+        for pair in &pairs {
+            let new_interface = module_export_interface(agent, &pair.staged, &aliases)
+                .map_err(|error| replace_js_error(&pair.specifier, error))?;
+            if let Err(reason) = compare_export_interfaces(&pair.old_interface, &new_interface) {
+                return Err(ModuleReplaceError::IncompatibleExports {
+                    specifier: pair.specifier.clone(),
+                    reason,
+                });
+            }
+        }
+
+        // Every staged module must be synchronously evaluable, and no unchanged
+        // dependency may be mid-evaluation or awaiting a top-level await.
+        for (key, module) in &queue {
+            if module.synthetic.is_some() {
+                return Err(ModuleReplaceError::UnsupportedModule {
+                    specifier: key.to_string_lossy(),
+                    reason: "synthetic modules cannot be replaced".into(),
+                });
+            }
+            if module_has_tla(agent, module)
+                .map_err(|error| replace_js_error(&key.to_string_lossy(), error))?
+            {
+                return Err(ModuleReplaceError::UnsupportedModule {
+                    specifier: key.to_string_lossy(),
+                    reason: "module uses top-level await".into(),
+                });
+            }
+            let requested = module.definition().requested_modules.clone();
+            for request in &requested {
+                let imported = host_resolve_imported_module(
+                    agent,
+                    &request.specifier,
+                    module.name.as_ref(),
+                    &request.attributes,
+                )
+                .map_err(|error| replace_js_error(&key.to_string_lossy(), error))?;
+                let staged = agent
+                    .roots
+                    .module_staging
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|staging| is_staged(staging, &imported));
+                if !staged {
+                    let evaluating = matches!(
+                        *imported.status.borrow(),
+                        ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync
+                    ) || agent
+                        .roots
+                        .module_eval_stack
+                        .borrow()
+                        .iter()
+                        .any(|module| Handle::ptr_eq(*module, imported));
+                    if evaluating {
+                        return Err(ModuleReplaceError::UnsupportedModule {
+                            specifier: key.to_string_lossy(),
+                            reason: "an imported module is currently evaluating".into(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Evaluate the staged graph synchronously. `module_evaluation`
+        // recursively evaluates staged dependencies first, so this follows the
+        // staged dependency graph.
+        for (key, module) in &queue {
+            let status = *module.status.borrow();
+            match status {
+                ModuleStatus::Evaluated => {}
+                ModuleStatus::Linked => {
+                    module_evaluation(agent, module)
+                        .map_err(|error| replace_js_error(&key.to_string_lossy(), error))?;
+                }
+                ModuleStatus::Unlinked => {
+                    module_declaration_instantiation(agent, module)
+                        .map_err(|error| replace_js_error(&key.to_string_lossy(), error))?;
+                    module_evaluation(agent, module)
+                        .map_err(|error| replace_js_error(&key.to_string_lossy(), error))?;
+                }
+                ModuleStatus::Linking
+                | ModuleStatus::Evaluating
+                | ModuleStatus::EvaluatingAsync => {
+                    return Err(ModuleReplaceError::UnsupportedModule {
+                        specifier: key.to_string_lossy(),
+                        reason: "module did not evaluate synchronously".into(),
+                    });
+                }
+            }
+            if let Some(error) = *module.evaluation_error.borrow() {
+                return Err(ModuleReplaceError::Js {
+                    specifier: key.to_string_lossy(),
+                    error: crate::flow::uncaught_error(error),
+                });
+            }
+            if *module.status.borrow() != ModuleStatus::Evaluated {
+                return Err(ModuleReplaceError::UnsupportedModule {
+                    specifier: key.to_string_lossy(),
+                    reason: "module did not evaluate synchronously".into(),
+                });
+            }
+        }
+        Ok(())
+    })();
+
+    let staging = agent
+        .roots
+        .module_staging
+        .borrow_mut()
+        .take()
+        .unwrap_or_default();
+    let all_staged = staged_entries(&staging);
+    for (_, module) in &all_staged {
+        roots.root_box(*module);
+    }
+    let staged_addresses: HashSet<usize> = all_staged
+        .iter()
+        .map(|(_, module)| module.as_any().addr())
+        .collect();
+
+    if let Err(error) = run {
+        for pair in &pairs {
+            settle_updated_value_maps(agent, pair, false);
+        }
+        remove_staged_value_map_entries(agent, &staged_addresses);
+        return Err(error);
+    }
+
+    let mut env_replacements: HashMap<usize, EnvRef> = HashMap::new();
+    let mut new_environments: Vec<EnvRef> = Vec::with_capacity(pairs.len());
+    for pair in &pairs {
+        let prepared = (|| {
+            let old_env = (*pair.old.environment.borrow()).ok_or_else(|| {
+                replace_js_error(
+                    &pair.specifier,
+                    JsError::new(ErrorKind::TypeError, "module is not linked".into()),
+                )
+            })?;
+            let new_env = (*pair.staged.environment.borrow()).ok_or_else(|| {
+                replace_js_error(
+                    &pair.specifier,
+                    JsError::new(ErrorKind::TypeError, "staged module is not linked".into()),
+                )
+            })?;
+            Ok((old_env, new_env))
+        })();
+        let (old_env, new_env) = match prepared {
+            Ok(environments) => environments,
+            Err(error) => {
+                for pair in &pairs {
+                    settle_updated_value_maps(agent, pair, false);
+                }
+                remove_staged_value_map_entries(agent, &staged_addresses);
+                return Err(error);
+            }
+        };
+        env_replacements.insert(old_env.as_any().addr(), new_env);
+        new_environments.push(new_env);
+    }
+
+    for pair in &pairs {
+        settle_updated_value_maps(agent, pair, true);
+    }
+
+    let updated_keys: Vec<JsString> = pairs.iter().map(|pair| pair.key.clone()).collect();
+    let mut new_entries: Vec<(JsString, Handle<SourceTextModule>)> = Vec::new();
+    let mut new_handles: Vec<Handle<SourceTextModule>> = Vec::new();
+    for (key, module) in &all_staged {
+        if updated_keys.contains(key) {
+            continue;
+        }
+        new_entries.push((key.clone(), *module));
+        if !new_handles
+            .iter()
+            .any(|existing| Handle::ptr_eq(*existing, *module))
+        {
+            new_handles.push(*module);
+        }
+    }
+
+    // Retarget existing importers' indirect bindings from each updated module's
+    // old environment to its staged environment.
+    let mut environments: Vec<EnvRef> = Vec::new();
+    let mut seen_environments: Vec<usize> = Vec::new();
+    {
+        let loaded = realm.loaded_modules.borrow();
+        for module in loaded.values() {
+            if let Some(environment) = *module.environment.borrow() {
+                let address = environment.as_any().addr();
+                if !seen_environments.contains(&address) {
+                    seen_environments.push(address);
+                    environments.push(environment);
+                }
+            }
+        }
+    }
+    for (_, module) in &all_staged {
+        if let Some(environment) = *module.environment.borrow() {
+            let address = environment.as_any().addr();
+            if !seen_environments.contains(&address) {
+                seen_environments.push(address);
+                environments.push(environment);
+            }
+        }
+    }
+    let mut touched_environments: Vec<EnvRef> = Vec::new();
+    for environment in &environments {
+        if let EnvRecord::Module(module_env) = &**environment
+            && module_env
+                .declarative
+                .retarget_import_bindings(&env_replacements)
+                > 0
+        {
+            touched_environments.push(*environment);
+        }
+    }
+    for environment in touched_environments {
+        crux::heap::write_barrier_box(&*environment);
+    }
+
+    // Swap each updated module's definition, environment and evaluation state
+    // onto its live record, preserving the cached namespace/import.meta and
+    // module identity.
+    for (pair, new_env) in pairs.iter().zip(new_environments) {
+        pair.old.environment.replace(Some(new_env));
+        std::mem::swap(
+            &mut *pair.old.definition.borrow_mut(),
+            &mut *pair.staged.definition.borrow_mut(),
+        );
+        let status = *pair.staged.status.borrow();
+        pair.old.status.replace(status);
+        let capability = pair.staged.top_level_capability.replace(None);
+        pair.old.top_level_capability.replace(capability);
+        let error = pair.staged.evaluation_error.replace(None);
+        pair.old.evaluation_error.replace(error);
+        let stalled = pair.staged.stalled_await.replace(None);
+        pair.old.stalled_await.replace(stalled);
+        let pending = *pair.staged.pending_async.borrow();
+        *pair.old.pending_async.borrow_mut() = pending;
+        pair.old.async_parents.borrow_mut().clear();
+        let staged_root = *pair.staged.cycle_root.borrow();
+        let translated_root = staged_root.map(|root| commit_handle(root, &aliases));
+        pair.old.cycle_root.replace(translated_root);
+        pair.old.synthetic_result.replace(None);
+        crux::heap::write_barrier_box(&*pair.old);
+    }
+    for module in &new_handles {
+        let staged_root = *module.cycle_root.borrow();
+        if let Some(root) = staged_root {
+            let translated_root = commit_handle(root, &aliases);
+            module.cycle_root.replace(Some(translated_root));
+            crux::heap::write_barrier_box(&**module);
+        }
+    }
+    for (key, module) in &new_entries {
+        crux::heap::write_barrier_handle(&*realm, *module);
+        realm
+            .loaded_modules
+            .borrow_mut()
+            .insert(key.clone(), *module);
+    }
+    Ok(())
+}
+
+fn resolved_request_keys(agent: &Agent, module: &Handle<SourceTextModule>) -> Vec<JsString> {
+    let referrer = module.name.as_ref();
+    let definition = module.definition();
+    let mut keys = Vec::with_capacity(definition.requested_modules.len());
+    for request in &definition.requested_modules {
+        let resolved = crate::host::resolve_imported_specifier(agent, &request.specifier, referrer);
+        let key = resolved.unwrap_or_else(|| request.specifier.clone());
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// The canonical specifier keys `specifier` statically imports or re-exports.
+pub(crate) fn module_dependencies(agent: &Agent, specifier: &str) -> Result<Vec<String>, JsError> {
+    let realm = agent.current_realm()?;
+    let key = JsString::from_utf8(specifier);
+    let module = realm
+        .loaded_modules
+        .borrow()
+        .get(&key)
+        .copied()
+        .ok_or_else(|| {
+            JsError::new(
+                ErrorKind::TypeError,
+                format!("module `{specifier}` is not loaded"),
+            )
+        })?;
+    let mut keys: Vec<String> = resolved_request_keys(agent, &module)
+        .into_iter()
+        .map(|key| key.to_string_lossy())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+/// The canonical keys of loaded modules that statically import or re-export
+/// `specifier`.
+pub(crate) fn module_importers(agent: &Agent, specifier: &str) -> Result<Vec<String>, JsError> {
+    let realm = agent.current_realm()?;
+    let target = JsString::from_utf8(specifier);
+    let loaded: Vec<(JsString, Handle<SourceTextModule>)> = {
+        let loaded = realm.loaded_modules.borrow();
+        if !loaded.contains_key(&target) {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                format!("module `{specifier}` is not loaded"),
+            ));
+        }
+        loaded
+            .iter()
+            .map(|(key, module)| (key.clone(), *module))
+            .collect()
+    };
+    let mut importers = Vec::new();
+    for (key, module) in loaded {
+        let depends = resolved_request_keys(agent, &module).contains(&target);
+        if depends {
+            importers.push(key.to_string_lossy());
+        }
+    }
+    importers.sort();
+    importers.dedup();
+    Ok(importers)
 }
 
 /// Read an exported binding through the module environment (the namespace's
