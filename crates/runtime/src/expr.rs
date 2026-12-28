@@ -1592,6 +1592,101 @@ pub(crate) fn apply_binary(
     }
 }
 
+// Test seam: how many add-chain calls finalized a string builder (one
+// accumulation buffer per chain, regardless of the operand count).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ADD_CHAIN_BUILDERS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Apply a left-associative `+` chain (`((a + b) + c) + ...`) to operands that
+/// have already been evaluated left-to-right.
+///
+/// Semantics match nested `Add` exactly: each pair applies
+/// `ApplyStringOrNumericBinaryOperator` for `+` left to right, so `ToPrimitive`
+/// runs left then right in source order, a Symbol throws where its
+/// `ToString`/`ToNumber` is reached, and BigInt mixed with Number throws as
+/// `BinaryOp::Add` does. The one optimization is allocation: once the running
+/// value is a String, every remaining operand's `ToString` appends to one
+/// code-unit buffer, finalized once (`Small` when it fits, else one `Flat`).
+/// Every append enforces `MAX_STRING_LENGTH` through
+/// [`crux::string::append_units`].
+pub(crate) fn apply_add_chain(agent: &mut Agent, operands: &[Value]) -> Result<Value, JsError> {
+    let Some((&first, rest)) = operands.split_first() else {
+        return Ok(Value::Undefined);
+    };
+    let mut running = first;
+    let mut builder: Option<Vec<u16>> = None;
+    for &operand in rest {
+        if let Some(buffer) = builder.as_mut() {
+            // The running value is already a String primitive, so its
+            // `ToPrimitive`/`ToString` are identity and cannot run user code;
+            // only the next operand's `ToPrimitive` (then `ToString`) runs.
+            let right_prim =
+                crate::context::to_primitive(agent, &operand, ToPrimitiveHint::Default)?;
+            let mut roots = crux::heap::RootScope::new();
+            roots.root_value(right_prim);
+            append_primitive_units(agent, buffer, &right_prim)?;
+            continue;
+        }
+        // One `Add(running, operand)` step, capturing the string result into
+        // the builder instead of allocating an intermediate `JsString`.
+        let mut roots = crux::heap::RootScope::new();
+        roots.root_value(running);
+        roots.root_value(operand);
+        let left_prim = crate::context::to_primitive(agent, &running, ToPrimitiveHint::Default)?;
+        roots.root_value(left_prim);
+        let right_prim = crate::context::to_primitive(agent, &operand, ToPrimitiveHint::Default)?;
+        roots.root_value(right_prim);
+        if matches!(left_prim.kind(), ValueKind::String(_))
+            || matches!(right_prim.kind(), ValueKind::String(_))
+        {
+            let mut buffer = Vec::new();
+            append_primitive_units(agent, &mut buffer, &left_prim)?;
+            append_primitive_units(agent, &mut buffer, &right_prim)?;
+            builder = Some(buffer);
+        } else {
+            running = numeric_add(&left_prim, &right_prim)?;
+        }
+    }
+    match builder {
+        Some(buffer) => {
+            #[cfg(test)]
+            ADD_CHAIN_BUILDERS.with(|count| count.set(count.get() + 1));
+            Ok(Value::String(Handle::new(JsString::from_utf16_vec(buffer))))
+        }
+        None => Ok(running),
+    }
+}
+
+/// Append `prim`'s `ToString` units to a chain builder, avoiding a temporary
+/// `JsString` box for the common String and Number shapes. `prim` must be a
+/// primitive (its `ToPrimitive` already ran); the fallback dispatches the
+/// exact `ToString`, which raises the TypeError for a Symbol.
+fn append_primitive_units(
+    agent: &mut Agent,
+    buffer: &mut Vec<u16>,
+    prim: &Value,
+) -> Result<(), JsError> {
+    match prim.kind() {
+        ValueKind::String(text) => crux::string::append_units(buffer, text.as_slice()),
+        ValueKind::Number(number) => {
+            let mut tmp = [0u16; 22];
+            if let Some(units) = crux::number::integer_units(number, &mut tmp) {
+                crux::string::append_units(buffer, units)
+            } else {
+                let text = crux::number::to_string(number);
+                crux::string::append_units(buffer, text.as_slice())
+            }
+        }
+        _ => {
+            let text = crate::context::to_string(agent, prim)?;
+            crux::string::append_units(buffer, text.as_slice())
+        }
+    }
+}
+
 /// InstanceofOperator (spec 7.3.20): `value instanceof constructor`.
 ///
 /// `pub` so the bridge's `v8::Value::InstanceOf` reuses the operator's own path

@@ -8124,6 +8124,34 @@ impl Vm {
                     };
                     self.stack.push(value);
                 }
+                Step::AddChain { count } => {
+                    let count = *count as usize;
+                    // Operands were evaluated left-to-right and sit in order on
+                    // the stack (first deepest). Pop them into a local buffer
+                    // and root them: the runtime operation applies
+                    // ToPrimitive/ToString, which can run user code and collect
+                    // while the chain is in progress.
+                    let mut inline = [Value::Undefined; 8];
+                    let mut spill: Vec<Value> = Vec::new();
+                    let operands: &[Value] = if count <= inline.len() {
+                        for slot in inline[..count].iter_mut().rev() {
+                            *slot = self.pop();
+                        }
+                        &inline[..count]
+                    } else {
+                        spill.resize(count, Value::Undefined);
+                        for slot in spill.iter_mut().rev() {
+                            *slot = self.pop();
+                        }
+                        &spill
+                    };
+                    let value = {
+                        let mut roots = crux::heap::RootScope::new();
+                        roots.root_slice(operands);
+                        crate::expr::apply_add_chain(agent, operands)?
+                    };
+                    self.stack.push(value);
+                }
                 Step::BinaryImm { op, imm } => {
                     let left = self.pop();
                     // A Number left operand is not a GC edge, and the imm op

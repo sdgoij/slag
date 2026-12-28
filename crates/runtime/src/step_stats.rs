@@ -174,7 +174,9 @@ pub fn tag(step: &Step) -> Bucket {
         | Step::StoreGlobal { .. }
         | Step::FusedStoreGlobal { .. } => Bucket::EnvSlot,
 
-        Step::Binary(_) | Step::BinaryImm { .. } | Step::Unary(_) => Bucket::Arith,
+        Step::Binary(_) | Step::BinaryImm { .. } | Step::Unary(_) | Step::AddChain { .. } => {
+            Bucket::Arith
+        }
 
         Step::GetMemberName { .. }
         | Step::GetMemberComputed
@@ -287,7 +289,7 @@ pub fn tag(step: &Step) -> Bucket {
 /// needs the per-variant counts per row, which the bucket histogram cannot
 /// give.
 #[cfg(feature = "step-stats")]
-pub const VARIANT_COUNT: usize = 239;
+pub const VARIANT_COUNT: usize = 240;
 
 /// The variant names, indexed like [`variant_index`].
 #[cfg(feature = "step-stats")]
@@ -531,6 +533,7 @@ pub const VARIANT_NAMES: [&str; VARIANT_COUNT] = [
     "PushConst",
     "ConstructFast",
     "DeferArguments",
+    "AddChain",
 ];
 
 /// The index [`count_step`] counts `step` under. The match is exhaustive,
@@ -777,6 +780,7 @@ pub fn variant_index(step: &Step) -> usize {
         Step::PushConst(_) => 236,
         Step::ConstructFast { .. } => 237,
         Step::DeferArguments => 238,
+        Step::AddChain { .. } => 239,
     }
 }
 

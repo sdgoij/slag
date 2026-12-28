@@ -759,6 +759,8 @@ fn stack_delta(step: &Step) -> Result<i32, Unsupported> {
         | Step::SetCompletion
         | Step::StoreContextSlot { .. }
         | Step::InitContextSlot { .. } => -1,
+        // An add-chain pops `count` operands and pushes one result.
+        Step::AddChain { count } => -(*count as i32) + 1,
         // `BinaryImm` pops its left operand and pushes the result, a member
         // read pops the receiver and pushes the value, and a substitution's
         // `ToString` fence replaces the top (it is a pop *and* a push — the
@@ -1797,6 +1799,28 @@ fn emit_step(
             let right = stack.pop().ok_or(Unsupported::Stack)?;
             let left = stack.pop().ok_or(Unsupported::Stack)?;
             emit_binary(builder, block, stack, *op, left, right)?;
+        }
+        // A folded left-associative `+` chain: the operands are already
+        // evaluated (their SSA values are on the stack). Expand it into the
+        // equivalent left-to-right sequence of `Op::Add` instructions; the
+        // number fast path and `BinarySlow` fallback preserve the exact `+`
+        // semantics. The string-buffer fold is the per-step/interpreter
+        // path's optimization; the optimizing tier keeps the nested form.
+        Step::AddChain { count } => {
+            let count = *count as usize;
+            if stack.len() < count {
+                return Err(Unsupported::Stack);
+            }
+            let operands = stack.split_off(stack.len() - count);
+            let mut iter = operands.into_iter();
+            let Some(mut acc) = iter.next() else {
+                return Err(Unsupported::Stack);
+            };
+            for right in iter {
+                emit_binary(builder, block, stack, BinaryOp::Add, acc, right)?;
+                acc = stack.pop().ok_or(Unsupported::Stack)?;
+            }
+            stack.push(acc);
         }
         Step::BinaryImm { op, imm } => {
             let left = stack.pop().ok_or(Unsupported::Stack)?;

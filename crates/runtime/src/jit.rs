@@ -1907,6 +1907,11 @@ pub struct JitSlowPaths {
     /// the per-step tier, the end of the argument run in the optimizing tier).
     pub construct_args:
         extern "C" fn(ctx: *mut c_void, callee: u64, args: *mut u64, argc: u64, sp: u64) -> u64,
+    /// `Step::AddChain`: a left-associative `+` chain whose `count` operands
+    /// sit in the rooted working region at `args` (first operand lowest). The
+    /// runtime applies the exact left-to-right `+` semantics and returns the
+    /// result value, building one string buffer for the string suffix.
+    pub add_chain: extern "C" fn(ctx: *mut c_void, args: *mut u64, count: u64) -> u64,
 }
 
 /// Print the closure-creation phase instrument's per-phase cycles
@@ -2087,6 +2092,7 @@ pub static JIT_SLOW_PATHS: JitSlowPaths = JitSlowPaths {
     resolve_super_ref_name,
     resolve_super_ref_computed,
     construct_args,
+    add_chain,
 };
 
 /// The slack (in slots) reserved above a compiled body's working area on the
@@ -2448,6 +2454,26 @@ extern "C" fn concat_strings(_ctx: *mut c_void, a: u64, b: u64) -> u64 {
     match (a.as_string(), b.as_string()) {
         (Some(a), Some(b)) => Value::String(crux::string::JsString::concat(&a, &b)).bits(),
         _ => 0,
+    }
+}
+
+/// `Step::AddChain`: `count` operand values sit in the compiled body's rooted
+/// working region at `args`, in source order (the first operand at the lowest
+/// address). The runtime operation applies the exact left-associative `+`
+/// semantics and folds the string suffix into one buffer; an error is reported
+/// through the pending-error ABI like every other slow helper.
+extern "C" fn add_chain(ctx: *mut c_void, args: *mut u64, count: u64) -> u64 {
+    let ctx = unsafe { ctx_of(ctx) };
+    let agent = unsafe { &mut *ctx.agent };
+    let count = count as usize;
+    // SAFETY: the compiled code passes `sp - count * 8` pointing at the
+    // `count` Value slots it pushed into the working region (which is a
+    // segment of the active Vm's traced stack, so the operands stay rooted
+    // across the user code ToPrimitive/ToString can run).
+    let operands = unsafe { std::slice::from_raw_parts(args as *const Value, count) };
+    match crate::expr::apply_add_chain(agent, operands) {
+        Ok(value) => value.bits(),
+        Err(error) => slow_error(ctx, error),
     }
 }
 
@@ -10414,6 +10440,7 @@ mod tests {
         assert_ne!(JIT_SLOW_PATHS.binary_slow as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.unary_slow as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.concat_strings as usize, 0);
+        assert_ne!(JIT_SLOW_PATHS.add_chain as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.relational_slow as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.update_value_slow as usize, 0);
         assert_ne!(JIT_SLOW_PATHS.update_value_slow_with_old as usize, 0);

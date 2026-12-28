@@ -1,7 +1,7 @@
 # The splay allocation/GC program: cut the concat buffers, the marking cost, and the creation volume
 
 - Date: 2026-12-28
-- Status: Proposed
+- Status: Active — phase 1 landed 2026-12-28 (splay +66.8% median vs rt31; target >= +12% met, far above it). Phase 2 open.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `fed2db30` (`main`; code `793af40f`); baseline binary `/root/slag-re-rt31` and frame-pointer `/root/slag-re-rt31fp`.
 
@@ -128,6 +128,7 @@ The fix is to allocate and mark less per node, not to tune a helper call.
    allocation count for a 3-operand chain (`*_alloc` or a direct
    `concat_units` call-count assertion if the runtime has a seam), existing
    string tests and the test262 string/operators sweeps.
+   **Landed Phase 1 (2026-12-28, `perf.md` entry):** `Step::AddChain { count }` + `apply_add_chain` (one `Vec<u16>` builder via `from_utf16_vec`), compile-time flatten of a left `+` spine only with hoist-safe operands (literal, or non-TDZ non-throwing identifier after all-literal earlier operands), VM/JIT-helper/opt-lift parity and register/leaf decline. Splay rt31 -> rt33 interleaved 4 rounds: median 1009 -> 1683.5 (+66.8%), mean 1011 -> 1692.3 (+67.4%); `concat_strings`/`JsString::concat` gone from the rt33fp profile, `malloc` self ~4.35% -> ~2.6%. Controls flat within noise except raytrace -5.5% mean across 7 pairs (no folded hot chain; native-layout swing). Gates green (test262 all four areas, gc-stress, corpus 0 mismatches).
 2. **Marker worklist and trace fast paths.** `crates/crux/src/heap.rs`
    (`collect_incremental`, `mark_young`, `seed_minor`, the marker's worklist),
    `crates/crux/src/object.rs` (`JsObject::trace`, `ArraySlots::trace`,

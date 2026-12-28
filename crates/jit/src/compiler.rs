@@ -1080,6 +1080,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::Destructure { .. } | Step::DeclInit { .. } => "Destructure",
         Step::CreateArguments { .. } => "CreateArguments",
         Step::DeferArguments => "DeferArguments",
+        Step::AddChain { .. } => "AddChain",
         Step::FusedCompoundLocal { .. } => "FusedCompoundLocal",
         Step::ScriptGlobalFlush { .. } => "ScriptGlobalFlush",
         Step::ScriptGlobalReload { .. } => "ScriptGlobalReload",
@@ -7942,6 +7943,22 @@ impl<'a> Lowerer<'a> {
                 let lhs = self.pop();
                 let rhs = self.const_value(&Value::Number(*imm))?;
                 let res = self.emit_binary(*op, lhs, rhs)?;
+                self.push(res);
+                self.fall_through(index);
+            }
+            Step::AddChain { count } => {
+                // The operands sit in the machine-code working region in
+                // source order (first deepest): pass the region base and
+                // count to the `add_chain` helper, drop the consumed operands
+                // and push the result. Like `ArrayFast`, the helper reads the
+                // region the compiled code already rooted.
+                let n = *count as usize;
+                let sp = self.builder.use_var(self.sp_var);
+                let args = self.builder.ins().iadd_imm_s(sp, -8 * (n as i64));
+                let count_imm = self.builder.ins().iconst(types::I64, i64::from(*count));
+                let res =
+                    self.call_slow(self.sig_get_name, Helper::AddChain, &[args, count_imm])?;
+                self.builder.def_var(self.sp_var, args);
                 self.push(res);
                 self.fall_through(index);
             }

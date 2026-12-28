@@ -1457,6 +1457,16 @@ pub enum Step {
     /// qualified body never reads `arguments` as a value, so no frame slot is
     /// written.
     DeferArguments,
+    /// A left-associative string/numeric `+` chain (`a + b + c` or longer):
+    /// the `count` operands have already been evaluated left-to-right and sit
+    /// on the stack (first operand deepest). The runtime applies the exact
+    /// left-associative `+` semantics (ToPrimitive and ToString in order, the
+    /// same numeric/BigInt rules) but builds the string result in ONE
+    /// accumulation buffer instead of allocating an intermediate string per
+    /// addition. A two-operand add stays `Step::Binary(Add)`.
+    AddChain {
+        count: u8,
+    },
 }
 
 #[cfg(test)]

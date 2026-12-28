@@ -248,6 +248,22 @@ impl JsString {
         JsString::Flat(units.into())
     }
 
+    /// Like [`Self::from_utf16`], but takes ownership of a builder's code-unit
+    /// buffer. A result that fits the inline form copies into the box; a longer
+    /// result becomes one `Flat` `Arc` without re-copying through a borrowed
+    /// slice first.
+    pub fn from_utf16_vec(units: Vec<u16>) -> Self {
+        if units.len() <= SMALL_STRING_CAP {
+            let mut buf = [0u16; SMALL_STRING_CAP];
+            buf[..units.len()].copy_from_slice(&units);
+            return JsString::Small {
+                len: units.len() as u8,
+                units: buf,
+            };
+        }
+        JsString::Flat(units.into())
+    }
+
     /// A string over units the caller already holds as an `Arc<[u16]>`.
     ///
     /// The `Flat` form is exactly that `Arc`, so a large text is *shared* rather

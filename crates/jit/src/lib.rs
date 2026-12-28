@@ -1123,6 +1123,7 @@ fn runtime_helpers() -> JitHelpers {
         resolve_super_ref_name: Some(rt.resolve_super_ref_name),
         resolve_super_ref_computed: Some(rt.resolve_super_ref_computed),
         construct_args: Some(rt.construct_args),
+        add_chain: Some(rt.add_chain),
     }
 }
 
@@ -1446,6 +1447,7 @@ mod tests {
             resolve_super_ref_name: Some(helpers::test_resolve_super_ref_name),
             resolve_super_ref_computed: Some(helpers::test_resolve_super_ref_computed),
             construct_args: Some(helpers::test_construct_args),
+            add_chain: Some(helpers::test_add_chain),
         }
     }
 
@@ -14506,5 +14508,66 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         let (result, pending) = run_with_frame(&compiled, &mut frame);
         assert!(!pending);
         assert_eq!(result, Value::Number(3.0).bits());
+    }
+
+    #[test]
+    fn installed_jit_add_chain_matches_the_interpreter() {
+        // A function whose body contains a left-associative `+` chain lowers
+        // the new step through the `add_chain` helper and must agree with the
+        // interpreter on results, coercion order and side effects.
+        let source = "\
+function chain(tag) {\
+    var log = [];\
+    var a = { valueOf: function () { log.push('a'); return 'A'; } };\
+    var b = { valueOf: function () { log.push('b'); return 7; } };\
+    var r1 = a + b + 'C';\
+    var r2 = 'String for key ' + tag + ' in leaf node';\
+    var r3 = 1 + 2 + 'x';\
+    var r4 = '';\
+    r4 = r4 + a + b;\
+    return r1 + '|' + r2 + '|' + r3 + '|' + r4 + '|' + log.join(',');\
+}\
+var out = '';\
+for (var i = 0; i < 200; i++) { out = chain(i); }\
+out;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value, interp,
+            "the add-chain helper must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert_eq!(
+            value.as_string().map(|s| s.to_string_lossy()),
+            Some("A7C|String for key 199 in leaf node|3x|A7|a,b,a,b".to_string())
+        );
+    }
+
+    #[test]
+    fn opt_tier_add_chain_matches_the_interpreter() {
+        // The optimizing tier expands a folded `+` chain into its equivalent
+        // left-to-right `Op::Add` sequence, so a body containing one still
+        // lifts and agrees with the interpreter.
+        let source = "function chain(a) { return 1 + 2 + a; } chain('x');";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled, opt_compiled) =
+            with_opt_jit_agent_counts(|agent| agent.run_script(source).expect("runs"));
+        assert_eq!(
+            value, interp,
+            "the optimizing-tier chain expansion must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies compiled");
+        assert!(
+            opt_compiled >= 1,
+            "the add-chain body must still lift into the optimizing tier"
+        );
     }
 }

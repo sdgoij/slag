@@ -251,6 +251,10 @@ pub enum Helper {
     /// The fused plain-argument construct (no `ArgsBase`/`ArgsPush` vector):
     /// the callee and its arguments in the JIT buffer.
     ConstructArgs,
+    /// A left-associative `+` chain (`Step::AddChain`): `args` points at the
+    /// `count` operand values in the rooted JIT working region, first operand
+    /// lowest. Returns the result value; errors use the pending-error ABI.
+    AddChain,
 }
 
 // The instrument's counter array (`runtime::jit::HELPER_COUNT`) must cover every
@@ -424,12 +428,13 @@ impl Helper {
             Helper::ResolveSuperRefName => "resolve_super_ref_name",
             Helper::ResolveSuperRefComputed => "resolve_super_ref_computed",
             Helper::ConstructArgs => "construct_args",
+            Helper::AddChain => "add_chain",
         }
     }
 
     /// One past the last variant; bounds the temporary helper instrument's
     /// counter array (`runtime::jit::HELPER_COUNT`).
-    pub const COUNT: usize = Helper::ConstructArgs as usize + 1;
+    pub const COUNT: usize = Helper::AddChain as usize + 1;
 
     /// Whether calling this helper can re-enter the interpreter (a getter,
     /// setter, `valueOf`/`toString`, or nested call), which is the only way
@@ -1081,6 +1086,10 @@ pub struct JitHelpers {
     pub construct_args: Option<
         extern "C" fn(vm: *mut c_void, callee: u64, args: *mut u64, argc: u64, sp: u64) -> u64,
     >,
+    /// `Step::AddChain`: `args` points at the `count` operand values in the
+    /// rooted JIT working region (first operand lowest); returns the result
+    /// value, or the pending-error placeholder on a throw.
+    pub add_chain: Option<extern "C" fn(vm: *mut c_void, args: *mut u64, count: u64) -> u64>,
 }
 
 impl JitHelpers {
@@ -1251,6 +1260,7 @@ impl JitHelpers {
             resolve_super_ref_name: None,
             resolve_super_ref_computed: None,
             construct_args: None,
+            add_chain: None,
         }
     }
 
@@ -1439,6 +1449,7 @@ impl JitHelpers {
                 self.resolve_super_ref_computed.map(|f| f as usize as u64)
             }
             Helper::ConstructArgs => self.construct_args.map(|f| f as usize as u64),
+            Helper::AddChain => self.add_chain.map(|f| f as usize as u64),
         }
     }
 }
@@ -1463,6 +1474,14 @@ pub extern "C" fn test_unary_slow(_vm: *mut c_void, _op: u64, _value: u64) -> u6
 /// with the right ABI.
 pub extern "C" fn test_concat_strings(_vm: *mut c_void, a: u64, _b: u64) -> u64 {
     a
+}
+
+/// Returns the first operand (the lowest address of the region) — proves the
+/// `add_chain` `(args, count)` ABI.
+#[cfg(test)]
+pub(crate) extern "C" fn test_add_chain(_vm: *mut c_void, args: *mut u64, _count: u64) -> u64 {
+    // SAFETY: the test passes a valid operand region with at least one slot.
+    unsafe { *args }
 }
 
 /// Test double: reports the bind as a no-op.
@@ -2606,6 +2625,7 @@ mod tests {
         assert_eq!(Helper::DenseArrayAppend.name(), "dense_array_append");
         assert_eq!(Helper::TypedArrayLength.name(), "typed_array_length");
         assert_eq!(Helper::ConstructArgs.name(), "construct_args");
+        assert_eq!(Helper::AddChain.name(), "add_chain");
     }
 
     #[test]

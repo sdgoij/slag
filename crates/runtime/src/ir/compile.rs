@@ -434,6 +434,45 @@ impl Compiler {
         }
     }
 
+    /// Whether `expr` is a plain literal (possibly parenthesized, regexp
+    /// excluded): evaluating it has no observable side effect, cannot throw,
+    /// and cannot be changed by mutating a variable. Its value is therefore
+    /// independent of when it is evaluated relative to an earlier `+` coercion.
+    fn chain_literal_operand(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(literal) => !matches!(literal, syntax::ast::Literal::RegExp { .. }),
+            ExprKind::Paren(inner) => Self::chain_literal_operand(inner),
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` is a bare identifier read that cannot throw: a non-TDZ
+    /// frame slot, a non-TDZ own capture-context slot (not a per-iteration
+    /// binding, whose read goes through the cold env path), or the fused loop
+    /// counter. Global/env/captured-outer/TDZ reads can throw and are rejected.
+    /// Even a non-throwing read is only hoist-safe when every earlier operand
+    /// is a plain literal (`chain_literal_operand`), because an earlier
+    /// operand's coercion can run user `valueOf`/`toString` and mutate the
+    /// binding between the hoist point and its nested evaluation point.
+    fn chain_ident_read(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(name) => match self.binding(*name) {
+                BindingLoc::Slot(slot) => self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.tdz_store.get(slot) == Some(&false)),
+                BindingLoc::Context(0, index) => self.scope.as_ref().is_some_and(|scope| {
+                    scope.context_tdz.get(index) == Some(&false)
+                        && self.per_iteration(*name).is_none()
+                }),
+                BindingLoc::Acc => true,
+                _ => false,
+            },
+            ExprKind::Paren(inner) => self.chain_ident_read(inner),
+            _ => false,
+        }
+    }
+
     /// Cut 28: the static read/write location of a captured per-iteration
     /// head (a binding of a certified `for (let i...)` loop that was open
     /// when this body was created): `(depth, index)` — `depth` = the
@@ -5018,6 +5057,49 @@ impl Compiler {
             },
             ExprKind::Update { op, prefix, target } => self.compile_update(op, *prefix, target),
             ExprKind::Binary { op, left, right } => {
+                // A left-associative `+` chain (`a + b + c`): evaluate the
+                // flattened operands left-to-right and build the string result
+                // in one buffer. A two-operand add stays the ordinary binary
+                // path below. Flattening evaluates every operand before any
+                // coercion, so operand i>=2 must be hoistable past the earlier
+                // coercions: a literal always is, and a non-throwing identifier
+                // read only when every earlier operand is a literal (so no
+                // earlier coercion can run user code and mutate the binding).
+                if *op == BinaryOp::Add
+                    && matches!(
+                        &left.kind,
+                        ExprKind::Binary {
+                            op: BinaryOp::Add,
+                            ..
+                        }
+                    )
+                {
+                    let mut operands = Vec::new();
+                    collect_add_operand_spine(left, &mut operands);
+                    operands.push(right.as_ref());
+                    let mut hoist_safe = true;
+                    for (index, operand) in operands.iter().enumerate().skip(2) {
+                        if Self::chain_literal_operand(operand) {
+                            continue;
+                        }
+                        let earlier_literals = operands[..index]
+                            .iter()
+                            .all(|earlier| Self::chain_literal_operand(earlier));
+                        if !(earlier_literals && self.chain_ident_read(operand)) {
+                            hoist_safe = false;
+                            break;
+                        }
+                    }
+                    if hoist_safe && operands.len() <= u8::MAX as usize {
+                        for operand in operands.iter() {
+                            self.compile_expr(operand)?;
+                        }
+                        self.emit(Step::AddChain {
+                            count: operands.len() as u8,
+                        });
+                        return Ok(());
+                    }
+                }
                 self.compile_expr(left)?;
                 // A `Number` literal right operand has no evaluation: fold it
                 // into the step (a `Push`/`Pop` round-trip saved per fused
@@ -7807,6 +7889,31 @@ pub(crate) fn debug_points_enabled(attached: bool) -> bool {
         .unwrap_or(attached)
 }
 
+/// Flatten the left spine of a left-associative `+` expression into its
+/// operands in source order (`a + b + c` → `[a, b, c]`). Iterative so a
+/// generated chain of thousands of terms cannot overflow the compiler stack.
+fn collect_add_operand_spine<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let mut rights: Vec<&'a Expr> = Vec::new();
+    let mut cursor = expr;
+    loop {
+        match &cursor.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } => {
+                rights.push(right);
+                cursor = left;
+            }
+            _ => {
+                out.push(cursor);
+                break;
+            }
+        }
+    }
+    out.extend(rights.into_iter().rev());
+}
+
 /// The body's maximum value-stack depth above its entry stack pointer, in
 /// slots. Stored on [`CompiledBody`] so the JIT can size its working area and
 /// the interpreter can bound an activation's stack growth without recomputing
@@ -7833,6 +7940,9 @@ pub fn max_stack_usage(steps: &[Step]) -> usize {
             // operand and pushes the result): net zero. `Step::Binary` is the
             // two-operand form.
             Step::Binary(_) => depth = depth.saturating_sub(1),
+            Step::AddChain { count } => {
+                depth = depth.saturating_sub(*count as usize).saturating_add(1)
+            }
             Step::BinaryImm { .. } => {}
             // The test pops; the keep variants leave the value.
             Step::JumpIfFalse(_) | Step::JumpIfTrue(_) => depth = depth.saturating_sub(1),
@@ -8397,6 +8507,7 @@ fn step_breaks_numeric_stencil(step: &Step) -> bool {
                 | Step::PushStr(_)
                 | Step::TemplateSub
                 | Step::TemplateJoin { .. }
+                | Step::AddChain { .. }
                 | Step::CreateArguments { .. }
                 | Step::DeferArguments
                 | Step::ArgsBase
@@ -9616,6 +9727,7 @@ pub(crate) fn steps_are_leaf(steps: &[Step]) -> bool {
                 // out of leaves.
                 | Step::CreateArguments { .. }
                 | Step::DeferArguments
+                | Step::AddChain { .. }
         ) && !string_literal_step_reads_body(step)
             // An ACTIVE builder loop must not be leaf-inlined (its
             // builder lives on the running Vm); the inert placeholder

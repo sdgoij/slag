@@ -2872,3 +2872,316 @@ fn interpreter_error_returns_are_register_sized() {
         16
     );
 }
+
+/// A left-associative `+` chain folds to one `Step::AddChain` only when every
+/// operand from index 2 on is safe to hoist ahead of the earlier coercions: a
+/// literal always is, and an identifier read only when it is a non-throwing
+/// binding and every earlier operand is a literal. A two-operand add keeps
+/// `Step::Binary(Add)`, and a chain with a side-effecting or unsafe later
+/// operand keeps the nested order.
+#[test]
+fn add_chain_compiles_from_a_pure_left_spine() {
+    let steps_of = |source: &str| {
+        let program = parser::parse_script(source).expect("parse");
+        compile_statements(&program.body, false, true, false)
+            .expect("compile")
+            .steps
+            .clone()
+    };
+    for (source, count) in [
+        ("'a' + 'b' + 'c';", 3u8),
+        ("var a = ''; 1 + 2 + a;", 3),
+        ("var a = ''; 1 + 2 + 3 + a;", 4),
+        ("var a = '', b = ''; a + b + 1;", 3),
+    ] {
+        let steps = steps_of(source);
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(step, Step::AddChain { count: c } if *c == count)),
+            "{source}: expected AddChain count {count}, got {steps:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, Step::Binary(BinaryOp::Add))),
+            "{source}: a folded chain must not also emit Binary(Add): {steps:?}"
+        );
+    }
+
+    // All-identifier operands cannot be hoisted: an earlier identifier could
+    // hold an object whose coercion mutates a later binding.
+    for source in ["var a, b, c; a + b + c;", "var a, b, c, d; a + b + c + d;"] {
+        let steps = steps_of(source);
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, Step::AddChain { .. })),
+            "{source}: identifier operands after non-literals must stay nested: {steps:?}"
+        );
+    }
+
+    // An unbound global read can throw and must not be hoisted.
+    let steps = steps_of("1 + 2 + missingGlobal;");
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, Step::AddChain { .. })),
+        "an unbound global read must keep the nested order: {steps:?}"
+    );
+
+    // A TDZ frame-slot read can throw and must not be hoisted. Inspect a
+    // function body so the lexical binding is a TDZ slot.
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let sample = agent
+        .run_script("(function tdz() { { return 1 + 2 + x; let x = 1; } })")
+        .expect("the tdz function");
+    let ValueKind::Function(function) = sample.kind() else {
+        panic!("the script must return a function");
+    };
+    let record = agent
+        .ecma_function(&function.id())
+        .expect("the function record");
+    let ir = record.ir.as_ref().expect("compiled tdz body");
+    assert!(
+        !ir.steps
+            .iter()
+            .any(|step| matches!(step, Step::AddChain { .. })),
+        "a TDZ slot read must keep the nested order: {:?}",
+        ir.steps
+    );
+    let scope = ir.scope.as_ref().expect("a certified function scope");
+    assert!(
+        ir.steps.iter().any(|step| match step {
+            Step::LoadLocal { slot } => scope.tdz_store.get(*slot) == Some(&true),
+            _ => false,
+        }),
+        "the tdz shape must read a TDZ frame slot: {:?}",
+        ir.steps
+    );
+
+    // A two-operand add is unchanged.
+    let steps = steps_of("var a = '', b = ''; a + b;");
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, Step::Binary(BinaryOp::Add)))
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, Step::AddChain { .. }))
+    );
+
+    // Parenthesized additions keep the nested step shape.
+    let steps = steps_of("var a = '', b = '', c = ''; (a + b) + c;");
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, Step::AddChain { .. }))
+    );
+
+    // A later call operand (which flattening would hoist past the earlier
+    // coercion) keeps the nested evaluation order.
+    let steps = steps_of("var a = '', b = ''; a + b + f();");
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, Step::AddChain { .. })),
+        "a chain with a side-effecting later operand must stay nested: {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, Step::Call { .. } | Step::CallFast { .. }))
+    );
+
+    // The step is not leaf-lowered.
+    assert!(!steps_are_leaf(&[Step::AddChain { count: 3 }]));
+}
+
+fn run_add_chain_pair(prefix: &str, chain_expr: &str, nested_expr: &str) -> (String, String) {
+    let run = |expr: &str| {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let source = format!(
+            "{prefix}\n\
+             var __r;\n\
+             try {{ __r = {expr}; }} catch (e) {{ __r = 'ERR:' + e.name + ':' + e.message; }}\n\
+             [String(__r), __log.join(';')].join('|');"
+        );
+        agent
+            .run_script(&source)
+            .expect("the add-chain script")
+            .as_string()
+            .map(|s| s.to_string_lossy())
+            .expect("a string result")
+    };
+    (run(chain_expr), run(nested_expr))
+}
+
+#[test]
+fn add_chain_matches_nested_add_for_operand_mixes() {
+    let prefix = "var __log = []; var s = 'str'; var n = 42; var f = 1.5;\
+                  var b = true; var u; var nul = null;";
+    let cases = [
+        ("'a' + s + 'c'", "('a' + s) + 'c'"),
+        ("'v=' + n + '!'", "('v=' + n) + '!'"),
+        ("n + 1 + 'x'", "(n + 1) + 'x'"),
+        ("'a' + 'b' + s", "('a' + 'b') + s"),
+        ("'x' + nul + u + b", "((('x' + nul) + u) + b)"),
+        ("'' + n + f + 'z'", "((('' + n) + f) + 'z')"),
+        ("n + f + ''", "(n + f) + ''"),
+        ("1n + 2n + 'x'", "((1n + 2n) + 'x')"),
+        ("1n + 2 + 'x'", "((1n + 2) + 'x')"),
+        ("'s' + Symbol('q') + 't'", "(('s' + Symbol('q')) + 't')"),
+        ("Symbol('q') + 1 + 't'", "((Symbol('q') + 1) + 't')"),
+    ];
+    for (chain, nested) in cases {
+        let (chain_result, nested_result) = run_add_chain_pair(prefix, chain, nested);
+        assert_eq!(
+            chain_result, nested_result,
+            "chain `{chain}` must match nested `{nested}`"
+        );
+    }
+}
+
+#[test]
+fn add_chain_coerces_objects_left_to_right_once_each() {
+    let prefix = "var __log = [];\
+        function mk(name, result) {\
+            return {\
+                valueOf: function () { __log.push(name + ':v'); return result; },\
+                toString: function () { __log.push(name + ':s'); return name; },\
+            };\
+        }\
+        var a = mk('a', 'A');\
+        var b = mk('b', 7);\
+        var c = mk('c', 'C');";
+    let (chain, nested) = run_add_chain_pair(prefix, "'' + a + b + c", "((('' + a) + b) + c)");
+    assert_eq!(chain, nested);
+    assert_eq!(chain, "A7C|a:v;b:v;c:v");
+
+    // `valueOf` returning an object falls through to `toString`, once each.
+    let prefix = "var __log = [];\
+        var d = { valueOf: function () { __log.push('d:v'); return {}; }, \
+                  toString: function () { __log.push('d:s'); return 'D'; } };\
+        var e = { valueOf: function () { __log.push('e:v'); return 3; } };";
+    let (chain, nested) = run_add_chain_pair(prefix, "'' + d + e", "(('' + d) + e)");
+    assert_eq!(chain, nested);
+    assert_eq!(chain, "D3|d:v;d:s;e:v");
+
+    // Flattened shapes: a literal at index 2 is always hoist-safe, and an
+    // identifier at index 2 is hoist-safe when every earlier operand is a
+    // literal.
+    let prefix = "var __log = [];\
+        function mk(name, result) {\
+            return { valueOf: function () { __log.push(name + ':v'); return result; } };\
+        }\
+        var a = mk('a', 'A');\
+        var b = mk('b', 7);";
+    let (chain, nested) = run_add_chain_pair(prefix, "a + b + 'C'", "((a + b) + 'C')");
+    assert_eq!(chain, nested);
+    assert_eq!(chain, "A7C|a:v;b:v");
+    let (chain, nested) = run_add_chain_pair(prefix, "'' + 'p' + a", "(('' + 'p') + a)");
+    assert_eq!(chain, nested);
+    assert_eq!(chain, "pA|a:v");
+}
+
+#[test]
+fn add_chain_propagates_a_mid_chain_coercion_throw_in_order() {
+    let prefix = "var __log = [];\
+        var a = { valueOf: function () { __log.push('a'); return 'A'; } };\
+        var b = { valueOf: function () { __log.push('b'); throw new Error('boom'); } };\
+        var c = { valueOf: function () { __log.push('c'); return 'C'; } };";
+    let (chain, nested) = run_add_chain_pair(prefix, "'' + a + b + c", "((('' + a) + b) + c)");
+    assert_eq!(chain, nested);
+    assert_eq!(chain, "ERR:Error:boom|a;b");
+}
+
+#[test]
+fn add_chain_finalizes_one_string_builder_for_a_three_operand_chain() {
+    use crate::expr::ADD_CHAIN_BUILDERS;
+    ADD_CHAIN_BUILDERS.with(|count| count.set(0));
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "var tag = 17;\
+             var r = 'String for key ' + tag + ' in leaf node';\
+             r;",
+        )
+        .expect("the concat-chain script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("String for key 17 in leaf node".to_string())
+    );
+    assert_eq!(
+        ADD_CHAIN_BUILDERS.with(|count| count.get()),
+        1,
+        "a 3-operand string chain must finalize exactly one accumulation buffer"
+    );
+
+    // The nested form (parenthesized, so Binary(Add)) uses no chain builder.
+    ADD_CHAIN_BUILDERS.with(|count| count.set(0));
+    let result = agent
+        .run_script(
+            "var tag = 17;\
+             var r = (('String for key ' + tag) + ' in leaf node');\
+             r;",
+        )
+        .expect("the nested script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("String for key 17 in leaf node".to_string())
+    );
+    assert_eq!(
+        ADD_CHAIN_BUILDERS.with(|count| count.get()),
+        0,
+        "the nested two-add form must not go through the chain builder"
+    );
+}
+
+/// Mutating a later binding from an earlier operand's `valueOf` must not be
+/// hoisted past that read: the unparenthesized chain must match the nested
+/// form and must not fold.
+#[test]
+fn add_chain_declines_when_an_earlier_operand_can_mutate_a_later_read() {
+    let prefix = "var __log = [];\
+        var c = 1;\
+        var a = { valueOf: function () { __log.push('a'); c = 2; return 0; } };";
+    let (chain, nested) = run_add_chain_pair(prefix, "a + '' + c", "(a + '') + c");
+    assert_eq!(chain, nested);
+    assert_eq!(chain, "02|a");
+
+    let program = parser::parse_script(&format!("{prefix}\na + '' + c;")).expect("parse");
+    let body = compile_statements(&program.body, false, true, false).expect("compile");
+    assert!(
+        !body
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::AddChain { .. })),
+        "a later identifier read must not be hoisted past a non-literal operand: {:?}",
+        body.steps
+    );
+}
+
+/// A non-TDZ slot read after literal operands is safe to hoist and folds.
+#[test]
+fn add_chain_hoists_an_identifier_after_literal_operands() {
+    let prefix = "var __log = []; var c = 1;";
+    let (chain, nested) = run_add_chain_pair(prefix, "1 + 2 + c", "(1 + 2) + c");
+    assert_eq!(chain, nested);
+    assert_eq!(chain, "4|");
+
+    let program = parser::parse_script("var c = 1; 1 + 2 + c;").expect("parse");
+    let body = compile_statements(&program.body, false, true, false).expect("compile");
+    assert!(
+        body.steps
+            .iter()
+            .any(|step| matches!(step, Step::AddChain { count: 3 })),
+        "a literal prefix plus a non-TDZ slot read must fold: {:?}",
+        body.steps
+    );
+}
