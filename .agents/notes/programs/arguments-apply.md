@@ -1,7 +1,7 @@
 # The arguments/apply program: stop building the arguments object a body only forwards
 
 - Date: 2026-12-28
-- Status: Proposed; Phase 1 landed 2026-12-28 — 1.1+1.2 (raytrace rt22 median 944 vs rt21 852, +10.8%), 1.3+1.4 (rt23 vs rt22 flat within noise). Phase 2 design gate answered (2.4); slice 2A (deferred state, `CallArgs`, `Step::DeferArguments`, JIT live-record fix) landed 2026-12-28 (rt24 +3.9% median vs rt23). Slice 2B (compiler classification + elision) pending.
+- Status: **Closed 2026-12-28 — target met.** Phase 1 landed 2026-12-28 — 1.1+1.2 (rt22 +10.8% median vs rt21), 1.3+1.4 (flat within noise). Phase 2 landed 2026-12-28 — 2A (deferred state, `CallArgs`, `Step::DeferArguments`, JIT live-record fix; rt24 +3.9% median vs rt23), 2B (compiler classification + `ApplyKind::OwnArguments` elision; rt25 +26.6% median vs rt24, wall 4.2 s -> 3.1 s). Program total, same-session rt21 vs rt25 (3 rounds): median 1023 -> 1307 (+27.8%), mean 993 -> 1274.7 (+28.4%); arguments-lifecycle profile share 15.1% -> below 0.2% per symbol.
 - Benchmark home: `root@donoteat.nl` (6x AMD EPYC-Milan, 24 GB RAM, Ubuntu 24.04.5), node v24.24.0, rust 1.98.0.
 - Baseline commit: `baa9810b` (`main`); baseline binary `/root/slag-re-rt21`.
 - Supersedes: the "Mapped arguments + apply path on raytrace" referee entry of [`core-runtime.md`](core-runtime.md), which recorded 45.9% at `b3a7b5c2` and left the target at <= 10%. This program owns the remaining 15.1% and the mechanism that produces it.
@@ -248,6 +248,8 @@ The engine's `legacy_eligible` restricts the accessor to sloppy non-method,
 non-async, non-generator functions; that is the wrapper class, so this is not
 avoidable by tier.
 
+**Landed 2B (2026-12-28, `perf.md` entry):** `deferred_arguments_qualified` classification (all `arguments` uses are `X.apply(thisArg, arguments)` sites; no shadowing/eval/with/member-read/arrow capture/async-or-generator; mapped bodies assign no formal), `Step::DeferArguments` at entry, `Step::CallApply { kind: OwnArguments }` without compiling the `arguments` operand, VM forwarding from `call_args` (or from the materialized object after the legacy accessor), `ensure_activation_arguments` for a shadowed `apply`, JIT `CallApply` helper kind 2. Raytrace rt25 vs rt24 +26.6% median; program target met and closed.
+
 **Landed 2A (2026-12-28, `perf.md` entry):** `ArgumentsState { Unset, Live, Deferred(CallArgs) }` on the execution context, `CallArgs = Option<Rc<[Value]>>` shared by `Vm::call_args`/`InlineCallFrame`, `Step::DeferArguments` (cold + JIT helper) recording the deferred state, `materialize_deferred_arguments` in `activation_arguments`, JIT `create_arguments` now records `Live`; nothing emits `DeferArguments` in production yet (slice 2B). Raytrace rt24 vs rt23 +3.9% median.
 
 **Design memo (2026-12-28, read-only analysis; answers the gate).**
@@ -274,6 +276,26 @@ avoidable by tier.
 - Engine coverage for the live accessor: `builtins/function.rs`
   `restricted_caller_arguments_properties` (interpreter only); test262 only
   checks descriptors/throws (no live-object return fixture).
+
+## 4.5 Program outcome (2026-12-28)
+
+Target: raytrace >= +8% and arguments-lifecycle share <= 5%. Achieved:
+
+| slice | raytrace score (VM, interleaved) | delta |
+|---|---:|---:|
+| rt21 baseline (proposal) | 852 median (same-session; 1023 in the final session) | — |
+| 1.1+1.2 iterator in shape + `symbol::iterator` | 944 median vs 852 | +10.8% median |
+| 1.3+1.4 shared empty `ArgumentsSlots` + root trim | 1000.5 vs 1006 | flat |
+| 2A deferred state + `CallArgs` + JIT live record | 968 vs 932 (3 rounds) | +3.9% median |
+| 2B compiler elision (`OwnArguments`) | 1218 vs 962 (4 rounds) | +26.6% median |
+| program total, rt21 vs rt25 same session (3 rounds) | 1307 vs 1023 | **+27.8% median / +28.4% mean** |
+
+Arguments-lifecycle profile share: 15.1% at rt20 -> ~0 at rt25 (no
+`create_mapped_arguments_object*`/`adopt_arguments_fields`/`arguments_fast_read` >0.2%;
+`record_arguments_state` 0.84% self and `do_call_apply` 1.16% self remain).
+Remaining follow-up (not this program): `record_arguments_state`'s per-call
+`running_context()` check and the `do_call_apply` self time; a wrapper body in
+sloppy mode that assigns a formal still keeps the eager object by design.
 
 ## 5. Measurement plan and acceptance
 

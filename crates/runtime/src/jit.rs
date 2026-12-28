@@ -1231,7 +1231,8 @@ pub struct JitSlowPaths {
     ) -> u64,
     /// The compiled `Step::CallApply` (perf.md "remaining apply floor"):
     /// `args` points at the JIT buffer's argument region (`argc` slots, the
-    /// `thisArg` first); `kind` is 0 for `apply`, 1 for `call`. Runs
+    /// `thisArg` first); `kind` is 0 for `apply`, 1 for `call`, 2 for the
+    /// forwarded-own-arguments apply form. Runs the
     /// `Vm::do_call_apply` — the intrinsic check, the direct call of the
     /// receiver on this Vm (leaf-inline included), or the general fallback
     /// call of the resolved function.
@@ -4412,10 +4413,10 @@ extern "C" fn call_apply(
         // with `argc` slots.
         vm.stack.push(Value::from_bits(unsafe { *args.add(i) }));
     }
-    let kind = if kind == 0 {
-        crate::ir::ApplyKind::Apply
-    } else {
-        crate::ir::ApplyKind::Call
+    let kind = match kind {
+        0 => crate::ir::ApplyKind::Apply,
+        1 => crate::ir::ApplyKind::Call,
+        _ => crate::ir::ApplyKind::OwnArguments,
     };
     match vm.do_call_apply(agent, argc, kind) {
         Ok(()) => {
@@ -10236,6 +10237,7 @@ mod tests {
             context_names_shared: std::cell::Cell::new(None),
             arguments_slot: None,
             arguments_formals: None,
+            deferred_arguments: false,
             this_slot: None,
             captured_this: None,
             args_alias: false,

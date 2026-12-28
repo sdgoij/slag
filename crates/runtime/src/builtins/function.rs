@@ -1510,6 +1510,272 @@ mod tests {
     }
 
     #[test]
+    fn own_arguments_forwarding_matches_apply_semantics() {
+        // Values, this, return value, zero/one/many arguments, and a
+        // statement-position wrapper (the raytrace shape).
+        let text = |source: &str| {
+            value(source)
+                .as_string()
+                .expect("string result")
+                .to_string_lossy()
+        };
+        assert_eq!(
+            text(
+                "var init = function (a, b, c) { \
+                   return [this === obj, arguments.length, a, b, c].join(','); \
+                 }; \
+                 var obj = { initialize: init }; \
+                 function wrapper() { return this.initialize.apply(this, arguments); } \
+                 [wrapper.call(obj), \
+                  wrapper.call(obj, 7), \
+                  wrapper.call(obj, 1, 2, 3, 4, 5)].join('|')"
+            ),
+            "true,0,,,|true,1,7,,|true,5,1,2,3"
+        );
+        assert_eq!(
+            text(
+                "var got = ''; \
+                 var o = { initialize: function (a, b) { got = (this === o) + ':' + a + ':' + b; } }; \
+                 function stmt() { this.initialize.apply(this, arguments); } \
+                 stmt.call(o, 4, 5); got"
+            ),
+            "true:4:5"
+        );
+        // Recursion of the wrapper still forwards its own arguments.
+        assert_eq!(
+            text(
+                "var init = function (n, acc) { return n + ':' + acc; }; \
+                 var obj = { initialize: init }; \
+                 function rec(n, acc) { \
+                   if (n <= 0) return this.initialize.apply(this, arguments); \
+                   return rec.call(this, n - 1, acc + n); \
+                 } \
+                 rec.call(obj, 3, 0)"
+            ),
+            "0:6"
+        );
+        // The wrapper works through `new` (the construct path fills
+        // `vm.call_args` too).
+        assert_eq!(
+            value(
+                "function W() { this.initialize.apply(this, arguments); } \
+                 W.prototype.initialize = function (a) { this.a = a; }; \
+                 var w = new W(5); w.a"
+            ),
+            Value::Number(5.0)
+        );
+    }
+
+    #[test]
+    fn own_arguments_shadowed_apply_materializes_mapped_object() {
+        let text = value(
+            "var target = function () { return 'intrinsic'; }; \
+             target.apply = function (thisArg, args) { \
+               var d0 = Object.getOwnPropertyDescriptor(args, '0'); \
+               var di = Object.getOwnPropertyDescriptor(args, Symbol.iterator); \
+               var info = [ \
+                 this === target, \
+                 Object.prototype.toString.call(args) === '[object Arguments]', \
+                 args.callee === wrapper, \
+                 args.length, \
+                 args[0], \
+                 args[1], \
+                 [d0.writable, d0.enumerable, d0.configurable].join(','), \
+                 di.value === Array.prototype.values \
+               ].join(':'); \
+               args[0] = 9; \
+               return info; \
+             }; \
+             var obj = { initialize: target }; \
+             function wrapper(a, b) { \
+               var r = this.initialize.apply(this, arguments); \
+               return r + '|' + a; \
+             } \
+             wrapper.call(obj, 1, 2)",
+        )
+        .as_string()
+        .expect("string")
+        .to_string_lossy();
+        assert_eq!(text, "true:true:true:2:1:2:true,true,true:true|9");
+    }
+
+    #[test]
+    fn own_arguments_shadowed_prototype_apply_and_non_callable() {
+        let text = value(
+            "var original = Function.prototype.apply; \
+             var target = function () {}; \
+             var seen = ''; \
+             Function.prototype.apply = function (thisArg, args) { \
+               seen = [this === target, args.length, args[0], args[1]].join(':'); \
+               return 'shadow'; \
+             }; \
+             var obj = { initialize: target }; \
+             function wrapper(a, b) { return this.initialize.apply(this, arguments); } \
+             var result = wrapper.call(obj, 3, 4); \
+             Function.prototype.apply = original; \
+             result + '|' + seen",
+        )
+        .as_string()
+        .expect("string")
+        .to_string_lossy();
+        assert_eq!(text, "shadow|true:2:3:4");
+        // Non-callable receiver with the intrinsic apply: the same TypeError
+        // as `X.apply(...)` today.
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        let result = agent.run_script(
+            "var fake = Object.create(Function.prototype); \
+             var obj = { initialize: fake }; \
+             function wrapper() { return this.initialize.apply(null, arguments); } \
+             wrapper.call(obj, 1)",
+        );
+        assert!(
+            matches!(
+                result,
+                Err(error) if error.kind == ErrorKind::TypeError
+                    && error.message == "Apply must be called on a function"
+            ),
+            "non-callable apply receiver must throw the intrinsic Apply TypeError"
+        );
+    }
+
+    #[test]
+    fn own_arguments_legacy_accessor_sees_the_live_mapped_object() {
+        let text = value(
+            "var target = function (a, b) { this.got = [a, b]; return probe(); }; \
+             var obj = { initialize: target }; \
+             var probe = function () { \
+               var a1 = wrapper.arguments; \
+               var a2 = wrapper.arguments; \
+               var d0 = Object.getOwnPropertyDescriptor(a1, '0'); \
+               var di = Object.getOwnPropertyDescriptor(a1, Symbol.iterator); \
+               var info = [ \
+                 a1 === a2, \
+                 a1.length, \
+                 a1[0], \
+                 a1[1], \
+                 [d0.writable, d0.enumerable, d0.configurable].join(','), \
+                 di.value === Array.prototype.values \
+               ].join(':'); \
+               a1[0] = 42; \
+               return info; \
+             }; \
+             function wrapper(a, b) { \
+               var r = this.initialize.apply(this, arguments); \
+               return r + '|' + a + '|' + this.got.join(','); \
+             } \
+             wrapper.call(obj, 7, 8)",
+        )
+        .as_string()
+        .expect("string")
+        .to_string_lossy();
+        assert_eq!(text, "true:2:7:8:true,true,true:true|42|7,8");
+    }
+
+    #[test]
+    fn own_arguments_disqualifications_keep_the_real_mapped_object() {
+        let text = |source: &str| {
+            value(source)
+                .as_string()
+                .expect("string result")
+                .to_string_lossy()
+        };
+        assert_eq!(
+            value("function w(a){ return arguments.length; } w(1, 2)"),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            value("function w(a){ return arguments[0] + a; } w(3)"),
+            Value::Number(6.0)
+        );
+        assert_eq!(
+            value("function w(){ return arguments.callee === w; } w()"),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            text("function w(){ return typeof arguments; } w()"),
+            "object"
+        );
+        assert_eq!(
+            value("function w(){ arguments = 1; return arguments; } w()"),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            value("function w(){ return eval('arguments[0]'); } w(8)"),
+            Value::Number(8.0)
+        );
+        assert_eq!(
+            value("function w(){ return w.arguments[0]; } w(9)"),
+            Value::Number(9.0)
+        );
+        assert_eq!(
+            value("function w(){ var g = () => arguments[0]; return g(); } w(6)"),
+            Value::Number(6.0)
+        );
+        assert_eq!(
+            value("function w(){ var arguments = 42; return arguments; } w()"),
+            Value::Number(42.0)
+        );
+        // A mapped formal assignment must remain visible to the callee.
+        assert_eq!(
+            value(
+                "function w(a){ a = 5; return ((function(x){ return x; }).apply(null, arguments)); } w(1)"
+            ),
+            Value::Number(5.0)
+        );
+        // A disqualifying member read still gives a shadowed apply the real
+        // mapped object (and sees the mapped value).
+        assert_eq!(
+            text(
+                "var target = function () {}; \
+                 var seen = ''; \
+                 target.apply = function (t, args) { seen = [args.length, args[0]].join(':'); return seen; }; \
+                 var obj = { initialize: target }; \
+                 function w(a) { var n = arguments.length; return this.initialize.apply(this, arguments); } \
+                 w.call(obj, 5) + '|' + seen"
+            ),
+            "1:5|1:5"
+        );
+    }
+
+    #[test]
+    fn own_arguments_forwarding_survives_gc_stress() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "var target = function (a, b) { return this.tag + ':' + a + ':' + b; }; \
+                 var obj = { initialize: target, tag: 'T' }; \
+                 function wrapper(a, b) { return this.initialize.apply(this, arguments); } \
+                 var shadowTarget = function () {}; \
+                 shadowTarget.apply = function (t, args) { args[0] = 's'; return args.length + ':' + args[0]; }; \
+                 var obj2 = { initialize: shadowTarget }; \
+                 function shadow(a, b) { \
+                   var r = this.initialize.apply(this, arguments); \
+                   return r + ':' + a; \
+                 }",
+            )
+            .unwrap();
+        agent.set_gc_stress(true);
+        let result = agent
+            .run_script(
+                "var out = []; \
+                 for (var i = 0; i < 10; i++) { \
+                   out.push(wrapper.call(obj, 'a' + i, 'b' + i)); \
+                   out.push(shadow.call(obj2, 'a' + i, 'b' + i)); \
+                 } \
+                 out.join('|')",
+            )
+            .unwrap_or_else(|e| panic!("{:?} {e}", e.kind));
+        agent.set_gc_stress(false);
+        let text = result.as_string().expect("string result").to_string_lossy();
+        assert_eq!(
+            text,
+            "T:a0:b0|2:s:s|T:a1:b1|2:s:s|T:a2:b2|2:s:s|T:a3:b3|2:s:s|T:a4:b4|2:s:s|T:a5:b5|2:s:s|T:a6:b6|2:s:s|T:a7:b7|2:s:s|T:a8:b8|2:s:s|T:a9:b9|2:s:s"
+        );
+    }
+
+    #[test]
     fn deleting_mapped_arguments_properties_before_any_set() {
         let text = |source: &str| value(source).as_string().map(|text| text.to_string_lossy());
         assert_eq!(

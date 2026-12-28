@@ -7293,7 +7293,7 @@ impl Compiler {
             return Ok(false);
         }
         let site = call_site(call);
-        let kind = match &member.property {
+        let mut kind = match &member.property {
             MemberProperty::Name(name) if crux::lookup(*name) == JsString::from_utf8("apply") => {
                 ApplyKind::Apply
             }
@@ -7312,6 +7312,16 @@ impl Compiler {
         {
             return Ok(false);
         }
+        let own_arguments = kind == ApplyKind::Apply
+            && self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.deferred_arguments)
+            && call.args.len() == 2
+            && matches!(&call.args[1], Argument::Expr(expr) if is_arguments_ident(expr));
+        if own_arguments {
+            kind = ApplyKind::OwnArguments;
+        }
         // `[..., f]` then `Dup` + the member read: `[..., f, apply/call]`
         // exactly as the general member call, so the resolved function (and
         // a shadowing own/prototype `apply`) is whatever the spec's GetValue
@@ -7319,13 +7329,26 @@ impl Compiler {
         self.compile_expr(&member.object)?;
         self.emit(Step::Dup);
         self.compile_member_property_guarded(member)?;
-        for argument in &call.args {
-            if let Argument::Expr(expr) = argument {
-                self.compile_expr(expr)?;
+        let argc = if own_arguments {
+            // The `arguments` operand is not compiled: the handler forwards
+            // the activation's own argument slice (the second operand is the
+            // bare `arguments` reference the classification verified).
+            if let Some(Argument::Expr(this_arg)) = call.args.first() {
+                self.compile_expr(this_arg)?;
+                1
+            } else {
+                0
             }
-        }
+        } else {
+            for argument in &call.args {
+                if let Argument::Expr(expr) = argument {
+                    self.compile_expr(expr)?;
+                }
+            }
+            call.args.len() as u8
+        };
         self.emit(Step::CallApply {
-            argc: call.args.len() as u8,
+            argc,
             kind,
             span: site,
         });
@@ -11249,15 +11272,22 @@ pub fn compile_body(
         ..Compiler::default()
     };
     // Cut 3 continuation: the body's `arguments` slot is filled at entry —
-    // the object needs the realm's intrinsics and the call's arguments, so
-    // it cannot be compiled inline.
+    // the object needs the realm's intrinsics and the call's arguments, so it
+    // cannot be compiled inline. A body whose only `arguments` uses forward
+    // them to `apply` records a deferred marker instead (arguments/apply
+    // Phase 2) and materializes the object only if a shadowed apply or the
+    // legacy accessor observes it.
     if let Some(scope) = &compiler.scope
         && let Some(slot) = scope.arguments_slot
     {
-        compiler.emit(Step::CreateArguments {
-            slot,
-            mapped: scope.arguments_formals.clone(),
-        });
+        if scope.deferred_arguments {
+            compiler.emit(Step::DeferArguments);
+        } else {
+            compiler.emit(Step::CreateArguments {
+                slot,
+                mapped: scope.arguments_formals.clone(),
+            });
+        }
     }
     // Tasklist 2.3: a body whose arrows capture `this` stores its this
     // value into the capture-context slot at entry (the this slot was filled
@@ -11837,6 +11867,13 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
             assigned.contains(&name)
         })
     };
+    // Arguments/apply Phase 2: a body whose only `arguments` uses are
+    // `X.apply(thisArg, arguments)` forwarding sites defers building the
+    // object at entry (`Step::DeferArguments`) and each site forwards the
+    // activation's own argument slice (`ApplyKind::OwnArguments`).
+    let deferred_arguments = scan.observes_arguments
+        && arguments_slot.is_some()
+        && deferred_arguments_qualified(function, &scan);
     Some(ScopeInfo {
         frame_size,
         arity,
@@ -11852,12 +11889,387 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
         context_names_shared: std::cell::Cell::new(None),
         arguments_slot,
         arguments_formals,
+        deferred_arguments,
         this_slot,
         captured_this,
         args_alias,
         annex_b: scan.annex_b,
         statement_fns: scan.statement_fns,
     })
+}
+
+/// Whether a certified body qualifies for deferred arguments (arguments/apply
+/// Phase 2): every reference to the implicit `arguments` binding is the
+/// argArray operand of a two-argument `X.apply(thisArg, arguments)` call the
+/// compiler lowers to `ApplyKind::OwnArguments`, and a mapped body assigns no
+/// formal parameter.
+fn deferred_arguments_qualified(function: &EcmaFunction, scan: &FastScopeScan) -> bool {
+    // A resumable body's driver runs FunctionDeclarationInstantiation (and
+    // rebuilds its Vm across suspensions), so its arguments object and call
+    // args do not follow the ordinary-call deferred path.
+    if function.is_async || function.is_generator {
+        return false;
+    }
+    let arguments_id = crux::intern_utf8("arguments");
+    if scan.bindings.contains(&arguments_id) {
+        return false;
+    }
+    // Mapped arguments alias the formals: an assignment to a formal would be
+    // missed by an elided object built from the original call args.
+    if !function.strict {
+        let mut assigned = HashSet::new();
+        collect_assigned_stmts(&function.body.stmts, &mut assigned);
+        if function.params.iter().any(|param| match param.pattern {
+            BindingPattern::Ident(name) => assigned.contains(&name),
+            _ => true,
+        }) {
+            return false;
+        }
+    }
+    let mut check = DeferredArgumentsCheck::new(function.strict);
+    check.stmts(&function.body.stmts) && check.sites > 0
+}
+
+/// The AST walk behind [`deferred_arguments_qualified`]. It mirrors the
+/// compiler's accepted `CallApply` shape: every bare `arguments` reference
+/// must be the second argument of a non-optional `obj.apply(thisArg,
+/// arguments)` call that is not in tail position or an optional chain, with no
+/// other arguments observation (member read, assignment, spread, arrow
+/// capture, direct eval, with, or shadowing binding).
+struct DeferredArgumentsCheck {
+    arguments: JsString,
+    apply: JsString,
+    strict: bool,
+    arrow_depth: usize,
+    sites: usize,
+}
+
+impl DeferredArgumentsCheck {
+    fn new(strict: bool) -> Self {
+        Self {
+            arguments: JsString::from_utf8("arguments"),
+            apply: JsString::from_utf8("apply"),
+            strict,
+            arrow_depth: 0,
+            sites: 0,
+        }
+    }
+
+    fn is_arguments(&self, name: crux::AtomId) -> bool {
+        crux::lookup(name) == self.arguments
+    }
+
+    fn is_apply(&self, name: crux::AtomId) -> bool {
+        crux::lookup(name) == self.apply
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt]) -> bool {
+        stmts.iter().all(|stmt| self.stmt(stmt))
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) -> bool {
+        match &stmt.kind {
+            StmtKind::Block(block) => self.stmts(&block.stmts),
+            StmtKind::Empty | StmtKind::Debugger | StmtKind::Break(_) | StmtKind::Continue(_) => {
+                true
+            }
+            StmtKind::Expr(expr) => self.expr(expr, false, false),
+            StmtKind::VarDecl { decls, .. } => decls.iter().all(|decl| {
+                self.binding_pattern(&decl.pattern)
+                    && decl
+                        .init
+                        .as_ref()
+                        .is_none_or(|init| self.expr(init, false, false))
+            }),
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.expr(test, false, false)
+                    && self.stmt(consequent)
+                    && alternate.as_deref().is_none_or(|a| self.stmt(a))
+            }
+            StmtKind::While { test, body } => self.expr(test, false, false) && self.stmt(body),
+            StmtKind::DoWhile { body, test } => self.stmt(body) && self.expr(test, false, false),
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                let init_ok = match init {
+                    None => true,
+                    Some(ForInit::Expr(expr)) => self.expr(expr, false, false),
+                    Some(ForInit::VarDecl { decls, .. }) => decls.iter().all(|decl| {
+                        self.binding_pattern(&decl.pattern)
+                            && decl
+                                .init
+                                .as_ref()
+                                .is_none_or(|init| self.expr(init, false, false))
+                    }),
+                };
+                init_ok
+                    && test
+                        .as_ref()
+                        .is_none_or(|test| self.expr(test, false, false))
+                    && update
+                        .as_ref()
+                        .is_none_or(|update| self.expr(update, false, false))
+                    && self.stmt(body)
+            }
+            StmtKind::Return(expr) => expr
+                .as_ref()
+                // A strict return's final call may compile as a proper tail
+                // call, which `try_compile_apply_call` refuses; over-approximate
+                // tail position (disqualifying a site only keeps the eager
+                // object). A sloppy return is never tail-eligible.
+                .is_none_or(|expr| self.expr(expr, self.strict, false)),
+            StmtKind::Throw(expr) => self.expr(expr, false, false),
+            StmtKind::Labeled { body, .. } => self.stmt(body),
+            StmtKind::FunctionDecl(function) => {
+                // A nested ordinary function has its own `arguments`; only its
+                // name can shadow the outer binding, and the body is scanned by
+                // its own compilation.
+                function.name.is_none_or(|name| !self.is_arguments(name))
+            }
+            StmtKind::ForIn {
+                left, right, body, ..
+            }
+            | StmtKind::ForOf {
+                left, right, body, ..
+            } => {
+                let left_ok = match left {
+                    ForBinding::Expr(expr) => self.expr(expr, false, false),
+                    ForBinding::VarDecl { pattern, init, .. } => {
+                        self.binding_pattern(pattern)
+                            && init
+                                .as_ref()
+                                .is_none_or(|init| self.expr(init, false, false))
+                    }
+                };
+                left_ok && self.expr(right, false, false) && self.stmt(body)
+            }
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                self.stmts(&block.stmts)
+                    && handler.as_ref().is_none_or(|handler| {
+                        handler
+                            .param
+                            .as_ref()
+                            .is_none_or(|param| self.binding_pattern(param))
+                            && self.stmts(&handler.body.stmts)
+                    })
+                    && finalizer
+                        .as_ref()
+                        .is_none_or(|finalizer| self.stmts(&finalizer.stmts))
+            }
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.expr(discriminant, false, false)
+                    && cases.iter().all(|case| {
+                        case.test
+                            .as_ref()
+                            .is_none_or(|test| self.expr(test, false, false))
+                            && self.stmts(&case.consequent)
+                    })
+            }
+            StmtKind::UsingDecl { .. } | StmtKind::ClassDecl(_) | StmtKind::With { .. } => false,
+        }
+    }
+
+    fn binding_pattern(&mut self, pattern: &BindingPattern) -> bool {
+        match pattern {
+            BindingPattern::Ident(_) => true,
+            BindingPattern::Array(elements) => elements.iter().all(|element| match element {
+                ArrayBindingElement::Hole => true,
+                ArrayBindingElement::Element(element) | ArrayBindingElement::Rest(element) => {
+                    self.binding_element(element)
+                }
+            }),
+            BindingPattern::Object(props) => props.iter().all(|prop| match prop {
+                syntax::ast::ObjectBindingProperty::Property { key, element, .. } => {
+                    let key_ok = match key {
+                        PropertyName::Computed(expr) => self.expr(expr, false, false),
+                        _ => true,
+                    };
+                    key_ok && self.binding_element(element)
+                }
+                syntax::ast::ObjectBindingProperty::Rest(element) => self.binding_element(element),
+            }),
+        }
+    }
+
+    fn binding_element(&mut self, element: &BindingElement) -> bool {
+        self.binding_pattern(&element.pattern)
+            && element
+                .init
+                .as_ref()
+                .is_none_or(|init| self.expr(init, false, false))
+    }
+
+    fn expr(&mut self, expr: &Expr, tail: bool, in_chain: bool) -> bool {
+        let propagates_tail = matches!(
+            expr.kind,
+            ExprKind::Conditional { .. }
+                | ExprKind::Logical { .. }
+                | ExprKind::Paren(_)
+                | ExprKind::Sequence(_)
+        );
+        let child_tail = tail && propagates_tail;
+        let short_circuits = matches!(expr.kind, ExprKind::Call(_) | ExprKind::Member(_))
+            && expr_may_short_circuit(expr);
+        let child_chain = in_chain || short_circuits;
+        match &expr.kind {
+            // A bare `arguments` reference is only valid when consumed by the
+            // OwnArguments site handled in the Call arm.
+            ExprKind::Ident(name) => !self.is_arguments(*name),
+            ExprKind::Literal(_) | ExprKind::This | ExprKind::Super => true,
+            ExprKind::Paren(inner) => self.expr(inner, child_tail, child_chain),
+            ExprKind::Unary { operand, .. } => self.expr(operand, false, child_chain),
+            ExprKind::Update { target, .. } => self.expr(target, false, child_chain),
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                self.expr(left, false, child_chain) && self.expr(right, child_tail, child_chain)
+            }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.expr(test, false, child_chain)
+                    && self.expr(consequent, child_tail, child_chain)
+                    && self.expr(alternate, child_tail, child_chain)
+            }
+            ExprKind::Assign { target, value, .. } => {
+                self.expr(target, false, child_chain) && self.expr(value, false, child_chain)
+            }
+            ExprKind::Member(member) => {
+                if matches!(member.property, MemberProperty::Private(_)) {
+                    return false;
+                }
+                if matches!(
+                    &member.property,
+                    MemberProperty::Name(name) if self.is_arguments(*name)
+                ) {
+                    return false;
+                }
+                let object_ok = self.expr(&member.object, false, child_chain);
+                let key_ok = match &member.property {
+                    MemberProperty::Computed(key) => self.expr(key, false, child_chain),
+                    _ => true,
+                };
+                object_ok && key_ok
+            }
+            ExprKind::Call(call) => {
+                if callee_is_eval(&call.callee) {
+                    return false;
+                }
+                if self.arrow_depth == 0
+                    && !in_chain
+                    && !tail
+                    && !expr_may_short_circuit(expr)
+                    && let ExprKind::Member(member) = &call.callee.kind
+                    && !member.optional
+                    && !call.optional
+                    && !matches!(member.object.kind, ExprKind::Super)
+                    && matches!(
+                        &member.property,
+                        MemberProperty::Name(name) if self.is_apply(*name)
+                    )
+                    && call.args.len() == 2
+                    && let [Argument::Expr(this_arg), Argument::Expr(second)] = call.args.as_slice()
+                    && let ExprKind::Ident(name) = &second.kind
+                    && self.is_arguments(*name)
+                {
+                    if !self.expr(&member.object, false, child_chain) {
+                        return false;
+                    }
+                    if !self.expr(this_arg, false, child_chain) {
+                        return false;
+                    }
+                    self.sites += 1;
+                    return true;
+                }
+                let callee_ok = self.expr(&call.callee, false, child_chain);
+                let args_ok = call.args.iter().all(|arg| match arg {
+                    Argument::Expr(expr) | Argument::Spread(expr) => {
+                        self.expr(expr, false, child_chain)
+                    }
+                });
+                callee_ok && args_ok
+            }
+            ExprKind::New(new) => {
+                self.expr(&new.callee, false, child_chain)
+                    && new.args.iter().all(|arg| match arg {
+                        Argument::Expr(expr) | Argument::Spread(expr) => {
+                            self.expr(expr, false, child_chain)
+                        }
+                    })
+            }
+            ExprKind::Array(array) => array.elements.iter().all(|element| match element {
+                ArrayElement::Hole => true,
+                ArrayElement::Expr(expr) | ArrayElement::Spread(expr) => {
+                    self.expr(expr, false, child_chain)
+                }
+            }),
+            ExprKind::Object(object) => object.props.iter().all(|prop| match prop {
+                ObjectProperty::Method { key, .. }
+                | ObjectProperty::Get { key, .. }
+                | ObjectProperty::Set { key, .. } => match key {
+                    PropertyName::Computed(expr) => self.expr(expr, false, child_chain),
+                    _ => true,
+                },
+                ObjectProperty::Init { key, value, .. } => {
+                    let key_ok = match key {
+                        PropertyName::Computed(expr) => self.expr(expr, false, child_chain),
+                        _ => true,
+                    };
+                    key_ok && self.expr(value, false, child_chain)
+                }
+                ObjectProperty::Spread(expr) => self.expr(expr, false, child_chain),
+            }),
+            ExprKind::Template(template) => template
+                .exprs
+                .iter()
+                .all(|expr| self.expr(expr, false, child_chain)),
+            ExprKind::TaggedTemplate { tag, quasi } => {
+                self.expr(tag, false, child_chain)
+                    && quasi
+                        .exprs
+                        .iter()
+                        .all(|expr| self.expr(expr, false, child_chain))
+            }
+            ExprKind::Sequence(exprs) => exprs
+                .iter()
+                .all(|expr| self.expr(expr, child_tail, child_chain)),
+            ExprKind::Function(function) => {
+                // Nested ordinary functions have their own `arguments`.
+                function.name.is_none_or(|name| !self.is_arguments(name))
+            }
+            ExprKind::Arrow { params, body, .. } => {
+                // An arrow inherits the body's `arguments`: any mention fails.
+                self.arrow_depth += 1;
+                let params_ok = params.iter().all(|param| self.binding_element(param));
+                let body_ok = match body {
+                    ArrowBody::Expr(expr) => self.expr(expr, false, false),
+                    ArrowBody::Block(block) => self.stmts(&block.stmts),
+                };
+                self.arrow_depth -= 1;
+                params_ok && body_ok
+            }
+            ExprKind::Yield { argument, .. } => argument
+                .as_ref()
+                .is_none_or(|argument| self.expr(argument, false, child_chain)),
+            ExprKind::Await(argument) => self.expr(argument, false, child_chain),
+            ExprKind::MetaProperty { .. } => true,
+            ExprKind::Class(_) | ExprKind::PrivateIn { .. } | ExprKind::ImportCall { .. } => false,
+        }
+    }
 }
 
 /// Every name bound anywhere in a body — params and every
@@ -12472,6 +12884,15 @@ fn key_allows(
 /// potential direct eval (spec 13.4.3 — parentheses are transparent to a
 /// reference, so `(eval)(...)` is direct and cannot run on the certified
 /// frame-slot path).
+/// Whether `expr` is the bare identifier `arguments` (arguments/apply Phase 2
+/// OwnArguments classification).
+fn is_arguments_ident(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Ident(id) if crux::lookup(*id) == JsString::from_utf8("arguments")
+    )
+}
+
 fn callee_is_eval(callee: &Expr) -> bool {
     let mut callee = callee;
     while let ExprKind::Paren(inner) = &callee.kind {
@@ -13886,6 +14307,9 @@ fn collect_assigned_stmt(stmt: &Stmt, assigned: &mut HashSet<crux::AtomId>) {
                 {
                     assigned.insert(*name);
                 }
+                if let Some(init) = &decl.init {
+                    collect_assigned_expr(init, assigned);
+                }
             }
         }
         StmtKind::If {
@@ -13917,6 +14341,9 @@ fn collect_assigned_stmt(stmt: &Stmt, assigned: &mut HashSet<crux::AtomId>) {
                             && decl.init.is_some()
                         {
                             assigned.insert(*name);
+                        }
+                        if let Some(init) = &decl.init {
+                            collect_assigned_expr(init, assigned);
                         }
                     }
                 }
@@ -13999,6 +14426,9 @@ fn collect_assigned_stmt(stmt: &Stmt, assigned: &mut HashSet<crux::AtomId>) {
                 if let BindingPattern::Ident(name) = &decl.pattern {
                     assigned.insert(*name);
                 }
+                if let Some(init) = &decl.init {
+                    collect_assigned_expr(init, assigned);
+                }
             }
         }
         StmtKind::Empty | StmtKind::Debugger | StmtKind::Break(_) | StmtKind::Continue(_) => {}
@@ -14060,9 +14490,24 @@ fn collect_assigned_expr(expr: &Expr, assigned: &mut HashSet<crux::AtomId>) {
         ExprKind::Object(object) => {
             for prop in &object.props {
                 match prop {
-                    ObjectProperty::Method { .. }
-                    | ObjectProperty::Get { .. }
-                    | ObjectProperty::Set { .. } => {}
+                    ObjectProperty::Method { key, function } => {
+                        if let PropertyName::Computed(key_expr) = key {
+                            collect_assigned_expr(key_expr, assigned);
+                        }
+                        collect_assigned_stmts(&function.body.stmts, assigned);
+                    }
+                    ObjectProperty::Get { key, body, .. } => {
+                        if let PropertyName::Computed(key_expr) = key {
+                            collect_assigned_expr(key_expr, assigned);
+                        }
+                        collect_assigned_stmts(&body.stmts, assigned);
+                    }
+                    ObjectProperty::Set { key, body, .. } => {
+                        if let PropertyName::Computed(key_expr) = key {
+                            collect_assigned_expr(key_expr, assigned);
+                        }
+                        collect_assigned_stmts(&body.stmts, assigned);
+                    }
                     ObjectProperty::Init { key, value, .. } => {
                         if let PropertyName::Computed(key_expr) = key {
                             collect_assigned_expr(key_expr, assigned);
@@ -15731,6 +16176,7 @@ fn analyze_script_scope(
                     context_names_shared: std::cell::Cell::new(None),
                     arguments_slot: None,
                     arguments_formals: None,
+                    deferred_arguments: false,
                     this_slot: None,
                     captured_this: None,
                     args_alias: false,

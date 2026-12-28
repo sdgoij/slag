@@ -8,6 +8,11 @@ use super::*;
 pub enum ApplyKind {
     Apply,
     Call,
+    /// `X.apply(thisArg, arguments)` in a body whose only `arguments` uses are
+    /// such forwarding sites: the step carries only `thisArg` on the stack and
+    /// the handler forwards the activation's own argument slice (or, for a
+    /// shadowed `apply`, materializes the arguments object on demand).
+    OwnArguments,
 }
 
 /// A Stage-B builtin intrinsic the compiler recognizes by member-call name and
@@ -2021,6 +2026,11 @@ pub struct ScopeInfo {
     /// `LoadContextSlot`s share the capture-context bindings). `None` for
     /// strict unmapped and non-arguments bodies.
     pub arguments_formals: Option<Vec<crux::AtomId>>,
+    /// Whether the body's `arguments` object can be deferred: every reference
+    /// to it is the argArray operand of a qualified `X.apply(thisArg,
+    /// arguments)` site, so the body emits `Step::DeferArguments` instead of
+    /// `Step::CreateArguments` and each site emits `ApplyKind::OwnArguments`.
+    pub deferred_arguments: bool,
     /// The frame slot holding the body's `this` value (Cut 3 continuation):
     /// `Some` when a non-arrow body references `this` — the certified call
     /// fills it with the OrdinaryCallBindThis result. Arrow bodies (lexical

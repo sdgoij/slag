@@ -1206,6 +1206,7 @@ mod tests {
             context_names_shared: std::cell::Cell::new(None),
             arguments_slot: None,
             arguments_formals: None,
+            deferred_arguments: false,
             this_slot: None,
             captured_this: None,
             args_alias: false,
@@ -2154,6 +2155,30 @@ mod tests {
         );
         let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
         assert_eq!(run(&compiled, 0), Value::Number(3.0).bits());
+    }
+
+    #[test]
+    fn own_arguments_apply_step_lowers_through_the_helper() {
+        // Slice 2B: `ApplyKind::OwnArguments` has no machine fast path; it
+        // routes through the `call_apply` helper with kind code 2 and the
+        // `[f, apply, thisArg]` stack shape (`argc` = 1).
+        let engine = JitEngine::with_opt(false).expect("native isa");
+        let body = make_body(
+            vec![
+                Step::Push(Value::Number(7.0)), // f
+                Step::Push(Value::Number(8.0)), // the resolved apply
+                Step::Push(Value::Number(1.0)), // thisArg
+                Step::CallApply {
+                    argc: 1,
+                    kind: ApplyKind::OwnArguments,
+                    span: crux::Span::new(0, 0),
+                },
+                Step::Return,
+            ],
+            0,
+        );
+        let compiled = engine.compile(&body, &helpers_all()).expect("lowers");
+        assert_eq!(run(&compiled, 0), Value::Number(1.0).bits());
     }
 
     #[test]
@@ -7682,6 +7707,133 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
         assert_eq!(run_self_call_program(programs[3], true).0, 9900.0);
         assert_eq!(run_self_call_program(programs[4], true).0, 5050.0);
         assert_eq!(run_self_call_program(programs[5], true).0, 5550.0);
+    }
+
+    #[test]
+    fn installed_jit_own_arguments_forwarding() {
+        // Slice 2B: a qualified wrapper forwards its activation args directly
+        // through ApplyKind::OwnArguments (the `call_apply` helper in the
+        // compiled body). Values, `this`, return value, and argument counts
+        // match the interpreter.
+        let (value, compiled) = with_jit_agent(|agent| {
+            let value = agent
+                .run_script(
+                    "var init = function (a, b, c) { \
+                       return [this === obj, arguments.length, a, b, c].join(','); \
+                     }; \
+                     var obj = { initialize: init }; \
+                     function wrapper() { return this.initialize.apply(this, arguments); } \
+                     var out = []; \
+                     for (var i = 0; i < 60; i++) { \
+                       out.push(wrapper.call(obj, i, i + 1, i + 2)); \
+                     } \
+                     out[0] + '|' + out[59] + '|' + wrapper.call(obj);",
+                )
+                .expect("runs");
+            let wrapper = agent.run_script("wrapper").expect("wrapper");
+            let crux::value::ValueKind::Function(function) = wrapper.kind() else {
+                panic!("wrapper is a function");
+            };
+            let info = agent
+                .ecma_function(&function.id())
+                .expect("registered")
+                .ir
+                .clone()
+                .expect("compiled body");
+            assert_ne!(info.jit_info.get(), 0, "wrapper must be JIT-compiled");
+            value
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("true,3,0,1,2|true,3,59,60,61|true,0,,,".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_own_arguments_shadowed_apply_fallback() {
+        // Slice 2B: when `apply` is shadowed, the JIT helper's kind-2 route
+        // materializes the mapped arguments object through `do_call_apply`.
+        let (value, compiled) = with_jit_agent(|agent| {
+            let value = agent
+                .run_script(
+                    "var target = function () {}; \
+                     target.apply = function (t, args) { \
+                       args[0] = 9; \
+                       return args.length + ':' + args[0]; \
+                     }; \
+                     var obj = { initialize: target }; \
+                     function wrapper(a, b) { \
+                       var r = this.initialize.apply(this, arguments); \
+                       return r + '|' + a; \
+                     } \
+                     var out = []; \
+                     for (var i = 0; i < 60; i++) { \
+                       out.push(wrapper.call(obj, 1, 2)); \
+                     } \
+                     out[0] + '|' + out[59];",
+                )
+                .expect("runs");
+            let wrapper = agent.run_script("wrapper").expect("wrapper");
+            let crux::value::ValueKind::Function(function) = wrapper.kind() else {
+                panic!("wrapper is a function");
+            };
+            let info = agent
+                .ecma_function(&function.id())
+                .expect("registered")
+                .ir
+                .clone()
+                .expect("compiled body");
+            assert_ne!(info.jit_info.get(), 0, "wrapper must be JIT-compiled");
+            value
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("2:9|9|2:9|9".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn installed_jit_own_arguments_legacy_accessor() {
+        // A JIT-compiled qualified wrapper records the deferred marker from
+        // its `vm.call_args`; the legacy `wrapper.arguments` accessor
+        // materializes the exact mapped object while the activation is live.
+        let (value, compiled) = with_jit_agent(|agent| {
+            let value = agent
+                .run_script(
+                    "var target = function (a, b) { return probe(); }; \
+                     var obj = { initialize: target }; \
+                     function probe() { \
+                       var a1 = wrapper.arguments; \
+                       return [a1 === wrapper.arguments, a1.length, a1[0], a1[1]].join(':'); \
+                     } \
+                     function wrapper(a, b) { \
+                       return this.initialize.apply(this, arguments); \
+                     } \
+                     var out = []; \
+                     for (var i = 0; i < 60; i++) { out.push(wrapper.call(obj, 7, 8)); } \
+                     out[0] + '|' + out[59];",
+                )
+                .expect("runs");
+            let wrapper = agent.run_script("wrapper").expect("wrapper");
+            let crux::value::ValueKind::Function(function) = wrapper.kind() else {
+                panic!("wrapper is a function");
+            };
+            let info = agent
+                .ecma_function(&function.id())
+                .expect("registered")
+                .ir
+                .clone()
+                .expect("compiled body");
+            assert_ne!(info.jit_info.get(), 0, "wrapper must be JIT-compiled");
+            value
+        });
+        assert_eq!(
+            value.as_string().map(|s| s.to_string()),
+            Some("true:2:7:8|true:2:7:8".to_string())
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
     }
 
     #[test]

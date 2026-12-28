@@ -12166,10 +12166,30 @@ impl Vm {
         let callee = self.stack[arg_start - 2];
         let realm = agent.current_realm()?;
         let intrinsic = match kind {
-            ApplyKind::Apply => realm.intrinsics.apply_builtin(),
+            ApplyKind::Apply | ApplyKind::OwnArguments => realm.intrinsics.apply_builtin(),
             ApplyKind::Call => realm.intrinsics.call_builtin(),
         };
         if Some(resolved) != intrinsic {
+            if kind == ApplyKind::OwnArguments {
+                // A shadowed `apply` receives a real arguments object: build
+                // it on demand from the activation's argument slice and call
+                // the resolved function as `f.apply(thisArg, argumentsObj)`.
+                let this_arg = if argc >= 1 {
+                    self.stack[arg_start]
+                } else {
+                    Value::Undefined
+                };
+                let own = self.call_args.clone();
+                let arguments_obj =
+                    crate::function::ensure_activation_arguments(agent, own.as_slice())?;
+                let base = arg_start - 2;
+                self.stack.truncate(base);
+                self.stack.push(callee);
+                self.stack.push(resolved);
+                self.stack.push(this_arg);
+                self.stack.push(arguments_obj);
+                return self.do_call_fast(agent, 2, false);
+            }
             // A shadowed apply/call: run the resolved function with the
             // original argument list, exactly as `CallFast` would.
             return self.do_call_fast(agent, argc, false);
@@ -12178,7 +12198,7 @@ impl Vm {
         // argument-list user code (spec 20.2.3.2 / 20.2.3.4 step 1).
         if !is_callable(&callee) {
             let what = match kind {
-                ApplyKind::Apply => "Apply",
+                ApplyKind::Apply | ApplyKind::OwnArguments => "Apply",
                 ApplyKind::Call => "Call",
             };
             return Err(JsError::new(
@@ -12202,6 +12222,33 @@ impl Vm {
                 self.stack.push(callee);
                 self.stack.extend_from_slice(rest);
                 self.do_call_fast(agent, argc.saturating_sub(1), false)
+            }
+            ApplyKind::OwnArguments => {
+                // The activation's own argument slice replaces the arguments
+                // object: the elided body never built one, so forward the
+                // call args straight into the direct-call layout.
+                let this_arg = if argc >= 1 { args[0] } else { Value::Undefined };
+                let base = arg_start - 2;
+                if let Some(arguments_obj) = crate::function::live_activation_arguments(agent) {
+                    // The object became observable (the legacy accessor or an
+                    // earlier shadowed apply materialized it), so its current
+                    // contents — not the entry call args — are what apply sees.
+                    let arg_list = crate::builtins::function::create_list_from_array_like(
+                        agent,
+                        &arguments_obj,
+                    )?;
+                    self.stack.truncate(base);
+                    self.stack.push(this_arg);
+                    self.stack.push(callee);
+                    self.stack.extend_from_slice(&arg_list);
+                    return self.do_call_fast(agent, arg_list.len(), false);
+                }
+                let own = self.call_args.clone();
+                self.stack.truncate(base);
+                self.stack.push(this_arg);
+                self.stack.push(callee);
+                self.stack.extend_from_slice(own.as_slice());
+                self.do_call_fast(agent, own.len(), false)
             }
             ApplyKind::Apply => {
                 let arg_array = if argc >= 2 { args[1] } else { Value::Undefined };

@@ -825,7 +825,8 @@ pub struct JitHelpers {
         Option<extern "C" fn(vm: *mut c_void, tag: u64, this: u64, step: u64) -> u64>,
     /// The compiled `Step::CallApply` (.notes/archive/perf/perf.md "remaining apply floor"):
     /// `args` points at the JIT buffer's argument region (`argc` slots, the
-    /// `thisArg` first); `kind` is 0 for `apply`, 1 for `call`. Runs the
+    /// `thisArg` first); `kind` is 0 for `apply`, 1 for `call`, 2 for the
+    /// forwarded-own-arguments apply form. Runs the
     /// interpreter's `do_call_apply` — the intrinsic check, the direct call
     /// of the receiver on this Vm (leaf-inline included), or the general
     /// fallback call of the resolved function.

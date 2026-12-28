@@ -3426,6 +3426,7 @@ mod tests {
             context_names_shared: std::cell::Cell::new(None),
             arguments_slot: None,
             arguments_formals: None,
+            deferred_arguments: false,
             this_slot: None,
             captured_this: None,
             args_alias: false,

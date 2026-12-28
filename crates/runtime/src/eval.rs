@@ -7780,6 +7780,149 @@ mod tests {
     }
 
     #[test]
+    fn deferred_arguments_compile_to_defer_own_arguments() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "function wrapper() { this.initialize.apply(this, arguments); } \
+                 function ret() { return this.initialize.apply(this, arguments); } \
+                 function multi(a, b) { \
+                   this.initialize.apply(this, arguments); \
+                   this.other.apply(this, arguments); \
+                 } \
+                 function strictOk(a) { 'use strict'; this.initialize.apply(this, arguments); }",
+            )
+            .unwrap();
+        for (name, sites) in [("wrapper", 1), ("ret", 1), ("multi", 2), ("strictOk", 1)] {
+            let ir = compiled_body_of(&mut agent, name);
+            let scope = ir.scope.as_ref().expect("certified body");
+            assert!(
+                scope.deferred_arguments,
+                "{name} should qualify for deferred arguments"
+            );
+            assert!(
+                scope.arguments_slot.is_some(),
+                "{name} keeps its arguments slot for call_args population"
+            );
+            assert!(
+                ir.steps
+                    .iter()
+                    .any(|step| matches!(step, crate::ir::Step::DeferArguments)),
+                "{name} emits DeferArguments at entry"
+            );
+            assert!(
+                !ir.steps
+                    .iter()
+                    .any(|step| matches!(step, crate::ir::Step::CreateArguments { .. })),
+                "{name} does not build the eager arguments object"
+            );
+            let own = ir
+                .steps
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step,
+                        crate::ir::Step::CallApply {
+                            argc: 1,
+                            kind: crate::ir::ApplyKind::OwnArguments,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                own, sites,
+                "{name} emits one OwnArguments call per apply site"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_arguments_disqualifications_keep_the_eager_object() {
+        let mut agent = Agent::new();
+        agent.initialize_host_defined_realm().unwrap();
+        agent
+            .run_script(
+                "function dLength() { return arguments.length; } \
+                 function dIndex() { return arguments[0]; } \
+                 function dCallee() { return arguments.callee; } \
+                 function dTypeof() { return typeof arguments; } \
+                 function dAssign() { arguments = 1; return arguments; } \
+                 function dEval() { return eval('1'); } \
+                 function dMember() { this.initialize.apply(this, arguments); return this.other.arguments; } \
+                 function dArrow() { var g = () => arguments[0]; return g(); } \
+                 function dBinding() { var arguments = 42; return arguments; } \
+                 function dFormal(a) { a = 5; return this.initialize.apply(this, arguments); } \
+                 function dClosureFormal(a) { \
+                   var set = () => { a = 5; }; set(); \
+                   return this.initialize.apply(this, arguments); \
+                 } \
+                 function dMixed() { this.initialize.apply(this, arguments); return arguments[0]; }",
+            )
+            .unwrap();
+        for name in [
+            "dLength",
+            "dIndex",
+            "dCallee",
+            "dTypeof",
+            "dAssign",
+            "dEval",
+            "dMember",
+            "dArrow",
+            "dBinding",
+            "dFormal",
+            "dClosureFormal",
+            "dMixed",
+        ] {
+            let ir = compiled_body_of(&mut agent, name);
+            assert!(
+                !ir.steps
+                    .iter()
+                    .any(|step| matches!(step, crate::ir::Step::DeferArguments)),
+                "{name} must not defer its arguments object"
+            );
+            assert!(
+                !ir.steps.iter().any(|step| matches!(
+                    step,
+                    crate::ir::Step::CallApply {
+                        kind: crate::ir::ApplyKind::OwnArguments,
+                        ..
+                    }
+                )),
+                "{name} must not emit an OwnArguments site"
+            );
+        }
+        // The mapped-form body keeps the eager mapped object.
+        let ir = compiled_body_of(&mut agent, "dFormal");
+        assert!(ir.steps.iter().any(|step| matches!(
+            step,
+            crate::ir::Step::CreateArguments {
+                mapped: Some(_),
+                ..
+            }
+        )));
+        // The member-read form still observes arguments, so it keeps a slot.
+        let ir = compiled_body_of(&mut agent, "dMember");
+        assert!(
+            ir.steps
+                .iter()
+                .any(|step| matches!(step, crate::ir::Step::CreateArguments { .. }))
+        );
+        // The behavioral consequences of the mapped-entry disqualifications.
+        assert_eq!(
+            run("function w(a) { a = 5; return ((function (x) { return x; }).apply(null, arguments)); } w(1)")
+                .unwrap(),
+            Value::Number(5.0)
+        );
+        assert_eq!(
+            run("function w(a) { var set = () => { a = 5; }; set(); return ((function (x) { return x; }).apply(null, arguments)); } w(1)")
+                .unwrap(),
+            Value::Number(5.0)
+        );
+    }
+
+    #[test]
     fn fast_path_this_slot() {
         // Cut 3 continuation (this slots): a non-arrow body referencing
         // `this` certifies with a `this` slot the call fills with the

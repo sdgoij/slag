@@ -4966,6 +4966,52 @@ pub(crate) fn materialize_deferred_arguments(
     create_mapped_arguments_object_in_realm(realm, function, args, &formals, env)
 }
 
+/// The running activation's already-materialized arguments object, if the
+/// legacy accessor or an earlier shadowed apply built one. A `Deferred` or
+/// `Unset` activation has none yet.
+pub(crate) fn live_activation_arguments(agent: &Agent) -> Option<Value> {
+    let context = agent.running_context().ok()?;
+    match &*context.arguments_state.borrow() {
+        ArgumentsState::Live(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// The running activation's arguments object, materializing it from the
+/// activation's call args when its context only carries a deferred marker
+/// (the shadowed-`apply` fallback of a qualified wrapper). A `Live` object is
+/// returned unchanged so the legacy `Function.prototype.arguments` accessor
+/// and the forwarding site observe one stable object.
+pub(crate) fn ensure_activation_arguments(
+    agent: &mut Agent,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (state, realm, env, function) = {
+        let context = agent.running_context()?;
+        (
+            context.arguments_state.borrow().clone(),
+            context.realm,
+            context.lexical_environment,
+            context.function,
+        )
+    };
+    match state {
+        ArgumentsState::Live(value) => Ok(value),
+        ArgumentsState::Unset | ArgumentsState::Deferred(_) => {
+            let function = function.ok_or_else(|| {
+                JsError::new(
+                    ErrorKind::ReferenceError,
+                    "the running activation has no function".into(),
+                )
+            })?;
+            let value = materialize_deferred_arguments(agent, realm, function, args, env)?;
+            let context = agent.running_context_mut()?;
+            *context.arguments_state.borrow_mut() = ArgumentsState::Live(value);
+            Ok(value)
+        }
+    }
+}
+
 /// spec 10.4.4.2 step 25 / 10.4.4.9 step 6: join @@iterator to the realm's
 /// %Array.prototype.values% when the shared arguments shape did not fit the
 /// inline field area. The runtime supplies the intrinsic because crux cannot

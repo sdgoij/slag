@@ -9449,12 +9449,31 @@ impl<'a> Lowerer<'a> {
                 // The absolute pointer stays for `emit_call` (which converts
                 // it); this offset serves the direct `call_apply` reset below.
                 let pre_call_offset = self.stack_offset(pre_call_sp);
+                if *kind == ApplyKind::OwnArguments {
+                    // No machine fast path for the forwarded-own-arguments
+                    // form (it has no argArray slot): go straight to the
+                    // `call_apply` helper with kind code 2.
+                    let argc_imm = self.builder.ins().iconst(types::I64, i64::from(*argc));
+                    let kind_imm = self.builder.ins().iconst(types::I64, 2);
+                    let result = self.call_slow(
+                        self.sig_call_apply,
+                        Helper::CallApply,
+                        &[resolved, callee, argc_imm, args_ptr, kind_imm],
+                    )?;
+                    self.set_sp_offset(pre_call_offset);
+                    self.push(result);
+                    self.fall_through(index);
+                    return Ok(());
+                }
                 let ctx = self.vm();
                 let intrinsic_offset = match kind {
                     ApplyKind::Apply => {
                         std::mem::offset_of!(JitCallContext, apply_builtin_bits)
                     }
                     ApplyKind::Call => std::mem::offset_of!(JitCallContext, call_builtin_bits),
+                    ApplyKind::OwnArguments => {
+                        std::mem::offset_of!(JitCallContext, apply_builtin_bits)
+                    }
                 };
                 let intrinsic = self.builder.ins().load(
                     types::I64,
@@ -9517,6 +9536,9 @@ impl<'a> Lowerer<'a> {
                                 true,
                             )?;
                         }
+                    }
+                    ApplyKind::OwnArguments => {
+                        unreachable!("OwnArguments lowered through the slow helper above")
                     }
                     ApplyKind::Apply => {
                         // `f.apply(thisArg, argArray)`: the direct arguments
@@ -9581,6 +9603,7 @@ impl<'a> Lowerer<'a> {
                     match kind {
                         ApplyKind::Apply => 0,
                         ApplyKind::Call => 1,
+                        ApplyKind::OwnArguments => 2,
                     },
                 );
                 let result = self.call_slow(
