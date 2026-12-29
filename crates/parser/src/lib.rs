@@ -337,18 +337,34 @@ fn parse_function_goal(
     is_async: bool,
     in_module: bool,
 ) -> Result<syntax::ast::Function, JsError> {
-    parse_with_stack_retry(|| parse_function_goal_inner(source, is_async, in_module))
+    parse_with_stack_retry(|| parse_function_goal_inner(source, is_async, in_module, None))
+}
+
+/// Like `parse_function_in_module`, enabling JSX with the given configuration.
+/// Snapshot restore uses this to rebuild functions declared in JSX modules.
+pub fn parse_function_with_jsx(
+    source: &str,
+    config: &JsxConfig,
+) -> Result<syntax::ast::Function, JsError> {
+    parse_with_stack_retry(|| {
+        match parse_function_goal_inner(source, false, true, Some(config)) {
+            Ok(function) => Ok(function),
+            Err(error) => parse_function_goal_inner(source, false, false, Some(config)).or(Err(error)),
+        }
+    })
 }
 
 fn parse_function_goal_inner(
     source: &str,
     is_async: bool,
     in_module: bool,
+    jsx: Option<&JsxConfig>,
 ) -> Result<syntax::ast::Function, JsError> {
     let source = SourceText::from_utf8(source);
     // A module rejects Annex B HTML comments, which is the one tokenizer
     // difference between the goals.
     let mut parser = Parser::new(&source, !in_module, false);
+    parser.jsx = jsx.cloned();
     if in_module {
         parser.in_module = true;
         parser.strict = true;

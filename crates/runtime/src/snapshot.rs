@@ -2609,6 +2609,11 @@ fn parse_carried_function(text: &str) -> Result<syntax::ast::Function, crux::JsE
     if let Ok(function) = parser::parse_function_in_module(text, true) {
         return Ok(function);
     }
+    if let Ok(config) = parser::JsxConfig::classic("React.createElement", "React.Fragment")
+        && let Ok(function) = parser::parse_function_with_jsx(text, &config)
+    {
+        return Ok(function);
+    }
     Err(script)
 }
 
