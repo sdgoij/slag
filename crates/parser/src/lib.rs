@@ -346,12 +346,14 @@ pub fn parse_function_with_jsx(
     source: &str,
     config: &JsxConfig,
 ) -> Result<syntax::ast::Function, JsError> {
-    parse_with_stack_retry(|| {
-        match parse_function_goal_inner(source, false, true, Some(config)) {
+    parse_with_stack_retry(
+        || match parse_function_goal_inner(source, false, true, Some(config)) {
             Ok(function) => Ok(function),
-            Err(error) => parse_function_goal_inner(source, false, false, Some(config)).or(Err(error)),
-        }
-    })
+            Err(error) => {
+                parse_function_goal_inner(source, false, false, Some(config)).or(Err(error))
+            }
+        },
+    )
 }
 
 fn parse_function_goal_inner(
