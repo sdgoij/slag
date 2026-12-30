@@ -3950,20 +3950,19 @@ impl Heap {
         }
         self.mark_young(&mut work);
         // A traced `RefCell` was mutably borrowed mid-mark: the mark is
-        // incomplete, so nothing is swept. The young cohort and the remembered
-        // set both stay exactly as they were, and the next collection retries.
+        // incomplete, so nothing is swept. Retain every live box and promote
+        // it, exactly as a major abort does: the generation advance below
+        // assumes the aborted collection promoted every box, and leaving an
+        // old box's `dirty_from` bound stale beside its live remembered-set
+        // entry would make the next minor trace no slots for it and sweep its
+        // young children.
         if ABORT_SWEEP.with(|abort| abort.replace(false)) {
-            for &addr in &self.young {
-                // SAFETY: the young list holds live boxes.
-                unsafe { (*(addr as *mut GcHeader)).set_marked(false) };
-            }
             for &addr in &seeded_old {
                 // SAFETY: a seeded old box stayed live through the collection.
                 unsafe { (*(addr as *mut GcHeader)).set_minor_seen(false) };
             }
             EPHEMERONS.with(|slot| slot.borrow_mut().clear());
-            bump_collection_generation();
-            compact(&[], &mut |_| {});
+            self.retain_everything(compact);
             return Vec::new();
         }
         // The young boxes the mark did not reach, collected while they are

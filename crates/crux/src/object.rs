@@ -12863,6 +12863,53 @@ mod tests {
     }
 
     #[test]
+    fn an_aborted_minor_keeps_a_remembered_arrays_young_child_alive() {
+        // An old array slot box holds a young child recorded by the write
+        // barrier. A minor collection that aborts (a traced RefCell is
+        // mutably borrowed) must not advance the collection generation while
+        // leaving the remembered set and its dirty bounds in place: the next
+        // minor would read the stale bound as "no dirty slots" and sweep the
+        // live child.
+        let slots = Handle::new(ArraySlots::new(Vec::new(), 0.0));
+        // Age the slots box so the edge below is old -> young.
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect(&[slots.as_any()]);
+        });
+        let child = JsObject::ordinary_object_create(None);
+        let child_value = Value::Object(child);
+        crate::heap::write_barrier_element(&*slots, child_value, 0);
+        slots.elements_mut().push(child_value);
+        let child_addr = child.as_any().addr();
+
+        // First minor: a live guard over the element buffer makes the trace
+        // abort, retaining every box.
+        {
+            let _guard = slots.elements_mut();
+            crate::heap::with_heap_mut(|heap| {
+                heap.collect_minor(&[slots.as_any()]);
+            });
+        }
+        // Second minor: the child is still reachable only through the
+        // remembered old box and must survive.
+        crate::heap::with_heap_mut(|heap| {
+            heap.collect_minor(&[slots.as_any()]);
+        });
+        let alive = crate::heap::with_heap(|heap| {
+            let mut found = false;
+            heap.for_each_live_box(|any, _, _, _| {
+                if any.addr() == child_addr {
+                    found = true;
+                }
+            });
+            found
+        });
+        assert!(
+            alive,
+            "the remembered young child was swept after an aborted minor"
+        );
+    }
+
+    #[test]
     fn array_index_of_recognizes_canonical_strings() {
         let cases = [
             ("0", Some(0)),
