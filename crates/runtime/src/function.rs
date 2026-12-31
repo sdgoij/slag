@@ -6575,6 +6575,36 @@ mod tests {
     }
 
     #[test]
+    fn loop_head_does_not_shadow_closure_binding_before_the_loop() {
+        // A closure created before a same-named for-head binding in the
+        // enclosing body resolves to the outer function's binding, not the
+        // loop head (the flat body-binding set used to attribute the capture
+        // to the loop head).
+        assert_eq!(
+            run("function factory(t) { function inner() { const get = () => t.x; for (const t in { a: 1 }) {} return get; } return inner(); } factory({ x: 42 })()")
+                .unwrap(),
+            number(42.0)
+        );
+        assert_eq!(
+            run("function factory(t) { function inner() { const get = () => t.x; for (const t of [1]) {} return get; } return inner(); } factory({ x: 42 })()")
+                .unwrap(),
+            number(42.0)
+        );
+        assert_eq!(
+            run("function factory(t) { const get = () => t; for (let t = 0; t < 1; t++) {} return get(); } factory(42)")
+                .unwrap(),
+            number(42.0)
+        );
+        // A closure inside the loop body still captures the per-iteration
+        // head even when the outer function binds the same name.
+        assert_eq!(
+            run("function f(t) { const out = []; for (const t of [1, 2]) { out.push(() => t); } return out[0]() + out[1]() * 10; } f(99)")
+                .unwrap(),
+            number(21.0)
+        );
+    }
+
+    #[test]
     fn this_binding_modes() {
         // Sloppy: a bare call coerces `this` to the global object.
         assert_eq!(

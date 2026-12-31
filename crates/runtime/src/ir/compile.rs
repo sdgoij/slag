@@ -11812,17 +11812,20 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
         scan.param_position.insert(name, position);
     }
     let arity = scan.next_slot;
-    // Every name bound anywhere in the body, collected before the scan — a
-    // closure can reference a binding declared later, so the capture check
-    // cannot run against the incremental `slots` map.
-    scan.bindings = collect_body_bindings(&function.params, &function.body);
+    // The names visible at the body's top level, computed before the scan —
+    // a closure can reference a binding declared later, so capture resolution
+    // cannot run against the incremental `slots` map. Scope-aware walks add
+    // block/loop/catch bindings as they descend.
+    let visible =
+        function_scope_visible_bindings(&function.params, &function.body.stmts, function.strict);
     // The names the body's closures capture (Cut 3 continuation): a
     // pre-pass so the frame/context layout can be decided before any slot
     // assignment. A closure with a dynamic construct (this/arguments/eval/
     // with/...) bails the body now, before the layout is built.
-    if !collect_captures(&function.body.stmts, &scan.bindings, &mut scan.captured) {
+    if !collect_captures(&function.body.stmts, &visible, &mut scan.captured) {
         return None;
     }
+    scan.visible = visible;
     // Tasklist 2.3: an arrow in the body references `this` (the walker
     // recorded the reserved marker as a capture). A NON-ARROW body can
     // supply its own `this` (it captures the value into a context slot
@@ -11893,7 +11896,7 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     // object exists at all. Duplicate param names bail too — the capture
     // context cannot hold two bindings with one name.
     let arguments_formals = if scan.observes_arguments && !function.strict {
-        if scan.bindings.contains(&arguments_id) {
+        if body_declares_name(&function.params, &function.body.stmts, arguments_id) {
             return None;
         }
         let mut seen: HashSet<crux::AtomId> = HashSet::new();
@@ -11985,7 +11988,7 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
     // activation's own argument slice (`ApplyKind::OwnArguments`).
     let deferred_arguments = scan.observes_arguments
         && arguments_slot.is_some()
-        && deferred_arguments_qualified(function, &scan);
+        && deferred_arguments_qualified(function);
     Some(ScopeInfo {
         frame_size,
         arity,
@@ -12015,7 +12018,7 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
 /// argArray operand of a two-argument `X.apply(thisArg, arguments)` call the
 /// compiler lowers to `ApplyKind::OwnArguments`, and a mapped body assigns no
 /// formal parameter.
-fn deferred_arguments_qualified(function: &EcmaFunction, scan: &FastScopeScan) -> bool {
+fn deferred_arguments_qualified(function: &EcmaFunction) -> bool {
     // A resumable body's driver runs FunctionDeclarationInstantiation (and
     // rebuilds its Vm across suspensions), so its arguments object and call
     // args do not follow the ordinary-call deferred path.
@@ -12023,7 +12026,7 @@ fn deferred_arguments_qualified(function: &EcmaFunction, scan: &FastScopeScan) -
         return false;
     }
     let arguments_id = crux::intern_utf8("arguments");
-    if scan.bindings.contains(&arguments_id) {
+    if body_declares_name(&function.params, &function.body.stmts, arguments_id) {
         return false;
     }
     // Mapped arguments alias the formals: an assignment to a formal would be
@@ -12384,118 +12387,177 @@ impl DeferredArgumentsCheck {
     }
 }
 
-/// Every name bound anywhere in a body — params and every
-/// `var`/`let`/`const`/`function`/`class`/catch/for-head/`using`
-/// declaration at any depth (over-collecting names declared inside nested
-/// functions only makes the closure-capture check more conservative).
-fn collect_body_bindings(params: &[BindingElement], body: &Block) -> HashSet<crux::AtomId> {
-    let mut bindings = HashSet::new();
-    let mut names = Vec::new();
+/// The bindings visible at a function's top level: params, function-scoped
+/// `var`/function declarations, direct lexical declarations, and (in sloppy
+/// mode) the Annex B var-hoisted block function names. The capture prepass
+/// and main scan start from this set and adjust it as they enter block, loop
+/// and catch scopes.
+fn function_scope_visible_bindings(
+    params: &[BindingElement],
+    stmts: &[Stmt],
+    strict: bool,
+) -> HashSet<crux::AtomId> {
+    let mut visible = HashSet::new();
     for param in params {
-        crate::script::bound_names(&param.pattern, &mut names);
+        add_pattern_bindings(&param.pattern, &mut visible);
     }
-    for name in &names {
-        bindings.insert(crux::intern_utf8(&name.to_string_lossy()));
+    for name in crate::script::top_level_var_declared_names(stmts) {
+        visible.insert(crux::intern_utf8(&name.to_string_lossy()));
     }
-    collect_stmt_bindings(&body.stmts, &mut bindings);
-    bindings
-}
-
-fn collect_stmt_bindings(stmts: &[Stmt], bindings: &mut HashSet<crux::AtomId>) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::Block(block) => collect_stmt_bindings(&block.stmts, bindings),
-            StmtKind::VarDecl { decls, .. } | StmtKind::UsingDecl { decls, .. } => {
-                let mut names = Vec::new();
-                for decl in decls {
-                    crate::script::bound_names(&decl.pattern, &mut names);
-                }
-                for name in names {
-                    bindings.insert(crux::intern_utf8(&name.to_string_lossy()));
-                }
+    for name in crate::script::top_level_lexically_declared_names(stmts) {
+        visible.insert(crux::intern_utf8(&name.to_string_lossy()));
+    }
+    if !strict {
+        for (name, _, hoistable) in crate::script::annex_b_function_hoists(stmts) {
+            if hoistable {
+                visible.insert(crux::intern_utf8(&name.to_string_lossy()));
             }
-            StmtKind::FunctionDecl(function) => {
-                if let Some(name) = function.name {
-                    bindings.insert(name);
-                }
-                collect_stmt_bindings(&function.body.stmts, bindings);
-            }
-            StmtKind::If {
-                consequent,
-                alternate,
-                ..
-            } => {
-                collect_stmt_bindings(std::slice::from_ref(consequent), bindings);
-                if let Some(alternate) = alternate {
-                    collect_stmt_bindings(std::slice::from_ref(alternate), bindings);
-                }
-            }
-            StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
-                collect_stmt_bindings(std::slice::from_ref(body), bindings);
-            }
-            StmtKind::For { init, body, .. } => {
-                if let Some(ForInit::VarDecl { decls, .. }) = init {
-                    let mut names = Vec::new();
-                    for decl in decls {
-                        crate::script::bound_names(&decl.pattern, &mut names);
-                    }
-                    for name in names {
-                        bindings.insert(crux::intern_utf8(&name.to_string_lossy()));
-                    }
-                }
-                collect_stmt_bindings(std::slice::from_ref(body), bindings);
-            }
-            StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
-                if let ForBinding::VarDecl { pattern, .. } = left {
-                    let mut names = Vec::new();
-                    crate::script::bound_names(pattern, &mut names);
-                    for name in names {
-                        bindings.insert(crux::intern_utf8(&name.to_string_lossy()));
-                    }
-                }
-                collect_stmt_bindings(std::slice::from_ref(body), bindings);
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                collect_stmt_bindings(&block.stmts, bindings);
-                if let Some(handler) = handler {
-                    if let Some(param) = &handler.param {
-                        let mut names = Vec::new();
-                        crate::script::bound_names(param, &mut names);
-                        for name in names {
-                            bindings.insert(crux::intern_utf8(&name.to_string_lossy()));
-                        }
-                    }
-                    collect_stmt_bindings(&handler.body.stmts, bindings);
-                }
-                if let Some(finalizer) = finalizer {
-                    collect_stmt_bindings(&finalizer.stmts, bindings);
-                }
-            }
-            StmtKind::Switch { cases, .. } => {
-                for case in cases {
-                    collect_stmt_bindings(&case.consequent, bindings);
-                }
-            }
-            StmtKind::Labeled { body, .. } => {
-                collect_stmt_bindings(std::slice::from_ref(body), bindings);
-            }
-            // Class/with are rejected by the certified-body scan; the rest
-            // (expressions, return/throw) declare nothing.
-            StmtKind::Empty
-            | StmtKind::Debugger
-            | StmtKind::Break(_)
-            | StmtKind::Continue(_)
-            | StmtKind::Expr(_)
-            | StmtKind::Return(_)
-            | StmtKind::Throw(_)
-            | StmtKind::ClassDecl(_)
-            | StmtKind::With { .. } => {}
         }
     }
+    visible
+}
+
+/// Lexical bindings introduced by a block statement list: direct let/const/
+/// class declarations and direct function declarations.
+fn direct_block_bindings(stmts: &[Stmt]) -> HashSet<crux::AtomId> {
+    let mut visible = HashSet::new();
+    for name in crate::script::top_level_lexically_declared_names(stmts) {
+        visible.insert(crux::intern_utf8(&name.to_string_lossy()));
+    }
+    for stmt in stmts {
+        if let StmtKind::FunctionDecl(function) = &stmt.kind
+            && let Some(name) = function.name
+        {
+            visible.insert(name);
+        }
+    }
+    visible
+}
+
+fn add_pattern_bindings(pattern: &BindingPattern, out: &mut HashSet<crux::AtomId>) {
+    let mut names = Vec::new();
+    crate::script::bound_names(pattern, &mut names);
+    for name in names {
+        out.insert(crux::intern_utf8(&name.to_string_lossy()));
+    }
+}
+
+fn for_init_lexical_bindings(init: Option<&ForInit>) -> HashSet<crux::AtomId> {
+    let mut out = HashSet::new();
+    if let Some(ForInit::VarDecl { kind, decls, .. }) = init
+        && *kind != VarDeclKind::Var
+    {
+        for decl in decls {
+            add_pattern_bindings(&decl.pattern, &mut out);
+        }
+    }
+    out
+}
+
+fn for_binding_lexical_bindings(left: &ForBinding) -> HashSet<crux::AtomId> {
+    let mut out = HashSet::new();
+    if let ForBinding::VarDecl { kind, pattern, .. } = left
+        && *kind != VarDeclKind::Var
+    {
+        add_pattern_bindings(pattern, &mut out);
+    }
+    out
+}
+
+/// Whether the body binds `name` anywhere (params, declarations, function
+/// declarations and catch params at any statement depth; nested function
+/// declaration bodies are included conservatively). The `arguments`
+/// shadowing checks bail on any such binding.
+fn body_declares_name(params: &[BindingElement], stmts: &[Stmt], name: crux::AtomId) -> bool {
+    let target = crux::lookup(name);
+    params
+        .iter()
+        .any(|param| pattern_binds(&param.pattern, &target))
+        || stmts_declare_name(stmts, &target)
+}
+
+fn pattern_binds(pattern: &BindingPattern, target: &JsString) -> bool {
+    let mut names = Vec::new();
+    crate::script::bound_names(pattern, &mut names);
+    names.iter().any(|name| name == target)
+}
+
+fn stmts_declare_name(stmts: &[Stmt], target: &JsString) -> bool {
+    stmts.iter().any(|stmt| stmt_declares_name(stmt, target))
+}
+
+fn stmt_declares_name(stmt: &Stmt, target: &JsString) -> bool {
+    match &stmt.kind {
+        StmtKind::Block(block) => stmts_declare_name(&block.stmts, target),
+        StmtKind::VarDecl { decls, .. } | StmtKind::UsingDecl { decls, .. } => decls
+            .iter()
+            .any(|decl| pattern_binds(&decl.pattern, target)),
+        StmtKind::FunctionDecl(function) => {
+            function
+                .name
+                .is_some_and(|name| crux::lookup(name) == *target)
+                || stmts_declare_name(&function.body.stmts, target)
+        }
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            stmt_declares_name(consequent, target)
+                || alternate
+                    .as_deref()
+                    .is_some_and(|alternate| stmt_declares_name(alternate, target))
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labeled { body, .. }
+        | StmtKind::With { body, .. } => stmt_declares_name(body, target),
+        StmtKind::For { init, body, .. } => {
+            matches!(init, Some(ForInit::VarDecl { decls, .. }) if decls.iter().any(|decl| pattern_binds(&decl.pattern, target)))
+                || stmt_declares_name(body, target)
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            matches!(left, ForBinding::VarDecl { pattern, .. } if pattern_binds(pattern, target))
+                || stmt_declares_name(body, target)
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            stmts_declare_name(&block.stmts, target)
+                || handler.as_ref().is_some_and(|handler| {
+                    handler
+                        .param
+                        .as_ref()
+                        .is_some_and(|param| pattern_binds(param, target))
+                        || stmts_declare_name(&handler.body.stmts, target)
+                })
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|finalizer| stmts_declare_name(&finalizer.stmts, target))
+        }
+        StmtKind::Switch { cases, .. } => cases
+            .iter()
+            .any(|case| stmts_declare_name(&case.consequent, target)),
+        StmtKind::Empty
+        | StmtKind::Debugger
+        | StmtKind::Break(_)
+        | StmtKind::Continue(_)
+        | StmtKind::Expr(_)
+        | StmtKind::Return(_)
+        | StmtKind::Throw(_)
+        | StmtKind::ClassDecl(_) => false,
+    }
+}
+
+fn with_bindings(
+    visible: &HashSet<crux::AtomId>,
+    added: &HashSet<crux::AtomId>,
+) -> HashSet<crux::AtomId> {
+    let mut out = visible.clone();
+    out.extend(added.iter().copied());
+    out
 }
 
 // ---- Cut 3 continuation: closure capture ----
@@ -12512,17 +12574,20 @@ fn collect_stmt_bindings(stmts: &[Stmt], bindings: &mut HashSet<crux::AtomId>) {
 /// checks it while walking with the open loops).
 fn collect_captures(
     stmts: &[Stmt],
-    bindings: &HashSet<crux::AtomId>,
+    visible: &HashSet<crux::AtomId>,
     captured: &mut HashSet<crux::AtomId>,
 ) -> bool {
     stmts.iter().all(|stmt| match &stmt.kind {
-        StmtKind::Block(block) => collect_captures(&block.stmts, bindings, captured),
-        StmtKind::Expr(expr) => collect_expr_captures(expr, bindings, captured),
+        StmtKind::Block(block) => {
+            let inner = with_bindings(visible, &direct_block_bindings(&block.stmts));
+            collect_captures(&block.stmts, &inner, captured)
+        }
+        StmtKind::Expr(expr) => collect_expr_captures(expr, visible, captured),
         StmtKind::VarDecl { decls, .. } | StmtKind::UsingDecl { decls, .. } => {
             decls.iter().all(|decl| {
                 decl.init
                     .as_ref()
-                    .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+                    .is_none_or(|init| collect_expr_captures(init, visible, captured))
             })
         }
         StmtKind::If {
@@ -12530,15 +12595,15 @@ fn collect_captures(
             consequent,
             alternate,
         } => {
-            collect_expr_captures(test, bindings, captured)
-                && collect_captures(&[consequent.as_ref().clone()], bindings, captured)
-                && alternate
-                    .as_ref()
-                    .is_none_or(|a| collect_captures(&[a.as_ref().clone()], bindings, captured))
+            collect_expr_captures(test, visible, captured)
+                && collect_captures(std::slice::from_ref(consequent.as_ref()), visible, captured)
+                && alternate.as_ref().is_none_or(|a| {
+                    collect_captures(std::slice::from_ref(a.as_ref()), visible, captured)
+                })
         }
         StmtKind::While { test, body } | StmtKind::DoWhile { body, test } => {
-            collect_expr_captures(test, bindings, captured)
-                && collect_captures(&[body.as_ref().clone()], bindings, captured)
+            collect_expr_captures(test, visible, captured)
+                && collect_captures(std::slice::from_ref(body.as_ref()), visible, captured)
         }
         StmtKind::For {
             init,
@@ -12546,33 +12611,34 @@ fn collect_captures(
             update,
             body,
         } => {
+            let loop_visible = with_bindings(visible, &for_init_lexical_bindings(init.as_ref()));
             let init_ok = match init {
                 None => true,
-                Some(ForInit::Expr(expr)) => collect_expr_captures(expr, bindings, captured),
+                Some(ForInit::Expr(expr)) => collect_expr_captures(expr, &loop_visible, captured),
                 Some(ForInit::VarDecl { decls, .. }) => decls.iter().all(|decl| {
                     decl.init
                         .as_ref()
-                        .is_none_or(|init| collect_expr_captures(init, bindings, captured))
+                        .is_none_or(|init| collect_expr_captures(init, &loop_visible, captured))
                 }),
             };
             init_ok
                 && test
                     .as_ref()
-                    .is_none_or(|t| collect_expr_captures(t, bindings, captured))
+                    .is_none_or(|t| collect_expr_captures(t, &loop_visible, captured))
                 && update
                     .as_ref()
-                    .is_none_or(|u| collect_expr_captures(u, bindings, captured))
-                && collect_captures(&[body.as_ref().clone()], bindings, captured)
+                    .is_none_or(|u| collect_expr_captures(u, &loop_visible, captured))
+                && collect_captures(std::slice::from_ref(body.as_ref()), &loop_visible, captured)
         }
         StmtKind::Return(expr) => expr
             .as_ref()
-            .is_none_or(|e| collect_expr_captures(e, bindings, captured)),
-        StmtKind::Throw(expr) => collect_expr_captures(expr, bindings, captured),
+            .is_none_or(|e| collect_expr_captures(e, visible, captured)),
+        StmtKind::Throw(expr) => collect_expr_captures(expr, visible, captured),
         StmtKind::Labeled { body, .. } => {
-            collect_captures(&[body.as_ref().clone()], bindings, captured)
+            collect_captures(std::slice::from_ref(body.as_ref()), visible, captured)
         }
         StmtKind::FunctionDecl(function) => {
-            closure_allows(&function.params, &function.body.stmts, bindings, captured)
+            closure_allows(&function.params, &function.body.stmts, visible, captured)
         }
         StmtKind::ForIn {
             left, right, body, ..
@@ -12580,40 +12646,55 @@ fn collect_captures(
         | StmtKind::ForOf {
             left, right, body, ..
         } => {
+            let loop_visible = with_bindings(visible, &for_binding_lexical_bindings(left));
             let left_ok = match left {
-                ForBinding::Expr(expr) => collect_expr_captures(expr, bindings, captured),
+                ForBinding::Expr(expr) => collect_expr_captures(expr, &loop_visible, captured),
                 ForBinding::VarDecl { init, .. } => init
                     .as_ref()
-                    .is_none_or(|init| collect_expr_captures(init, bindings, captured)),
+                    .is_none_or(|init| collect_expr_captures(init, &loop_visible, captured)),
             };
             left_ok
-                && collect_expr_captures(right, bindings, captured)
-                && collect_captures(&[body.as_ref().clone()], bindings, captured)
+                && collect_expr_captures(right, &loop_visible, captured)
+                && collect_captures(std::slice::from_ref(body.as_ref()), &loop_visible, captured)
         }
         StmtKind::Try {
             block,
             handler,
             finalizer,
         } => {
-            collect_captures(&block.stmts, bindings, captured)
-                && handler
-                    .as_ref()
-                    .is_none_or(|handler| collect_captures(&handler.body.stmts, bindings, captured))
-                && finalizer
-                    .as_ref()
-                    .is_none_or(|f| collect_captures(&f.stmts, bindings, captured))
+            let block_visible = with_bindings(visible, &direct_block_bindings(&block.stmts));
+            let block_ok = collect_captures(&block.stmts, &block_visible, captured);
+            let handler_ok = handler.as_ref().is_none_or(|handler| {
+                let mut names = direct_block_bindings(&handler.body.stmts);
+                if let Some(param) = &handler.param {
+                    add_pattern_bindings(param, &mut names);
+                }
+                let handler_visible = with_bindings(visible, &names);
+                collect_captures(&handler.body.stmts, &handler_visible, captured)
+            });
+            let finalizer_ok = finalizer.as_ref().is_none_or(|finalizer| {
+                let finalizer_visible =
+                    with_bindings(visible, &direct_block_bindings(&finalizer.stmts));
+                collect_captures(&finalizer.stmts, &finalizer_visible, captured)
+            });
+            block_ok && handler_ok && finalizer_ok
         }
         StmtKind::Switch {
             discriminant,
             cases,
             ..
         } => {
-            collect_expr_captures(discriminant, bindings, captured)
+            let mut switch_names = HashSet::new();
+            for case in cases {
+                switch_names.extend(direct_block_bindings(&case.consequent));
+            }
+            let switch_visible = with_bindings(visible, &switch_names);
+            collect_expr_captures(discriminant, visible, captured)
                 && cases.iter().all(|case| {
                     case.test
                         .as_ref()
-                        .is_none_or(|t| collect_expr_captures(t, bindings, captured))
-                        && collect_captures(&case.consequent, bindings, captured)
+                        .is_none_or(|t| collect_expr_captures(t, visible, captured))
+                        && collect_captures(&case.consequent, &switch_visible, captured)
                 })
         }
         StmtKind::Empty
@@ -12774,8 +12855,8 @@ fn key_captures(
 /// certified body (tasklist 2.3): it names a synthetic capture-context
 /// binding holding the enclosing non-arrow body's `this` value. The name
 /// contains a control character, so no source identifier can equal it — it
-/// never collides with a real binding (`collect_body_bindings` can never
-/// produce it). Resolved once.
+/// never collides with a real binding (`function_scope_visible_bindings` and
+/// the scope helpers can never produce it). Resolved once.
 fn captured_this_atom() -> crux::AtomId {
     use std::sync::OnceLock;
     static ATOM: OnceLock<crux::AtomId> = OnceLock::new();
@@ -13239,10 +13320,10 @@ struct FastScopeScan {
     /// Set while the scan is declaring a plain `for` head, so a lexical head
     /// inside another loop's body is not mistaken for a body-block lexical.
     scanning_for_head: bool,
-    /// Every name bound anywhere in the body (see `collect_body_bindings`):
-    /// the closure-capture check tests references against this complete
-    /// set, not the incremental `slots`.
-    bindings: HashSet<crux::AtomId>,
+    /// The names visible at the current scan point: the body's top-level
+    /// bindings adjusted scope by scope in lockstep with `collect_captures`.
+    /// The closure walkers test references against this set to find captures.
+    visible: HashSet<crux::AtomId>,
     /// Param name → position (a captured param's context binding is
     /// initialized with the call argument).
     param_position: HashMap<crux::AtomId, usize>,
@@ -13386,6 +13467,20 @@ impl FastScopeScan {
         self.retired.remove(&name);
     }
 
+    /// Extend the visible-binding set for a nested scope, returning the
+    /// previous set to restore with [`FastScopeScan::leave_visible`].
+    fn enter_visible(&mut self, added: &HashSet<crux::AtomId>) -> HashSet<crux::AtomId> {
+        let previous = std::mem::take(&mut self.visible);
+        let mut visible = previous.clone();
+        visible.extend(added.iter().copied());
+        self.visible = visible;
+        previous
+    }
+
+    fn leave_visible(&mut self, previous: HashSet<crux::AtomId>) {
+        self.visible = previous;
+    }
+
     fn stmts(&mut self, stmts: &[Stmt], depth: usize) -> bool {
         stmts.iter().all(|stmt| self.stmt(stmt, depth))
     }
@@ -13394,7 +13489,9 @@ impl FastScopeScan {
         match &stmt.kind {
             StmtKind::Block(block) => {
                 self.open_scope(&block.stmts);
+                let previous = self.enter_visible(&direct_block_bindings(&block.stmts));
                 let result = self.stmts(&block.stmts, depth + 1);
+                self.leave_visible(previous);
                 self.close_scope();
                 result
             }
@@ -13465,6 +13562,7 @@ impl FastScopeScan {
                     }
                 }
                 self.open_for_heads.push(head_names);
+                let previous = self.enter_visible(&for_init_lexical_bindings(init.as_ref()));
                 let init_ok = match init {
                     None => true,
                     Some(ForInit::Expr(expr)) => self.expr(expr, depth),
@@ -13487,6 +13585,7 @@ impl FastScopeScan {
                     && self.stmt(body, depth + 1);
                 self.open_loop_body_depths.pop();
                 self.open_for_heads.pop();
+                self.leave_visible(previous);
                 result
             }
             StmtKind::Return(expr) => expr.as_ref().is_none_or(|e| self.expr(e, depth)),
@@ -13678,7 +13777,8 @@ impl FastScopeScan {
                     return false;
                 };
                 let lexical = kind != VarDeclKind::Var;
-                if lexical {
+                let previous = self.enter_visible(&for_binding_lexical_bindings(left));
+                let result = if lexical {
                     // A lexical head binding is scoped to the loop: a
                     // reference outside it (later, or in a sibling scope)
                     // would leak the flat slot, and a binding still live
@@ -13740,7 +13840,9 @@ impl FastScopeScan {
                         && self.stmt(body, depth + 1);
                     self.open_loop_body_depths.pop();
                     result
-                }
+                };
+                self.leave_visible(previous);
+                result
             }
             StmtKind::Try {
                 block,
@@ -13749,7 +13851,9 @@ impl FastScopeScan {
             } => {
                 // The try block is a block scope at depth + 1.
                 self.open_scope(&block.stmts);
+                let previous = self.enter_visible(&direct_block_bindings(&block.stmts));
                 let try_ok = self.stmts(&block.stmts, depth + 1);
+                self.leave_visible(previous);
                 self.close_scope();
                 // The catch binds its parameter in a scope of its own (the
                 // parameter env sits between the block env and the body env).
@@ -13814,7 +13918,13 @@ impl FastScopeScan {
                         {
                             shadowed.insert(name);
                         }
+                        let mut catch_names = direct_block_bindings(&handler.body.stmts);
+                        if let Some(param) = &handler.param {
+                            add_pattern_bindings(param, &mut catch_names);
+                        }
+                        let previous = self.enter_visible(&catch_names);
                         let body_ok = self.stmts(&handler.body.stmts, depth + 2);
+                        self.leave_visible(previous);
                         self.close_scope();
                         if let Some(name) = unbound_param {
                             // The elided parameter never owned the slot, so the
@@ -13827,7 +13937,9 @@ impl FastScopeScan {
                 };
                 let finalizer_ok = finalizer.as_ref().is_none_or(|f| {
                     self.open_scope(&f.stmts);
+                    let previous = self.enter_visible(&direct_block_bindings(&f.stmts));
                     let ok = self.stmts(&f.stmts, depth + 1);
+                    self.leave_visible(previous);
                     self.close_scope();
                     ok
                 });
@@ -13857,6 +13969,11 @@ impl FastScopeScan {
                 }
                 self.block_names_stack.push(HashSet::new());
                 self.shadowed_names.push(shadowed);
+                let mut switch_names = HashSet::new();
+                for case in cases {
+                    switch_names.extend(direct_block_bindings(&case.consequent));
+                }
+                let previous = self.enter_visible(&switch_names);
                 let body_ok = cases.iter().all(|case| {
                     // An Annex B block function declaration DIRECTLY in a
                     // case consequent needs the block-scope copy machinery
@@ -13870,6 +13987,7 @@ impl FastScopeScan {
                         .any(|stmt| matches!(stmt.kind, StmtKind::FunctionDecl(_)))
                         && self.stmts(&case.consequent, depth + 1)
                 });
+                self.leave_visible(previous);
                 self.close_scope();
                 tests_ok && body_ok
             }
@@ -14117,17 +14235,17 @@ impl FastScopeScan {
                         && closure_allows(
                             &function.params,
                             &function.body.stmts,
-                            &self.bindings,
+                            &self.visible,
                             &mut self.captured,
                         )
                 }
                 ObjectProperty::Get { key, body, .. } => {
                     self.property_name(key, depth)
-                        && closure_allows(&[], &body.stmts, &self.bindings, &mut self.captured)
+                        && closure_allows(&[], &body.stmts, &self.visible, &mut self.captured)
                 }
                 ObjectProperty::Set { key, body, .. } => {
                     self.property_name(key, depth)
-                        && closure_allows(&[], &body.stmts, &self.bindings, &mut self.captured)
+                        && closure_allows(&[], &body.stmts, &self.visible, &mut self.captured)
                 }
                 ObjectProperty::Init { key, value, .. } => {
                     self.property_name(key, depth) && self.expr(value, depth)
@@ -14342,12 +14460,12 @@ impl FastScopeScan {
                 closure_allows(
                     &function.params,
                     &function.body.stmts,
-                    &self.bindings,
+                    &self.visible,
                     &mut self.captured,
                 )
             }
             ExprKind::Arrow { params, body, .. } => {
-                closure_arrow_allows(params, body, &self.bindings, &mut self.captured, false)
+                closure_arrow_allows(params, body, &self.visible, &mut self.captured, false)
             }
         }
     }
