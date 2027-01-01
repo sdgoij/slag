@@ -2577,6 +2577,19 @@ impl Compiler {
             let index = Self::fixup_index(fixup);
             *index -= absorbed_at(*index);
         }
+        // A certified loop's protocol step carries its "continue at the head
+        // bind" target inline (`back`), not through a fixup or label. A nested
+        // loop whose body absorbed steps before its head bind would otherwise
+        // jump past the bind to a later step, leaving the loop-head binding
+        // uninitialized (a ReferenceError on the first read).
+        for step in &mut self.steps {
+            match step {
+                Step::ForInNext { back, .. }
+                | Step::ForOfNext { back, .. }
+                | Step::ForOfNextBindLocal { back, .. } => *back -= absorbed_at(*back),
+                _ => {}
+            }
+        }
         // The try-handler table records absolute step indices too: a handler
         // registered inside the collapsed loop body (a `try` in the body) or
         // covering the loop (an enclosing `try`) must follow the shift, or a

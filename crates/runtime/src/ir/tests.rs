@@ -3185,3 +3185,30 @@ fn add_chain_hoists_an_identifier_after_literal_operands() {
         body.steps
     );
 }
+
+/// Regression: a nested for-in whose head is read inside the inner loop body
+/// must see its own binding, not an uninitialized slot left by the outer loop.
+#[test]
+fn nested_for_in_heads_read_their_own_bindings() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                 function find(obj) {
+                     for (const outer in obj) {
+                         const child = obj[outer];
+                         for (const inner in child) {
+                             if (inner === 'a') {
+                                 return 1;
+                             }
+                         }
+                     }
+                     return null;
+                 }
+                 return find({ '/': { a: 1 } });
+             })()",
+        )
+        .expect("the nested for-in script");
+    assert_eq!(result.as_number(), Some(1.0));
+}
