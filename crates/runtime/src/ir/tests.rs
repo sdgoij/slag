@@ -3501,3 +3501,39 @@ fn a_block_without_a_tdz_read_emits_no_reset() {
         .expect("the call");
     assert_eq!(result.as_number(), Some(20.0));
 }
+
+/// A `while` (and `do`/`while`) body is a loop body like a `for`'s: a lexical
+/// it declares is fresh per iteration, so a closure capturing one must stay on
+/// the environment path instead of sharing the certified body's single slot
+/// (every captured closure saw the last iteration's value).
+#[test]
+fn closures_capture_while_body_lexicals_per_iteration() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let result = agent
+        .run_script(
+            "(function () {
+                 let k = 0;
+                 const fns = [];
+                 while (k < 3) {
+                     let x = k;
+                     fns.push(function () { return x; });
+                     k++;
+                 }
+                 let out = fns.map(function (g) { return g(); }).join(',');
+                 let j = 0;
+                 const more = [];
+                 do {
+                     let y = j * 10;
+                     more.push(function () { return y; });
+                     j++;
+                 } while (j < 3);
+                 return out + '|' + more.map(function (g) { return g(); }).join(',');
+             })()",
+        )
+        .expect("the while-capture script");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("0,1,2|0,10,20".to_string())
+    );
+}

@@ -13840,9 +13840,20 @@ impl FastScopeScan {
                     && self.stmt(consequent, depth + 1)
                     && alternate.as_deref().is_none_or(|a| self.stmt(a, depth + 1))
             }
-            StmtKind::While { test, body } => self.expr(test, depth) && self.stmt(body, depth + 1),
+            StmtKind::While { test, body } => {
+                // The body is a loop body like a `for`'s: a lexical it
+                // declares is fresh per iteration, so a closure capturing one
+                // must stay on the env path (`loop_body_lexicals`).
+                self.open_loop_body_depths.push(depth + 1);
+                let body_ok = self.expr(test, depth) && self.stmt(body, depth + 1);
+                self.open_loop_body_depths.pop();
+                body_ok
+            }
             StmtKind::DoWhile { body, test } => {
-                self.stmt(body, depth + 1) && self.expr(test, depth)
+                self.open_loop_body_depths.push(depth + 1);
+                let body_ok = self.stmt(body, depth + 1);
+                self.open_loop_body_depths.pop();
+                body_ok && self.expr(test, depth)
             }
             StmtKind::For {
                 init,
