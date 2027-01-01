@@ -1345,10 +1345,17 @@ fn optional_pages(
     Ok(Some(required_pages(agent, address, value, what)?))
 }
 
+/// The wasm 32-bit page bound the JS-API enforces on a declared `maximum`
+/// (JS-API 4.4.1): 2^16 pages = 4 GiB.
+const MAX_MEM32_JS_PAGES: u64 = 1 << 16;
+
 /// The descriptor of a `Memory` (JS-API 4.4.1): its address flavor plus the
 /// required `initial` and optional `maximum` page counts (read in spec order:
-/// `address`, then `initial`, then `maximum`). A page count whose bytes would
-/// exceed the host's ArrayBuffer limit is rejected up front.
+/// `address`, then `initial`, then `maximum`, then `shared`). A declared
+/// `maximum` is a type bound, not an allocation: it is judged against the wasm
+/// JS-API bound (2^16 pages for a 32-bit address), while only allocations —
+/// `initial`, and a shared memory's up-front maximum — are judged against the
+/// host's ArrayBuffer limit.
 fn memory_limits(
     agent: &mut Agent,
     descriptor: &Value,
@@ -1396,17 +1403,17 @@ fn memory_limits(
             "memory exceeds the host's ArrayBuffer limit".into(),
         ));
     }
-    // A shared memory allocates its maximum up front, and an unshared grow is
-    // capped at the same ceiling; reject an impossible descriptor instead of
-    // letting the allocation fail at construction.
-    if maximum.is_some_and(|maximum| {
-        maximum
-            .checked_mul(wasm::exec::PAGE_SIZE)
-            .is_none_or(|bytes| bytes > host_bytes)
-    }) {
+    // A declared maximum is a bound on the memory type, not an allocation.
+    // Emitted wasm routinely declares the 2 GiB 32-bit ceiling (emscripten
+    // always does) that it never grows to, so the wasm JS-API bound — 2^16
+    // pages for a 32-bit address — is what applies here; a grow past the host
+    // ArrayBuffer limit fails when it is attempted.
+    if let Address::I32 = address
+        && maximum.is_some_and(|maximum| maximum > MAX_MEM32_JS_PAGES)
+    {
         return Err(JsError::new(
             ErrorKind::RangeError,
-            "memory maximum exceeds the host's ArrayBuffer limit".into(),
+            format!("'maximum' is above the upper bound {MAX_MEM32_JS_PAGES}"),
         ));
     }
     let shared_value = crate::context::get_property(
@@ -1416,6 +1423,21 @@ fn memory_limits(
         *descriptor,
     )?;
     let shared = to_boolean(&shared_value);
+    // A shared memory allocates its declared maximum up front (the block is
+    // resized in place so earlier buffers keep aliasing it), so that one still
+    // has to fit the host's ArrayBuffer limit.
+    if shared
+        && maximum.is_some_and(|maximum| {
+            maximum
+                .checked_mul(wasm::exec::PAGE_SIZE)
+                .is_none_or(|bytes| bytes > host_bytes)
+        })
+    {
+        return Err(JsError::new(
+            ErrorKind::RangeError,
+            "shared memory maximum exceeds the host's ArrayBuffer limit".into(),
+        ));
+    }
     // A shared memory (a SharedArrayBuffer-backed linear memory) must declare
     // a maximum page count: the wasm shared-memory type requires one, and the
     // JS-API enforces it at the descriptor.
@@ -3901,6 +3923,29 @@ mod tests {
         let mut agent = crate::agent::Agent::new();
         let error = super::run_failure(&mut agent, wasm::ExecFail::Terminated).expect("a JS error");
         assert_eq!(error.to_string(), "Error: execution terminated");
+    }
+
+    #[test]
+    fn memory_descriptor_maximum_is_the_wasm_bound() {
+        let mut context = Context::new().unwrap();
+        // Emscripten declares the whole 2 GiB 32-bit ceiling as `maximum`
+        // without ever growing there; the descriptor only has to fit the wasm
+        // JS-API bound (2^16 pages), not the host's ArrayBuffer limit.
+        eval_true(
+            &mut context,
+            concat!(
+                "(function(){",
+                " const m = new WebAssembly.Memory({ initial: 1, maximum: 32768 });",
+                " if (m.buffer.byteLength !== 65536) return false;",
+                " const whole = new WebAssembly.Memory({ initial: 1, maximum: 65536 });",
+                " if (whole.grow(1) !== 1) return false;",
+                " try { new WebAssembly.Memory({ initial: 1, maximum: 65537 }); return false; }",
+                " catch (e) { if (!(e instanceof RangeError)) return false; }",
+                " try { new WebAssembly.Memory({ initial: 1, maximum: 32768, shared: true }); return false; }",
+                " catch (e) { if (!(e instanceof RangeError)) return false; }",
+                " return true; })()"
+            ),
+        );
     }
 
     #[test]
