@@ -1066,6 +1066,15 @@ impl<'a> Machine<'a> {
         match instr {
             Instr::Unreachable => self.unreachable(),
             Instr::Nop => {}
+            // Legacy exception handling is rewritten into `try_table` form by
+            // the decoder, so a marker can only reach validation from a
+            // constant expression, where every structured construct is
+            // invalid.
+            Instr::LegacyTry(_)
+            | Instr::LegacyCatch(_)
+            | Instr::LegacyCatchAll
+            | Instr::LegacyDelegate(_)
+            | Instr::LegacyRethrow(_) => return Err(Error::Invalid("type mismatch")),
             Instr::Block(bt) => {
                 let (params, results) = resolve_block_type(bt, spaces)?;
                 self.pop_vals(&params)?;

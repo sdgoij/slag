@@ -494,6 +494,16 @@ pub enum Instr {
         from: crate::types::RefType,
         to: crate::types::RefType,
     },
+    /// Legacy exception handling (the MVP proposal, dropped from the current
+    /// one): `try`/`catch`/`catch_all`/`delegate`/`rethrow`. The decoder emits
+    /// these markers and rewrites the function body into `try_table` form
+    /// (`legacy_eh::translate`) before validation, so no module the engine
+    /// validates, interprets or compiles carries them.
+    LegacyTry(BlockType),
+    LegacyCatch(u32),
+    LegacyCatchAll,
+    LegacyDelegate(u32),
+    LegacyRethrow(u32),
     AnyConvertExtern,
     ExternConvertAny,
     RefI31,

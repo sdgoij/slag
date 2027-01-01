@@ -305,7 +305,7 @@ fn decode_section(id: SectionId, payload: &[u8], module: &mut Module) -> Result<
                 ));
             }
             let mut total_locals = 0usize;
-            for _ in 0..count {
+            for body_index in 0..count {
                 let size = read_u32(payload, &mut pos)? as usize;
                 let start = pos;
                 let Some(end) = start.checked_add(size) else {
@@ -314,7 +314,15 @@ fn decode_section(id: SectionId, payload: &[u8], module: &mut Module) -> Result<
                 if end > payload.len() {
                     return Err(Error::Malformed("unexpected end of section or function"));
                 }
-                let body = decode_body(&payload[start..end])?;
+                let type_index =
+                    module
+                        .functions
+                        .get(body_index as usize)
+                        .copied()
+                        .ok_or(Error::Malformed(
+                            "function and code section have inconsistent lengths",
+                        ))?;
+                let body = decode_body(&payload[start..end], type_index, module)?;
                 total_locals = total_locals.saturating_add(body.locals.len());
                 if total_locals > MAX_TOTAL_LOCALS {
                     return Err(Error::Malformed("too many locals"));
@@ -847,7 +855,7 @@ fn decode_data(bytes: &[u8], pos: &mut usize) -> Result<DataSegment, Error> {
     }
 }
 
-fn decode_body(body: &[u8]) -> Result<FuncBody, Error> {
+fn decode_body(body: &[u8], type_index: u32, module: &mut Module) -> Result<FuncBody, Error> {
     let mut pos = 0;
     let mut locals = Vec::new();
     let group_count = read_u32(body, &mut pos)?;
@@ -863,7 +871,16 @@ fn decode_body(body: &[u8]) -> Result<FuncBody, Error> {
         }
         locals.resize(remaining, ty);
     }
-    let instructions = decode_expr(body, &mut pos)?;
+    let mut instructions = decode_expr(body, &mut pos)?;
+    // Legacy exception-handling instructions are rewritten into `try_table`
+    // form here, where the function's type and local space are known.
+    if crate::legacy_eh::has_legacy(&instructions) {
+        let func_type = module.func_at_cloned(type_index).unwrap_or(FuncType {
+            params: Vec::new(),
+            results: Vec::new(),
+        });
+        instructions = crate::legacy_eh::translate(instructions, &func_type, &mut locals, module)?;
+    }
     // The declared size must exactly cover the locals and the expression;
     // trailing bytes mean the size prefix disagrees with the content (the
     // `binary.wast` size-mismatch family).
@@ -902,6 +919,22 @@ fn decode_expr(bytes: &[u8], pos: &mut usize) -> Result<Vec<Instr>, Error> {
                     0x03 => Instr::Loop(block_type),
                     _ => Instr::If(block_type),
                 });
+            }
+            0x06 => {
+                // Legacy `try`: a structured construct closed by `end` like a
+                // block, or terminated by a `delegate` clause.
+                depth += 1;
+                let block_type = decode_block_type(bytes, pos)?;
+                instructions.push(Instr::LegacyTry(block_type));
+            }
+            0x18 => {
+                // Legacy `delegate` ends its try construct in place of `end`.
+                if depth == 0 {
+                    return Err(Error::Malformed("unexpected delegate"));
+                }
+                depth -= 1;
+                let label = read_u32(bytes, pos)?;
+                instructions.push(Instr::LegacyDelegate(label));
             }
             0x1f => {
                 // `try_table` opens a structured construct like a block; its
@@ -959,8 +992,11 @@ fn decode_instr(opcode: u8, bytes: &[u8], pos: &mut usize) -> Result<Instr, Erro
     match opcode {
         0x00 => Ok(Instr::Unreachable),
         0x01 => Ok(Instr::Nop),
+        0x07 => Ok(Instr::LegacyCatch(read_u32(bytes, pos)?)),
         0x08 => Ok(Instr::Throw(read_u32(bytes, pos)?)),
+        0x09 => Ok(Instr::LegacyRethrow(read_u32(bytes, pos)?)),
         0x0a => Ok(Instr::ThrowRef),
+        0x19 => Ok(Instr::LegacyCatchAll),
         0x0c => Ok(Instr::Br(read_u32(bytes, pos)?)),
         0x0d => Ok(Instr::BrIf(read_u32(bytes, pos)?)),
         0x0e => {
@@ -1079,20 +1115,12 @@ fn decode_instr(opcode: u8, bytes: &[u8], pos: &mut usize) -> Result<Instr, Erro
         opcode @ 0x45..=0xc4 => numeric_op(opcode)
             .map(Instr::Num)
             .ok_or(Error::Malformed("illegal opcode")),
-        // Reserved gaps between the defined opcode blocks — incl. the legacy
-        // exception-handling `try`/`catch`/`rethrow` (0x06/0x07/0x09) and the
+        // Reserved gaps between the defined opcode blocks — incl. the
         // 0xfe prefix, which the pinned spec's interpreter rejects as illegal
         // — are malformed rather than an unimplemented feature.
-        0x06
-        | 0x07
-        | 0x09
-        | 0x16..=0x19
-        | 0x1d..=0x1e
-        | 0x27
-        | 0xc5..=0xcf
-        | 0xd7..=0xfa
-        | 0xfe
-        | 0xff => Err(Error::Malformed("illegal opcode")),
+        0x16 | 0x17 | 0x1d..=0x1e | 0x27 | 0xc5..=0xcf | 0xd7..=0xfa | 0xfe | 0xff => {
+            Err(Error::Malformed("illegal opcode"))
+        }
         // Structural bytes (block/loop/if/else/end/try_table) never reach
         // decode_instr — they are consumed by decode_expr — so this arm is
         // unreachable from the corpus but keeps the match exhaustive.
@@ -2058,7 +2086,8 @@ mod tests {
         }
         emit(&mut body, &[0x0b]); // function end
 
-        let decoded = decode_body(&body).unwrap();
+        let mut module = Module::default();
+        let decoded = decode_body(&body, 0, &mut module).unwrap();
         assert!(!decoded.body.is_empty());
     }
 
@@ -2256,6 +2285,59 @@ mod tests {
         assert_eq!(
             decode(&module).unwrap_err(),
             Error::Malformed("integer too large")
+        );
+    }
+
+    /// Legacy `try`/`catch_all`/`rethrow`/`delegate` decode into marker
+    /// instructions that the decoder rewrites into `try_table` form: the body
+    /// carries no marker afterwards, the hidden exnref local is appended, and
+    /// the result validates.
+    #[test]
+    fn legacy_exception_opcodes_translate_into_try_table() {
+        let module = module_with_body(&[
+            0x06, 0x7f, // try (result i32)
+            0x41, 0x01, // i32.const 1
+            0x19, // catch_all
+            0x41, 0x02, // i32.const 2
+            0x0b, // end (try)
+            0x1a, // drop
+            0x0b, // end (function)
+        ]);
+        let decoded = decode(&module).expect("decode");
+        let body = &decoded.bodies[0];
+        assert_eq!(body.locals, vec![ValType::Ref(RefType::EXN)]);
+        assert!(
+            body.body
+                .iter()
+                .any(|instr| matches!(instr, Instr::TryTable { .. }))
+        );
+        assert!(!body.body.iter().any(|instr| matches!(
+            instr,
+            Instr::LegacyTry(_)
+                | Instr::LegacyCatch(_)
+                | Instr::LegacyCatchAll
+                | Instr::LegacyDelegate(_)
+                | Instr::LegacyRethrow(_)
+        )));
+        crate::valid::validate(&decoded).expect("the translated body validates");
+    }
+
+    #[test]
+    fn misplaced_legacy_exception_instructions_are_malformed() {
+        // rethrow outside a catch clause.
+        assert_eq!(
+            decode(&module_with_body(&[0x09, 0x00, 0x0b])).unwrap_err(),
+            Error::Malformed("rethrow outside a catch clause")
+        );
+        // delegate with no open try construct.
+        assert_eq!(
+            decode(&module_with_body(&[0x18, 0x00, 0x0b])).unwrap_err(),
+            Error::Malformed("unexpected delegate")
+        );
+        // catch_all with no open try construct.
+        assert_eq!(
+            decode(&module_with_body(&[0x19, 0x0b])).unwrap_err(),
+            Error::Malformed("unexpected block terminator")
         );
     }
 }

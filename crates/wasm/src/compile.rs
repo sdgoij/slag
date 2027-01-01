@@ -1284,6 +1284,13 @@ fn instr_lowerable(module: &Module, instr: &Instr) -> bool {
                 && table_carried_ref(module, *src)
         }
         Instr::ElemDrop(_) => true,
+        // Legacy exception handling is rewritten into `try_table` form by the
+        // decoder, so a marker here means the translator did not run.
+        Instr::LegacyTry(_)
+        | Instr::LegacyCatch(_)
+        | Instr::LegacyCatchAll
+        | Instr::LegacyDelegate(_)
+        | Instr::LegacyRethrow(_) => false,
         Instr::Throw(index) => throwable_tag(module, *index),
         Instr::RefNull(heap) => heap_is_carried(module, heap),
         Instr::RefFunc(_)
@@ -5625,6 +5632,13 @@ impl<'a> Lowerer<'a> {
             Instr::TableSet(table) => self.do_table_set(*table)?,
             Instr::Throw(index) => self.do_throw(*index)?,
             Instr::ThrowRef => self.do_throw_ref()?,
+            Instr::LegacyTry(_)
+            | Instr::LegacyCatch(_)
+            | Instr::LegacyCatchAll
+            | Instr::LegacyDelegate(_)
+            | Instr::LegacyRethrow(_) => {
+                return Err("legacy exception instruction was not translated".to_string());
+            }
             Instr::TableSize(table) => self.do_table_size(*table)?,
             Instr::TableGrow(table) => self.do_table_grow(*table)?,
             Instr::TableFill(table) => self.do_table_fill(*table)?,

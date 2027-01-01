@@ -5366,6 +5366,13 @@ impl<'a> Engine<'a> {
         match instr {
             Instr::Unreachable => Err(ExecFail::Trap(Trap::Unreachable)),
             Instr::Nop => Ok(Ctl::Next),
+            // Legacy exception handling is rewritten into `try_table` form by
+            // the decoder; a marker in a body here would be a translator gap.
+            Instr::LegacyTry(_)
+            | Instr::LegacyCatch(_)
+            | Instr::LegacyCatchAll
+            | Instr::LegacyDelegate(_)
+            | Instr::LegacyRethrow(_) => Err(ExecFail::Unsupported("legacy exception instruction")),
             Instr::Block(_) | Instr::Loop(_) | Instr::If(_) | Instr::TryTable { .. } => {
                 self.enter_structured(pc, instr)?;
                 Ok(Ctl::Settled)
@@ -8597,6 +8604,246 @@ mod tests {
             }
             RunProgress::Host(_) => panic!("a driver must not park the run"),
         }
+    }
+
+    /// Run an export of a legacy exception-handling module and return its
+    /// result (or `Err("exception")` when a wasm exception escapes). The body
+    /// is decoded and validated through the normal pipeline — the legacy
+    /// instructions are rewritten into `try_table` form at decode — and run
+    /// on both engines when the compiler is built in, which must agree.
+    fn legacy_outcome(wat: &str, export: &str) -> Result<Vec<Value>, String> {
+        let bytes = wat::parse_str(wat).expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        crate::valid::validate(&module).expect("validate");
+        let invoke = |compiled: bool| -> Result<Vec<Value>, String> {
+            let mut store = Store::new();
+            #[cfg(feature = "compile")]
+            store.set_compile(compiled);
+            #[cfg(not(feature = "compile"))]
+            let _ = compiled;
+            let mut resolve = |_module: &str, _name: &str| None;
+            let (instance, _) = store
+                .instantiate_deferred(&module, &mut resolve)
+                .expect("instantiate");
+            let function = store.exported_func(instance, export).expect("export");
+            match store.invoke(instance, function, &[]) {
+                Ok(values) => Ok(values),
+                Err(ExecFail::Exception(_)) => Err("exception".to_string()),
+                Err(other) => Err(format!("{other:?}")),
+            }
+        };
+        let interpreted = invoke(false)?;
+        #[cfg(feature = "compile")]
+        {
+            let compiled = invoke(true)?;
+            assert_eq!(compiled, interpreted, "compiled and interpreted disagree");
+        }
+        Ok(interpreted)
+    }
+
+    const LEGACY_TAG: &str = "(tag $e (param i32))";
+
+    #[test]
+    fn legacy_try_catch_all_runs_the_handler() {
+        let module = format!(
+            r#"
+            (module
+              {LEGACY_TAG}
+              (func (export "caught") (result i32)
+                try (result i32)
+                  i32.const 7
+                  throw $e
+                catch_all
+                  i32.const 42
+                end)
+              (func (export "fell_through") (result i32)
+                try (result i32)
+                  i32.const 3
+                catch_all
+                  i32.const 4
+                end))
+            "#
+        );
+        assert_eq!(legacy_outcome(&module, "caught"), Ok(vec![Value::I32(42)]));
+        assert_eq!(
+            legacy_outcome(&module, "fell_through"),
+            Ok(vec![Value::I32(3)])
+        );
+    }
+
+    #[test]
+    fn legacy_try_catch_delivers_the_tag_payload() {
+        let module = format!(
+            r#"
+            (module
+              {LEGACY_TAG}
+              (func (export "payload") (result i32)
+                try (result i32)
+                  i32.const 5
+                  throw $e
+                catch $e
+                end))
+            "#
+        );
+        assert_eq!(legacy_outcome(&module, "payload"), Ok(vec![Value::I32(5)]));
+    }
+
+    #[test]
+    fn legacy_rethrow_reaches_the_enclosing_catch() {
+        // `rethrow 0` re-raises the exception of the catch clause it sits in;
+        // `rethrow 1` re-raises the one caught by the next enclosing try (the
+        // handler's own nested try is the label at depth 0 there).
+        let module = format!(
+            r#"
+            (module
+              {LEGACY_TAG}
+              (func (export "one") (result i32)
+                try (result i32)
+                  try (result i32)
+                    i32.const 9
+                    throw $e
+                  catch_all
+                    rethrow 0
+                  end
+                catch $e
+                end)
+              (func (export "outer") (result i32)
+                try (result i32)
+                  try (result i32)
+                    i32.const 8
+                    throw $e
+                  catch_all
+                    try
+                      i32.const 0
+                      throw $e
+                    catch_all
+                      rethrow 1
+                    end
+                    unreachable
+                  end
+                catch $e
+                end))
+            "#
+        );
+        assert_eq!(legacy_outcome(&module, "one"), Ok(vec![Value::I32(9)]));
+        assert_eq!(legacy_outcome(&module, "outer"), Ok(vec![Value::I32(8)]));
+    }
+
+    #[test]
+    fn legacy_br_to_the_try_label_skips_the_handler() {
+        let module = format!(
+            r#"
+            (module
+              {LEGACY_TAG}
+              (func (export "br") (result i32)
+                try (result i32)
+                  i32.const 8
+                  br 0
+                catch_all
+                  i32.const 0
+                end))
+            "#
+        );
+        assert_eq!(legacy_outcome(&module, "br"), Ok(vec![Value::I32(8)]));
+    }
+
+    #[test]
+    fn legacy_delegate_to_an_enclosing_try_uses_its_catch() {
+        let module = format!(
+            r#"
+            (module
+              {LEGACY_TAG}
+              (func (export "del") (result i32)
+                try (result i32)
+                  try
+                    i32.const 4
+                    throw $e
+                  delegate 0
+                  i32.const 0
+                catch $e
+                end))
+            "#
+        );
+        assert_eq!(legacy_outcome(&module, "del"), Ok(vec![Value::I32(4)]));
+    }
+
+    #[test]
+    fn legacy_delegate_skips_catches_it_names_past() {
+        // `delegate 2` names the block outside the try: the enclosing catch is
+        // inside that block, so the exception bypasses it and escapes the
+        // function; `delegate 1` names the function label itself.
+        let module = format!(
+            r#"
+            (module
+              {LEGACY_TAG}
+              (func (export "block") (result i32)
+                block
+                  try
+                    block
+                      try
+                        i32.const 4
+                        throw $e
+                      delegate 2
+                    end
+                    i32.const 99
+                    drop
+                  catch $e
+                    drop
+                    i32.const 4
+                    return
+                  end
+                end
+                i32.const 5)
+              (func (export "function") (result i32)
+                try (result i32)
+                  try
+                    i32.const 4
+                    throw $e
+                  delegate 1
+                  i32.const 0
+                catch $e
+                end))
+            "#
+        );
+        assert_eq!(
+            legacy_outcome(&module, "block"),
+            Err("exception".to_string())
+        );
+        assert_eq!(
+            legacy_outcome(&module, "function"),
+            Err("exception".to_string())
+        );
+    }
+
+    /// A legacy module with no handlers at all still translates: a clause-less
+    /// `try` is a block with a label, and a delegated try whose target is the
+    /// function label still returns normally when nothing throws.
+    #[test]
+    fn legacy_try_without_clauses_is_a_block() {
+        let module = format!(
+            r#"
+            (module
+              {LEGACY_TAG}
+              (func (export "plain") (result i32)
+                try (result i32)
+                  i32.const 21
+                end)
+              (func (export "delegated") (result i32)
+                try (result i32)
+                  try
+                    nop
+                  delegate 1
+                  i32.const 6
+                catch_all
+                  i32.const 0
+                end))
+            "#
+        );
+        assert_eq!(legacy_outcome(&module, "plain"), Ok(vec![Value::I32(21)]));
+        assert_eq!(
+            legacy_outcome(&module, "delegated"),
+            Ok(vec![Value::I32(6)])
+        );
     }
 
     /// A compiled `try_table catch_all_ref` delivers the exception reference

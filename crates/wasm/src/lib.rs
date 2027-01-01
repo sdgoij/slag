@@ -18,6 +18,7 @@ compile_error!(
 pub mod compile;
 pub mod exec;
 pub mod instr;
+pub mod legacy_eh;
 pub mod module;
 pub mod simd;
 pub mod types;

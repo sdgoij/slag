@@ -277,6 +277,16 @@ review, per repo rules hygiene.
 - DoD: `exceptions/` (4) and the `Tag`/`Exception` half of the JS API
   (can land with Cut 10's API work or standalone via the runner).
 
+Status: `tag`/`throw`/`try_table`/`throw_ref` and the exception-reference
+forms are implemented in the interpreter and the Cranelift path. The legacy
+MVP instructions (`try`/`catch`/`catch_all`/`delegate`/`rethrow`, opcodes
+0x06/0x07/0x19/0x18/0x09 — dropped from the current proposal, but
+emscripten still emits them, e.g. `vscode-textmate/wasm`) are decoded into
+markers and rewritten into `try_table` form at decode
+(`crates/wasm/src/legacy_eh.rs`), so validation, execution and compilation
+keep one exception implementation. `waspec/test/core/exceptions` passes
+105/105.
+
 ### Cut 7 — SIMD and relaxed SIMD
 
 - v128 value type; the full vector instruction set (constants, loads/
