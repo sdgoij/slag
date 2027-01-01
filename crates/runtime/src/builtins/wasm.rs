@@ -2838,6 +2838,10 @@ fn table_set_element(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<
         .table_set(cell, index, reference)
         .ok_or_else(|| JsError::new(ErrorKind::TypeError, "table cell vanished".into()))?;
     slot.map_err(|_| JsError::new(ErrorKind::RangeError, "table index is out of bounds".into()))?;
+    // A reference that can reach an external host takes the cell out of the
+    // compiled `call_indirect` path (the compiled path cannot suspend at a
+    // host call).
+    store.note_table_reference(cell, reference);
     Ok(Value::Undefined)
 }
 
@@ -2877,11 +2881,14 @@ fn table_grow_element(agent: &mut Agent, this: &Value, args: &[Value]) -> Result
     } else {
         js_to_funcref(agent, &fill_value)?
     };
-    let old = agent
-        .wasm_store
-        .borrow_mut()
-        .grow_table(cell, delta, fill)
-        .ok_or_else(|| JsError::new(ErrorKind::RangeError, "Unable to grow table".into()))?;
+    let old = {
+        let mut store = agent.wasm_store.borrow_mut();
+        let old = store
+            .grow_table(cell, delta, fill)
+            .ok_or_else(|| JsError::new(ErrorKind::RangeError, "Unable to grow table".into()))?;
+        store.note_table_reference(cell, fill);
+        old
+    };
     if table64 {
         Ok(Value::BigInt(Handle::new(crux::BigInt::from(old))))
     } else {

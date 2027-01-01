@@ -335,6 +335,20 @@ impl Memory {
 pub struct TableInst {
     elements: Vec<RefValue>,
     max: Option<u64>,
+    /// Some instantiated module's **code** can write this cell (`table.set`,
+    /// `table.fill`, `table.grow`, `table.init`, `table.copy`), so the element
+    /// segments that started it do not fix its contents.
+    #[cfg(feature = "compile")]
+    wasm_writable: bool,
+    /// A reference that can drive an external host function may enter this
+    /// cell without the element segments that started it accounting for it: a
+    /// JS-API write stored one, or a module whose code writes tables was
+    /// instantiated beside an external host. Once set it never clears — a
+    /// compiled `call_indirect` through this cell could reach a host call the
+    /// compiled path cannot suspend at, so bodies that call through it run
+    /// interpreted.
+    #[cfg(feature = "compile")]
+    host_tainted: bool,
 }
 
 impl TableInst {
@@ -345,6 +359,10 @@ impl TableInst {
         Ok(TableInst {
             elements: vec![init; min as usize],
             max,
+            #[cfg(feature = "compile")]
+            wasm_writable: false,
+            #[cfg(feature = "compile")]
+            host_tainted: false,
         })
     }
 
@@ -2924,6 +2942,41 @@ struct HostWalk<'a> {
     funcs: &'a [FuncTarget],
     imported: usize,
     has_external_host: bool,
+    /// The instance being analyzed (not yet pushed for a fresh
+    /// instantiation; its `funcs`/`tables` are the slices above).
+    self_id: usize,
+    /// The instance's table index space: table index -> store cell id.
+    tables: &'a [usize],
+    /// The references this module's active element segments will put into
+    /// each table index (evaluated but not yet applied — the analysis counts
+    /// segment entries that have not landed yet).
+    segment_targets: &'a std::collections::BTreeMap<u32, Vec<RefValue>>,
+}
+
+/// The table indices a module's **code** can write (`table.set`, `table.fill`,
+/// `table.grow`, `table.copy` destination, `table.init`). Element segments are
+/// applied once at instantiation and judged by the references they carry
+/// instead.
+#[cfg(feature = "compile")]
+fn module_table_writes(module: &Module) -> std::collections::BTreeSet<u32> {
+    let mut writes = std::collections::BTreeSet::new();
+    for body in &module.bodies {
+        for instr in &body.body {
+            match instr {
+                Instr::TableSet(table)
+                | Instr::TableFill(table)
+                | Instr::TableGrow(table)
+                | Instr::TableInit { table, .. } => {
+                    writes.insert(*table);
+                }
+                Instr::TableCopy { dst, .. } => {
+                    writes.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    writes
 }
 
 impl Store {
@@ -3105,11 +3158,145 @@ impl Store {
     /// JS closure import this way, keyed by an embedder `token`. Returns its
     /// id.
     pub fn external_host(&mut self, ty: FuncType, token: u64) -> usize {
+        let first = !self.has_external_host();
         self.host_funcs.push(HostFunc {
             ty,
             token: Some(token),
         });
+        // With an external host in the store, a table cell a module's code can
+        // write may now receive a host-reaching reference (a funcref argument
+        // the host supplies), so those cells leave the compiled indirect path.
+        #[cfg(feature = "compile")]
+        if first {
+            self.taint_wasm_writable_tables();
+        }
+        #[cfg(not(feature = "compile"))]
+        let _ = first;
         self.host_funcs.len() - 1
+    }
+
+    /// A table slot was written outside wasm (the JS-API `Table.prototype`
+    /// `set`/`grow`): when the stored reference can reach an external host, the
+    /// cell stops taking part in the compiled indirect path and compiled bodies
+    /// that relied on its contents are demoted. No compiled frame is active
+    /// here: JS only runs while the engine is parked or outside a wasm run.
+    pub fn note_table_reference(&mut self, cell: usize, reference: RefValue) {
+        #[cfg(feature = "compile")]
+        {
+            if self.compile_off {
+                return;
+            }
+            match self.tables.get(cell) {
+                Some(table) if !table.host_tainted => {}
+                _ => return,
+            }
+            if !self.reference_target_reaches_host(reference) {
+                return;
+            }
+            if let Some(table) = self.tables.get_mut(cell) {
+                table.host_tainted = true;
+            }
+            self.recompute_host_reachability();
+        }
+        #[cfg(not(feature = "compile"))]
+        let _ = (cell, reference);
+    }
+
+    /// Whether a reference written from outside wasm can drive an external
+    /// host. Unresolvable targets stay conservative.
+    #[cfg(feature = "compile")]
+    fn reference_target_reaches_host(&self, reference: RefValue) -> bool {
+        let RefValue::Func(address) = reference else {
+            return false;
+        };
+        let Some(target) = self
+            .instances
+            .get(address.instance)
+            .and_then(|inst| inst.funcs.get(address.index))
+            .copied()
+        else {
+            return true;
+        };
+        match target {
+            FuncTarget::Host(id) => self.host_has_token(id),
+            FuncTarget::Owned { instance, defined } => self
+                .instances
+                .get(instance)
+                .and_then(|inst| inst.host_reachable.get(defined))
+                .copied()
+                .unwrap_or(true),
+        }
+    }
+
+    /// The store just gained its first external host: every table cell a
+    /// module's code can write is now possibly host-reaching.
+    #[cfg(feature = "compile")]
+    fn taint_wasm_writable_tables(&mut self) {
+        if self.compile_off {
+            return;
+        }
+        let mut changed = false;
+        for table in &mut self.tables {
+            if table.wasm_writable && !table.host_tainted {
+                table.host_tainted = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute_host_reachability();
+        }
+    }
+
+    /// Re-derive every instance's host-reachable bodies against the store's
+    /// current table cells and demote the compiled entries that are no longer
+    /// allowed to run natively. Reachability only grows (a tainted cell can
+    /// only add reachable bodies), so iterating to a fixpoint terminates; each
+    /// round lets an earlier instance's raised answer reach later instances'
+    /// cross-instance references.
+    #[cfg(feature = "compile")]
+    fn recompute_host_reachability(&mut self) {
+        loop {
+            let mut changed = false;
+            for index in 0..self.instances.len() {
+                if self.instances[index].compiled.is_empty() {
+                    // Compiled nothing (compile-off instantiation, or no
+                    // bodies): the interpreter's parked-run path already.
+                    continue;
+                }
+                let fresh = {
+                    let instance = &self.instances[index];
+                    let applied = std::collections::BTreeMap::new();
+                    self.host_reachable_bodies(
+                        &instance.module,
+                        &instance.funcs,
+                        &instance.tables,
+                        index,
+                        &applied,
+                    )
+                };
+                let instance = &mut self.instances[index];
+                for (defined, reachable) in fresh.into_iter().enumerate() {
+                    if !reachable
+                        || instance
+                            .host_reachable
+                            .get(defined)
+                            .copied()
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    instance.host_reachable[defined] = true;
+                    // Safe to drop: no compiled frame is on the stack whenever
+                    // JS runs or a module is instantiated.
+                    instance.compiled[defined] = None;
+                    instance.entries[defined] = 0;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Register a standalone tag cell (a JS-API `WebAssembly.Tag`); returns
@@ -3145,14 +3332,31 @@ impl Store {
     }
 
     /// Which module-defined bodies of the instance being instantiated can
-    /// reach an external host function through their direct callee graph (Cut
-    /// 11 Wave 3's one-host-call-mechanism rule): a native run cannot suspend
-    /// at an external host boundary, so those bodies are not compiled and fall
-    /// back to the interpreter's parked-run protocol. `funcs` is the new
-    /// instance's full function index space (resolved imports, then its own
-    /// defined bodies).
+    /// reach an external host function (Cut 11 Wave 3's
+    /// one-host-call-mechanism rule): a native run cannot suspend at an
+    /// external host boundary, so those bodies are not compiled and fall back
+    /// to the interpreter's parked-run protocol. `funcs` is the new instance's
+    /// full function index space (resolved imports, then its own defined
+    /// bodies), `tables` its table index space (store cell ids) and
+    /// `segment_targets` the references this module's active element segments
+    /// are about to put into each table index.
+    ///
+    /// Direct calls follow the resolved index space. An indirect call is
+    /// judged from the targets its table cell can hold: the cell's current
+    /// elements plus this module's pending segment items, filtered by the type
+    /// the call declares (the runtime check the call performs). A cell whose
+    /// contents the segments do not fix — one a module's code can write, or
+    /// one already tainted — stays conservative. A `call_ref` reads its target
+    /// off the operand stack, so any external host in the store rules it out.
     #[cfg(feature = "compile")]
-    fn host_reachable_bodies(&self, module: &Module, funcs: &[FuncTarget]) -> Vec<bool> {
+    fn host_reachable_bodies(
+        &self,
+        module: &Module,
+        funcs: &[FuncTarget],
+        tables: &[usize],
+        self_id: usize,
+        segment_targets: &std::collections::BTreeMap<u32, Vec<RefValue>>,
+    ) -> Vec<bool> {
         let imported = module
             .imports
             .iter()
@@ -3161,16 +3365,19 @@ impl Store {
         // DFS states over the module's own bodies: 0 unvisited, 1 on the
         // current path, 2 resolved (`result[defined]` holds the answer). Only
         // this module's bodies can cycle: every cross-instance edge points at
-        // an earlier instance, whose answers are already final.
+        // another instance's body, whose `host_reachable` answer is read
+        // (monotone in `Store::recompute_host_reachability`, which re-runs
+        // until nothing changes).
         let mut result = vec![false; module.bodies.len()];
         let mut state = vec![0u8; module.bodies.len()];
-        // An indirect or ref call can reach any table entry, so the direct-graph
-        // walk cannot clear a body while the store holds an external host.
         let walk = HostWalk {
             module,
             funcs,
             imported,
-            has_external_host: self.host_funcs.iter().any(|host| host.token.is_some()),
+            has_external_host: self.has_external_host(),
+            self_id,
+            tables,
+            segment_targets,
         };
         for defined in 0..module.bodies.len() {
             self.host_reachable_of(&walk, defined, &mut state, &mut result);
@@ -3178,11 +3385,183 @@ impl Store {
         result
     }
 
+    /// Whether the store holds an external host function (a JS-API import):
+    /// the only call the compiled path cannot make.
+    pub fn has_external_host(&self) -> bool {
+        self.host_funcs.iter().any(|host| host.token.is_some())
+    }
+
+    /// Whether host function `id` is external (its results come from the
+    /// embedder, so reaching it parks a resumable run).
+    #[cfg(feature = "compile")]
+    fn host_has_token(&self, id: usize) -> bool {
+        self.host_funcs
+            .get(id)
+            .is_some_and(|host| host.token.is_some())
+    }
+
+    /// Whether `reference` can be the callee of a `call_indirect` with
+    /// `type_index` in `walk.module`: the runtime type check the call would
+    /// perform. Null and non-function references can never match.
+    #[cfg(feature = "compile")]
+    fn reference_can_be_called_as(
+        &self,
+        walk: &HostWalk<'_>,
+        reference: RefValue,
+        type_index: u32,
+    ) -> bool {
+        let RefValue::Func(address) = reference else {
+            return false;
+        };
+        let Some(target) = self.function_target(walk, address) else {
+            return false;
+        };
+        match target {
+            FuncTarget::Host(id) => {
+                let declared = walk.module.func_at_cloned(type_index);
+                declared.is_some_and(|ty| self.host_funcs.get(id).is_some_and(|host| host.ty == ty))
+            }
+            FuncTarget::Owned { instance, defined } => {
+                let (owner, owner_type) = if instance == walk.self_id {
+                    match walk.module.functions.get(defined) {
+                        Some(ty) => (walk.module, *ty),
+                        None => return false,
+                    }
+                } else {
+                    match self
+                        .instances
+                        .get(instance)
+                        .and_then(|inst| inst.module.functions.get(defined))
+                    {
+                        Some(ty) => (&self.instances[instance].module, *ty),
+                        None => return false,
+                    }
+                };
+                crate::module::type_indices_equivalent(
+                    &walk.module.types,
+                    &walk.module.rec_groups,
+                    type_index,
+                    &owner.types,
+                    &owner.rec_groups,
+                    owner_type,
+                )
+            }
+        }
+    }
+
+    /// Resolve a function reference address against the instance being
+    /// analyzed (`walk.funcs`, full index space) or an existing instance.
+    #[cfg(feature = "compile")]
+    fn function_target(&self, walk: &HostWalk<'_>, address: FuncAddr) -> Option<FuncTarget> {
+        if address.instance == walk.self_id {
+            walk.funcs.get(address.index).copied()
+        } else {
+            self.instances
+                .get(address.instance)
+                .and_then(|inst| inst.funcs.get(address.index))
+                .copied()
+        }
+    }
+
+    /// Whether calling `reference` can reach an external host function.
+    #[cfg(feature = "compile")]
+    fn reference_reaches_host(
+        &self,
+        walk: &HostWalk<'_>,
+        reference: RefValue,
+        state: &mut [u8],
+        result: &mut [bool],
+    ) -> bool {
+        let RefValue::Func(address) = reference else {
+            return false;
+        };
+        let Some(target) = self.function_target(walk, address) else {
+            // An unresolvable reference: stay conservative.
+            return walk.has_external_host;
+        };
+        self.target_reaches_host(walk, target, Some((state, result)))
+    }
+
+    /// Whether calling `target` can reach an external host function. Own
+    /// bodies of the instance being analyzed recurse through `dfs`; other
+    /// instances answer from their recorded `host_reachable` (monotone: a
+    /// tainted cell can only add reachable bodies).
+    #[cfg(feature = "compile")]
+    fn target_reaches_host(
+        &self,
+        walk: &HostWalk<'_>,
+        target: FuncTarget,
+        dfs: Option<(&mut [u8], &mut [bool])>,
+    ) -> bool {
+        match target {
+            FuncTarget::Host(id) => self.host_has_token(id),
+            FuncTarget::Owned { instance, defined } if instance == walk.self_id => {
+                match dfs {
+                    // Reached from the body walk: recurse into the DFS so
+                    // cycles among this instance's bodies resolve.
+                    Some((state, result)) => self.host_reachable_of(walk, defined, state, result),
+                    // Imported targets never name this instance's own body, so
+                    // this is an unexpected shape: stay conservative.
+                    None => true,
+                }
+            }
+            FuncTarget::Owned { instance, defined } => self
+                .instances
+                .get(instance)
+                .and_then(|inst| inst.host_reachable.get(defined))
+                .copied()
+                .unwrap_or(true),
+        }
+    }
+
+    /// Whether a `call_indirect`/`return_call_indirect` of `walk.module`
+    /// through `table_index` with declared type `type_index` can reach an
+    /// external host function.
+    #[cfg(feature = "compile")]
+    fn indirect_call_reaches_host(
+        &self,
+        walk: &HostWalk<'_>,
+        type_index: u32,
+        table_index: u32,
+        state: &mut [u8],
+        result: &mut [bool],
+    ) -> bool {
+        let cell = match walk.tables.get(table_index as usize).copied() {
+            Some(cell) => cell,
+            None => return walk.has_external_host,
+        };
+        let Some(table) = self.tables.get(cell) else {
+            return walk.has_external_host;
+        };
+        // A cell a module's code can write may receive a host-reaching
+        // reference at any time (through `table.set`, `table.init`, ...), and
+        // a tainted cell already holds one. Only cells whose contents element
+        // segments fix can be judged from the contents below.
+        if table.host_tainted || table.wasm_writable {
+            return walk.has_external_host;
+        }
+        let own_targets: &[RefValue] = walk
+            .segment_targets
+            .get(&table_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for reference in table.elements.iter().chain(own_targets) {
+            let reference = *reference;
+            if !self.reference_can_be_called_as(walk, reference, type_index) {
+                continue;
+            }
+            if self.reference_reaches_host(walk, reference, state, result) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether executing body `defined` (of the instance `host_reachable_bodies`
-    /// is analyzing) can reach an external host, following `Call`/`ReturnCall`
-    /// through the resolved function index space. An indirect or ref call is
-    /// treated as reaching one whenever `has_external_host`, because its target
-    /// is not known here.
+    /// is analyzing) can reach an external host: `Call`/`ReturnCall` through
+    /// the resolved function index space, and `call_indirect` through the
+    /// targets its table cell can hold. A `call_ref` target is read off the
+    /// operand stack, so any external host in the store rules it out.
     #[cfg(feature = "compile")]
     fn host_reachable_of(
         &self,
@@ -3204,10 +3583,27 @@ impl Store {
         for instr in &walk.module.bodies[defined].body {
             let index = match instr {
                 Instr::Call(index) | Instr::ReturnCall(index) => *index as usize,
-                Instr::CallIndirect { .. }
-                | Instr::ReturnCallIndirect { .. }
-                | Instr::CallRef(_)
-                | Instr::ReturnCallRef(_) => {
+                Instr::CallIndirect {
+                    type_index,
+                    table_index,
+                }
+                | Instr::ReturnCallIndirect {
+                    type_index,
+                    table_index,
+                } => {
+                    if self.indirect_call_reaches_host(
+                        walk,
+                        *type_index,
+                        *table_index,
+                        state,
+                        result,
+                    ) {
+                        reachable = true;
+                        break;
+                    }
+                    continue;
+                }
+                Instr::CallRef(_) | Instr::ReturnCallRef(_) => {
                     if walk.has_external_host {
                         reachable = true;
                         break;
@@ -3220,24 +3616,9 @@ impl Store {
                 match walk.funcs.get(index) {
                     // A direct call to a token'd host import (a JS-API
                     // closure) would park the run; the compiled path cannot.
-                    Some(FuncTarget::Host(id))
-                        if self
-                            .host_funcs
-                            .get(*id)
-                            .is_some_and(|host| host.token.is_some()) =>
-                    {
-                        reachable = true;
-                    }
-                    // A direct call into an earlier instance's body: its
-                    // answers are already final.
-                    Some(FuncTarget::Owned { instance, defined })
-                        if self
-                            .instances
-                            .get(*instance)
-                            .and_then(|inst| inst.host_reachable.get(*defined))
-                            .copied()
-                            .unwrap_or(false) =>
-                    {
+                    // A direct call into another instance's body reaches the
+                    // host only when that body can.
+                    Some(&target) if self.target_reaches_host(walk, target, None) => {
                         reachable = true;
                     }
                     Some(_) | None => {}
@@ -3511,15 +3892,51 @@ impl Store {
             globals.push(self.globals.len() - 1);
         }
 
-        // Cut 11 Wave 3: bodies whose callee graph can reach an external host
-        // function are not compiled (they run interpreted, whose parked-run
-        // protocol is the one host-call mechanism). `Store::ensure_compiled`
-        // consults this before compiling a body on demand.
+        // Cut 11 Wave 3: bodies that can reach an external host function are
+        // not compiled (they run interpreted, whose parked-run protocol is the
+        // one host-call mechanism). `Store::ensure_compiled` consults this
+        // before compiling a body on demand.
+        //
+        // A `call_indirect` is judged from what its table cell can hold: the
+        // cell's current elements plus the references this module's active
+        // element segments are about to put there, filtered by the call site's
+        // declared type. A cell a module's code can write may later hold a
+        // host-reaching reference, so with an external host in the store it
+        // cannot take part in the compiled indirect path either.
+        #[cfg(feature = "compile")]
+        let mut tainted_cells: Vec<usize> = Vec::new();
+        #[cfg(feature = "compile")]
+        let active_targets: std::collections::BTreeMap<u32, Vec<RefValue>> = if self.compile_off {
+            std::collections::BTreeMap::new()
+        } else {
+            let values = self.global_values(&globals);
+            let mut targets: std::collections::BTreeMap<u32, Vec<RefValue>> =
+                std::collections::BTreeMap::new();
+            for segment in &module.elements {
+                let ElementMode::Active { table, .. } = &segment.mode else {
+                    continue;
+                };
+                for item in &segment.init {
+                    let reference = eval_ref_const(self, module, item, &values, self_id)?;
+                    targets.entry(*table).or_default().push(reference);
+                }
+            }
+            for table_index in module_table_writes(module) {
+                if let Some(cell) = tables.get(table_index as usize).copied() {
+                    self.tables[cell].wasm_writable = true;
+                    if self.has_external_host() && !self.tables[cell].host_tainted {
+                        self.tables[cell].host_tainted = true;
+                        tainted_cells.push(cell);
+                    }
+                }
+            }
+            targets
+        };
         #[cfg(feature = "compile")]
         let host_reachable = if self.compile_off {
             Vec::new()
         } else {
-            self.host_reachable_bodies(module, &funcs)
+            self.host_reachable_bodies(module, &funcs, &tables, self_id, &active_targets)
         };
 
         #[cfg(feature = "compile")]
@@ -3563,6 +3980,8 @@ impl Store {
         // Instantiate element segments in order (all elements before data),
         // then data segments. Writes to imported tables/memories land in the
         // shared cells and persist even if a later segment traps.
+        #[cfg(feature = "compile")]
+        let mut segment_applied = false;
         for segment in &module.elements {
             let values = self.global_values(&self.instances[self_id].globals);
             let items: Vec<RefValue> = segment
@@ -3597,6 +4016,10 @@ impl Store {
                     }
                     table.elements[start..end].copy_from_slice(&items);
                     self.instances[self_id].element_segments.push(None);
+                    #[cfg(feature = "compile")]
+                    {
+                        segment_applied = true;
+                    }
                 }
                 ElementMode::Passive => {
                     self.instances[self_id].element_segments.push(Some(items));
@@ -3605,6 +4028,15 @@ impl Store {
                     self.instances[self_id].element_segments.push(None);
                 }
             }
+        }
+
+        // A cell this instantiation changed — a module's code wrote a table
+        // beside an external host, or an element segment replaced entries of a
+        // (possibly shared) cell — may have been relied on by an earlier
+        // instance's compiled bodies; re-derive and demote.
+        #[cfg(feature = "compile")]
+        if !tainted_cells.is_empty() || segment_applied {
+            self.recompute_host_reachability();
         }
 
         for segment in &module.data {
@@ -7419,5 +7851,240 @@ mod tests {
         assert_eq!(request.args, vec![Value::I32(7)]);
         let progress = store.resume(Ok(Vec::new())).expect("resume");
         assert!(matches!(progress, RunProgress::Finished(_)));
+    }
+
+    /// Beside an external host, a `call_indirect` is judged from the table
+    /// entries its declared type can actually call: Oniguruma's VM dispatches
+    /// through a table whose host-reaching entries all have other types, and
+    /// those bodies must stay compilable.
+    #[cfg(feature = "compile")]
+    #[test]
+    fn a_type_filtered_indirect_call_compiles_beside_an_external_host() {
+        let bytes = wat::parse_str(
+            r#"
+            (module
+              (import "env" "print" (func $print (param i32)))
+              (type $loud (func (param i32)))
+              (type $add (func (param i32 i32) (result i32)))
+              (table 2 funcref)
+              (elem (i32.const 0) $loud $plain)
+              (func $loud (param i32) (call $print (local.get 0)))
+              (func $plain (param i32 i32) (result i32)
+                (i32.add (local.get 0) (local.get 1)))
+              (func (export "safe") (param i32 i32) (result i32)
+                (local.get 0) (local.get 1) (i32.const 1)
+                (call_indirect (type $add)))
+              (func (export "unsafe") (param i32)
+                (local.get 0) (i32.const 0) (call_indirect (type $loud))))
+            "#,
+        )
+        .expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        let mut store = Store::new();
+        let host = store.external_host(
+            FuncType {
+                params: vec![ValType::I32],
+                results: Vec::new(),
+            },
+            9,
+        );
+        let mut resolve = |_module: &str, _name: &str| Some(ExternVal::HostFunc(host));
+        let (instance, progress) = store
+            .instantiate_deferred(&module, &mut resolve)
+            .expect("instantiate");
+        assert!(progress.is_none(), "the module has no start function");
+
+        // Bodies: 0 `$loud`, 1 `$plain`, 2 `safe`, 3 `unsafe`.
+        let (_, _, reasons) = store.compile_coverage();
+        let held: Vec<usize> = reasons.iter().map(|(index, _)| *index).collect();
+        assert!(held.contains(&0), "$loud calls the host directly: {held:?}");
+        assert!(
+            held.contains(&3),
+            "unsafe's declared type matches $loud: {held:?}"
+        );
+        assert!(
+            !held.contains(&2),
+            "safe's declared type only matches $plain: {held:?}"
+        );
+        assert!(
+            !held.contains(&1),
+            "$plain never reaches the host: {held:?}"
+        );
+
+        let safe = store.exported_func(instance, "safe").expect("safe export");
+        let result = store
+            .invoke(instance, safe, &[Value::I32(2), Value::I32(3)])
+            .expect("safe runs");
+        assert!(matches!(result.as_slice(), [Value::I32(5)]));
+
+        let unsafe_fn = store
+            .exported_func(instance, "unsafe")
+            .expect("unsafe export");
+        let progress = store
+            .start(instance, unsafe_fn, &[Value::I32(7)])
+            .expect("start");
+        let RunProgress::Host(request) = progress else {
+            panic!("the unsafe dispatch must park at the host");
+        };
+        assert_eq!(request.token, 9);
+        assert_eq!(request.args, vec![Value::I32(7)]);
+        store.resume(Ok(Vec::new())).expect("resume");
+    }
+
+    /// A JS-API table write of a host-reaching function takes the cell out of
+    /// the compiled indirect path and demotes the bodies already compiled
+    /// against it; the next dispatch parks at the host instead of failing.
+    #[cfg(feature = "compile")]
+    #[test]
+    fn storing_a_host_reaching_reference_demotes_compiled_indirect_bodies() {
+        let dispatch_bytes = wat::parse_str(
+            r#"
+            (module
+              (type $i (func (param i32) (result i32)))
+              (table 1 funcref)
+              (func (export "dispatch") (param i32) (result i32)
+                (local.get 0) (i32.const 0) (call_indirect (type $i))))
+            "#,
+        )
+        .expect("wat");
+        let loud_bytes = wat::parse_str(
+            r#"
+            (module
+              (import "env" "print" (func $print (param i32) (result i32)))
+              (func (export "loud") (param i32) (result i32)
+                (call $print (local.get 0))))
+            "#,
+        )
+        .expect("wat");
+        let dispatch_module = crate::binary::decode(&dispatch_bytes).expect("decode");
+        let loud_module = crate::binary::decode(&loud_bytes).expect("decode");
+
+        let mut store = Store::new();
+        let (dispatcher, _) = store
+            .instantiate_deferred(&dispatch_module, &mut |_, _| None)
+            .expect("instantiate dispatcher");
+        store.compile_coverage();
+        assert_eq!(
+            store.compiled_bodies(dispatcher),
+            Some(1),
+            "with no external host every body compiles"
+        );
+
+        let host = store.external_host(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            5,
+        );
+        let mut resolve = |_module: &str, _name: &str| Some(ExternVal::HostFunc(host));
+        let (loud, _) = store
+            .instantiate_deferred(&loud_module, &mut resolve)
+            .expect("instantiate loud");
+        let loud_fn = store.exported_func(loud, "loud").expect("loud export");
+        store.compile_coverage();
+        assert_eq!(
+            store.compiled_bodies(loud),
+            Some(0),
+            "loud reaches the host directly"
+        );
+        assert_eq!(
+            store.compiled_bodies(dispatcher),
+            Some(1),
+            "the external host alone does not demote the dispatcher"
+        );
+
+        // Table cell 0 is the dispatcher's only table in this fresh store.
+        let reference = RefValue::Func(FuncAddr {
+            instance: loud,
+            index: loud_fn,
+        });
+        assert!(matches!(store.table_set(0, 0, reference), Some(Ok(()))));
+        store.note_table_reference(0, reference);
+        store.compile_coverage();
+        assert_eq!(
+            store.compiled_bodies(dispatcher),
+            Some(0),
+            "a host-reaching table entry demotes the compiled dispatch"
+        );
+
+        let dispatch = store
+            .exported_func(dispatcher, "dispatch")
+            .expect("dispatch export");
+        let progress = store
+            .start(dispatcher, dispatch, &[Value::I32(3)])
+            .expect("start");
+        let RunProgress::Host(request) = progress else {
+            panic!("the demoted body must park at the host");
+        };
+        assert_eq!(request.token, 5);
+        assert_eq!(request.args, vec![Value::I32(3)]);
+        let progress = store.resume(Ok(vec![Value::I32(33)])).expect("resume");
+        let RunProgress::Finished(results) = progress else {
+            panic!("the host result finishes the run");
+        };
+        assert_eq!(results, vec![Value::I32(33)]);
+    }
+
+    /// A module whose code writes a table can be handed a host-reaching
+    /// reference by the host later, so beside an external host its indirect
+    /// calls stay interpreted even with a clean element segment.
+    #[cfg(feature = "compile")]
+    #[test]
+    fn a_module_written_table_is_conservative_beside_an_external_host() {
+        let bytes = wat::parse_str(
+            r#"
+            (module
+              (import "env" "print" (func $print (param i32)))
+              (type $h (func (param i32)))
+              (table 1 funcref)
+              (elem declare func $loud)
+              (func $loud (type $h) (call $print (local.get 0)))
+              (func (export "install")
+                (table.set 0 (i32.const 0) (ref.func $loud)))
+              (func (export "dispatch") (param i32)
+                (local.get 0) (i32.const 0) (call_indirect (type $h))))
+            "#,
+        )
+        .expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        let mut store = Store::new();
+        let host = store.external_host(
+            FuncType {
+                params: vec![ValType::I32],
+                results: Vec::new(),
+            },
+            4,
+        );
+        let mut resolve = |_module: &str, _name: &str| Some(ExternVal::HostFunc(host));
+        let (instance, _) = store
+            .instantiate_deferred(&module, &mut resolve)
+            .expect("instantiate");
+
+        // Bodies: 0 `$loud`, 1 `install`, 2 `dispatch`.
+        let (_, _, reasons) = store.compile_coverage();
+        let held: Vec<usize> = reasons.iter().map(|(index, _)| *index).collect();
+        assert!(held.contains(&0), "$loud calls the host: {held:?}");
+        assert!(
+            held.contains(&2),
+            "dispatch calls through a module-written table: {held:?}"
+        );
+
+        let install = store
+            .exported_func(instance, "install")
+            .expect("install export");
+        store.invoke(instance, install, &[]).expect("install runs");
+        let dispatch = store
+            .exported_func(instance, "dispatch")
+            .expect("dispatch export");
+        let progress = store
+            .start(instance, dispatch, &[Value::I32(4)])
+            .expect("start");
+        let RunProgress::Host(request) = progress else {
+            panic!("the dispatch must park at the host");
+        };
+        assert_eq!(request.token, 4);
+        assert_eq!(request.args, vec![Value::I32(4)]);
+        store.resume(Ok(Vec::new())).expect("resume");
     }
 }
