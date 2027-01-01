@@ -3329,13 +3329,13 @@ fn writing_a_shadowing_const_stays_on_the_env_path() {
 }
 
 /// A reference read through the environment (a global or an outer binding)
-/// must not start resolving to a lexical declaration that appears LATER in
-/// the body inside a nested scope: the flat name→slot map is function-wide,
-/// so a `for`-head `let` (or block `let`) of the same name would capture the
-/// earlier read and turn it into a TDZ ReferenceError. Such a body stays on
-/// the environment path.
+/// must keep reading the environment when a later lexical declaration of the
+/// same name appears in a nested scope: the flat name→slot map is
+/// function-wide, so a `for`-head or block `let` of that name takes a shadow
+/// slot instead of capturing the earlier read (which would turn it into a TDZ
+/// ReferenceError). The body still certifies.
 #[test]
-fn a_reference_before_a_later_lexical_declaration_stays_on_the_env_path() {
+fn a_reference_before_a_later_lexical_declaration_reads_the_environment() {
     let mut agent = Agent::new();
     agent.initialize_host_defined_realm().unwrap();
     agent
@@ -3357,11 +3357,50 @@ fn a_reference_before_a_later_lexical_declaration_stays_on_the_env_path() {
         .as_ref()
         .is_some_and(|ir| ir.scope.is_some());
     assert!(
-        !certified,
-        "a reference before a later lexical declaration must stay on the env path"
+        certified,
+        "a later lexical of an env-referenced name must take a shadow slot, not bail"
     );
     let result = agent
         .run_script(&format!("({script})()"))
         .expect("the call");
     assert_eq!(result.as_number(), Some(7.0));
+}
+
+/// A lexical declaration whose name was read through the environment earlier
+/// in the body (a global or an outer binding) takes a shadow slot as well, so
+/// the earlier reference keeps reading the environment and the body still
+/// certifies. Regression for the minified `vscode-oniguruma` UTF-8 encoder:
+/// the constructor reads the class binding (`s._utf8ByteLength(t)`) and the
+/// encoding loop then declares `const s = e.charCodeAt(n)`, which used to
+/// bail the whole constructor to the environment path.
+#[test]
+fn a_lexical_shadowing_an_env_reference_keeps_the_body_certified() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script("var __env_shadow_global__ = 7;")
+        .expect("the global script");
+    let script = "(function () {
+         const r = __env_shadow_global__;
+         for (let i = 0; i < 3; i++) { const __env_shadow_global__ = i; }
+         return r + __env_shadow_global__;
+     })";
+    let value = agent.run_script(script).expect("the env-shadow script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let certified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_some());
+    assert!(
+        certified,
+        "a lexical that shadows an environment read must still certify"
+    );
+    let result = agent
+        .run_script(&format!("({script})()"))
+        .expect("the call");
+    assert_eq!(result.as_number(), Some(14.0));
 }

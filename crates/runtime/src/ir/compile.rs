@@ -13661,7 +13661,10 @@ impl FastScopeScan {
         crate::script::top_level_lexically_declared_names(stmts)
             .into_iter()
             .map(|name| crux::intern_utf8(&name.to_string_lossy()))
-            .filter(|name| self.slots.contains_key(name) && !self.retired.contains(name))
+            .filter(|name| {
+                !self.retired.contains(name)
+                    && (self.slots.contains_key(name) || self.env_references.contains(name))
+            })
             .collect()
     }
 
@@ -13804,7 +13807,10 @@ impl FastScopeScan {
                 let shadow_head: HashSet<crux::AtomId> = head_names
                     .iter()
                     .copied()
-                    .filter(|name| self.slots.contains_key(name) && !self.retired.contains(name))
+                    .filter(|name| {
+                        !self.retired.contains(name)
+                            && (self.slots.contains_key(name) || self.env_references.contains(name))
+                    })
                     .collect();
                 for name in &head_names {
                     if !shadow_head.contains(name) {
@@ -14373,7 +14379,9 @@ impl FastScopeScan {
                 && !self.captured.contains(&name)
                 && !self.context_slots.contains_key(&name);
             let shadowing = !reusable
-                && (self.slots.contains_key(&name) || self.context_slots.contains_key(&name));
+                && (self.slots.contains_key(&name)
+                    || self.context_slots.contains_key(&name)
+                    || self.env_references.contains(&name));
             if shadowing {
                 // The declaration shadows a LIVE binding of the same name,
                 // which the flat map cannot hold twice. It is left out of the
