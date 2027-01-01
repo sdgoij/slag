@@ -1087,27 +1087,54 @@ fn copy_within(agent: &mut Agent, this: &Value, args: &[Value]) -> Result<Value,
                 "TypedArray view is out of bounds".into(),
             ));
         }
-        let mut from = from;
-        let mut to = to;
+        // The copy is bounded by the current (post-coercion) length: elements
+        // whose source or destination fell off the resized buffer are
+        // skipped, so a shrunk length-tracking view copies only the live
+        // tail (25.2.3.6 with resizable buffers). The spec copies raw bytes
+        // (CopyDataBlockBytes), so the live element range moves as one
+        // memmove instead of a per-element read/write loop — that loop built a
+        // key string and went through the full property path per element
+        // (~300 ns per byte; Emscripten's `emscripten_memcpy_big` is
+        // `HEAPU8.copyWithin`, once per regex match).
         let direction = if from < to && to < from + count {
-            from = from + count - 1;
-            to = to + count - 1;
             -1i64
         } else {
             1i64
         };
-        // The copy is bounded by the current (post-coercion) length: elements
-        // whose source or destination fell off the resized buffer are
-        // skipped, so a shrunk length-tracking view copies only the live
-        // tail (25.2.3.6 with resizable buffers).
         let current = typed_array_effective_length(&slots) as u64;
-        for _ in 0..count {
-            if from < current && to < current {
-                let value = element_read(this, &slots, from)?;
-                set_property(this, &key(to), value)?;
-            }
-            from = (from as i64 + direction) as u64;
-            to = (to as i64 + direction) as u64;
+        let live = if direction > 0 {
+            // Ascending visit: out-of-range high elements come last, so the
+            // live elements are a prefix of the count.
+            count
+                .min(current.saturating_sub(from))
+                .min(current.saturating_sub(to))
+        } else {
+            // Descending visit from the high end: out-of-range high elements
+            // come first, so the live elements are a suffix of the count.
+            let high_from = from + count - 1;
+            let high_to = to + count - 1;
+            let skip_high = |high: u64| -> u64 {
+                if high >= current {
+                    high - current + 1
+                } else {
+                    0
+                }
+            };
+            count.saturating_sub(skip_high(high_from).max(skip_high(high_to)))
+        };
+        if live > 0 {
+            let size = slots.element_type.size();
+            let source_byte = slots.byte_offset + from as usize * size;
+            let target_byte = slots.byte_offset + to as usize * size;
+            slots
+                .buffer
+                .copy_within(target_byte, source_byte, source_byte + live as usize * size)
+                .map_err(|_| {
+                    JsError::new(
+                        ErrorKind::TypeError,
+                        "TypedArray view is out of bounds".into(),
+                    )
+                })?;
         }
     }
     Ok(*this)
@@ -3711,6 +3738,68 @@ mod tests {
         );
         // BigInt content types keep working on the fast path.
         assert_eq!(text("new BigInt64Array([1n, 2n, 3n]).join(',')"), "1,2,3");
+    }
+
+    /// `copyWithin` moves the live element range as one byte block
+    /// (CopyDataBlockBytes), so overlapping copies keep memmove semantics for
+    /// every element type and for a view at a non-zero byteOffset.
+    #[test]
+    fn copy_within_is_a_bulk_byte_move() {
+        // Overlap with the target below and above the source.
+        assert_eq!(
+            text("new Uint8Array([1,2,3,4,5]).copyWithin(0, 1).join(',')"),
+            "2,3,4,5,5"
+        );
+        assert_eq!(
+            text("new Uint8Array([1,2,3,4,5]).copyWithin(1, 0).join(',')"),
+            "1,1,2,3,4"
+        );
+        assert_eq!(
+            text("new Uint8Array([1,2,3,4,5]).copyWithin(2, 0, 4).join(',')"),
+            "1,2,1,2,3"
+        );
+        // Multi-byte elements move whole elements, not single bytes.
+        assert_eq!(
+            text("new Int32Array([10,20,30,40]).copyWithin(0, 2).join(',')"),
+            "30,40,30,40"
+        );
+        assert_eq!(
+            text(
+                "(function(){ var b = new Uint8Array([0,0,1,2,3,4,0,0]); var v = new Int16Array(b.buffer, 2, 2); v.copyWithin(0, 1); return b.join(','); })()"
+            ),
+            "0,0,3,4,3,4,0,0"
+        );
+        assert_eq!(
+            text("new BigInt64Array([1n,2n,3n]).copyWithin(0, 1).join(',')"),
+            "2,3,3"
+        );
+        // Negative indices and out-of-range clamping.
+        assert_eq!(
+            text("new Uint8Array([1,2,3,4]).copyWithin(-2, 0, 2).join(',')"),
+            "1,2,1,2"
+        );
+        assert_eq!(
+            text("new Uint8Array([1,2,3]).copyWithin(5, 0).join(',')"),
+            "1,2,3"
+        );
+        // A detached buffer throws.
+        assert!(
+            run("(function(){ var a = new Uint8Array(4); a.buffer.transfer(); a.copyWithin(0, 1); })()")
+                .is_err()
+        );
+        // A length-tracking view over a resizable buffer: a coercion that
+        // shrinks the buffer mid-call skips the elements that fell off it —
+        // here the backward-overlap copy keeps only the live low indices.
+        assert_eq!(
+            text(concat!(
+                "(function(){ var b = new ArrayBuffer(8, { maxByteLength: 16 });",
+                " var v = new Uint8Array(b); v.set([1,2,3,4,5,6,7,8]);",
+                " var shrunk = false;",
+                " v.copyWithin(2, 0, { valueOf() { if (!shrunk) { shrunk = true; b.resize(4); } return 5; } });",
+                " return v.length + ':' + v.join(','); })()"
+            )),
+            "4:1,2,1,2"
+        );
     }
 
     #[test]

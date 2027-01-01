@@ -1336,6 +1336,81 @@ impl SharedBuffer {
         }
     }
 
+    /// Move the bytes at `start..end` to `target` within the block (a
+    /// `memmove`: overlapping ranges copy correctly). Both the source range and
+    /// the target range must lie inside the block, else `OutOfBounds`.
+    pub fn copy_within(&self, target: usize, start: usize, end: usize) -> Result<(), OutOfBounds> {
+        if start > end {
+            return Err(out_of_bounds());
+        }
+        let len = end - start;
+        let target_end = target.checked_add(len).ok_or_else(out_of_bounds)?;
+        if let Some(borrowed) = &self.borrowed {
+            if end > borrowed.byte_length || target_end > borrowed.byte_length {
+                return Err(out_of_bounds());
+            }
+            // SAFETY: both ranges are bounds-checked above and the host promised
+            // the bytes stay valid for as long as this block lives; `copy`
+            // handles overlapping ranges.
+            unsafe {
+                std::ptr::copy(borrowed.data.add(start), borrowed.data.add(target), len);
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "workers"))]
+        {
+            let mut data = self.block.borrow_mut();
+            if end > data.len() || target_end > data.len() {
+                return Err(out_of_bounds());
+            }
+            data.copy_within(start..end, target);
+            Ok(())
+        }
+        #[cfg(feature = "workers")]
+        {
+            if end > self.byte_length() || target_end > self.byte_length() {
+                return Err(out_of_bounds());
+            }
+            if self.block.is_shared() {
+                self.copy_within_atomic(target, start, end);
+                return Ok(());
+            }
+            let base = self.block.as_ptr() as *const AtomicU64 as *mut u8;
+            // SAFETY: both ranges are bounds-checked above; the Arc keeps the
+            // block alive; `copy` handles overlapping ranges.
+            unsafe {
+                std::ptr::copy(base.add(start), base.add(target), len);
+            }
+            Ok(())
+        }
+    }
+
+    /// The shared-block counterpart of [`copy_within`](Self::copy_within):
+    /// relaxed atomics, copied in the direction that keeps an overlap intact.
+    #[cfg(feature = "workers")]
+    fn copy_within_atomic(&self, target: usize, start: usize, end: usize) {
+        let base = self.block.as_ptr() as *const AtomicU8;
+        let len = end - start;
+        let load = |index: usize| -> u8 {
+            // SAFETY: the caller bounds-checked both ranges, those pages are
+            // committed, and the reservation outlives the block.
+            unsafe { &*base.add(index) }.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let store = |index: usize, byte: u8| {
+            // SAFETY: as `load`.
+            unsafe { &*base.add(index) }.store(byte, std::sync::atomic::Ordering::Relaxed);
+        };
+        if target < start {
+            for offset in 0..len {
+                store(target + offset, load(start + offset));
+            }
+        } else if target > start {
+            for offset in (0..len).rev() {
+                store(target + offset, load(start + offset));
+            }
+        }
+    }
+
     /// Grow/shrink the block to `new_length`. Under `workers` the block is a
     /// reserved range (resizable/growable buffers reserve their maximum), so a
     /// resize commits the pages the new length needs, zero-fills the newly
@@ -1782,6 +1857,30 @@ mod tests {
         assert!(block.read(usize::MAX, 1).is_err());
         assert!(block.write(usize::MAX, &[1]).is_err());
         assert!(block.read_into(usize::MAX, &mut [0u8; 1]).is_err());
+    }
+
+    /// `copy_within` is a memmove: overlapping ranges copy in the right order
+    /// in both directions, and a range past either end is out of bounds.
+    #[test]
+    fn copy_within_moves_bytes_with_memmove_semantics() {
+        let block = SharedBuffer::new(8);
+        block.write(0, &[1, 2, 3, 4, 5, 6, 7, 8]).expect("write");
+        // Overlap with target below source: bytes move down as a unit.
+        block.copy_within(0, 1, 5).expect("copy down");
+        let mut bytes = vec![0u8; 8];
+        block.read_into(0, &mut bytes).expect("read");
+        assert_eq!(bytes, [2, 3, 4, 5, 5, 6, 7, 8]);
+        // Overlap with target above source: the tail survives the move.
+        let block = SharedBuffer::new(8);
+        block.write(0, &[1, 2, 3, 4, 5, 6, 7, 8]).expect("write");
+        block.copy_within(3, 0, 5).expect("copy up");
+        let mut bytes = vec![0u8; 8];
+        block.read_into(0, &mut bytes).expect("read");
+        assert_eq!(bytes, [1, 2, 3, 1, 2, 3, 4, 5]);
+        // Bounds: the source range, the target range, and a reversed range.
+        assert!(block.copy_within(0, 4, 12).is_err());
+        assert!(block.copy_within(6, 0, 4).is_err());
+        assert!(block.copy_within(0, 5, 3).is_err());
     }
 
     #[test]
