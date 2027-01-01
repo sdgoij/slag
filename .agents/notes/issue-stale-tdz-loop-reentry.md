@@ -15,6 +15,11 @@ The environment path is correct for the same source. The divergence is
 certified-path only and reproduces with `--jitless`, so it is the compiled step
 stream, not the JIT.
 
+**Resolved in `a14bc73b`** (option 1 below): `Step::ResetTdz { slots }` plus
+`ScopeInfo::tdz_reset_scopes` re-arm the marker at the entry of a block that
+references one of its own bindings before the declaration (and, unconditionally,
+at the entry of a `switch` block). A block with no TDZ read emits no reset.
+
 ## Environment
 
 - Slag revision: `0a54e130d66b2e0682455d4a90cb37e8cc558458` (`main` at report
