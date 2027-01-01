@@ -110,6 +110,18 @@ impl FunctionCall<'_> {
         JsValue(*self.this)
     }
 
+    /// The engine's current async-context id for the running agent.
+    pub fn current_async_context(&self) -> Result<usize, JsError> {
+        let agent = crate::context::callback_agent(self.agent)?;
+        Ok(agent.current_async_context())
+    }
+
+    /// Set the engine's current async-context id, returning the previous one.
+    pub fn set_async_context(&self, context: usize) -> Result<usize, JsError> {
+        let agent = crate::context::callback_agent(self.agent)?;
+        Ok(agent.set_async_context(context))
+    }
+
     /// The live agent, for a callback that has to act on the engine itself
     /// rather than through the JS API. Test-only with
     /// [`Agent::request_pause`], which is the only caller today.
@@ -1039,6 +1051,16 @@ impl Context {
     /// The current callbacks.
     pub fn host_callbacks(&self) -> std::cell::Ref<'_, HostCallbacks> {
         self.callbacks.borrow()
+    }
+
+    /// The engine's current async-context id (AsyncLocalStorage/async_hooks).
+    pub fn current_async_context(&self) -> usize {
+        self.agent.current_async_context()
+    }
+
+    /// Set the engine's current async-context id, returning the previous one.
+    pub fn set_async_context(&mut self, context: usize) -> usize {
+        self.agent.set_async_context(context)
     }
 
     /// Install custom host hooks; promise-rejection tracking still routes to
@@ -9380,6 +9402,92 @@ local;
             context.eval("mainNs.seen()").unwrap().as_number(),
             Some(2.0)
         );
+    }
+
+    #[test]
+    fn async_context_propagates_through_promises_timers_and_microtasks() {
+        let mut context = Context::new().unwrap();
+        context
+            .register_fn(
+                "setContext",
+                1,
+                Box::new(|call| {
+                    let id = call
+                        .arg(0)
+                        .and_then(|value| value.as_number())
+                        .unwrap_or(0.0);
+                    let previous = call.set_async_context(id as usize)?;
+                    Ok(JsValue::number(previous as f64))
+                }),
+            )
+            .unwrap();
+        context
+            .register_fn(
+                "getContext",
+                0,
+                Box::new(|call| Ok(JsValue::number(call.current_async_context()? as f64))),
+            )
+            .unwrap();
+        context
+            .eval(
+                "function run(id, fn) { const prev = setContext(id); try { return fn(); } finally { setContext(prev); } }\nglobalThis.run = run;",
+            )
+            .unwrap();
+
+        // Promise reactions, timers and queueMicrotask all capture the context
+        // that was current when they were scheduled.
+        context
+            .eval(
+                r#"
+run(7, () => {
+  Promise.resolve().then(() => {
+    if (getContext() !== 7) throw new Error("promise context " + getContext());
+  });
+  setTimeout(() => {
+    if (getContext() !== 7) throw new Error("timer context " + getContext());
+  }, 0);
+  queueMicrotask(() => {
+    if (getContext() !== 7) throw new Error("microtask context " + getContext());
+  });
+});
+"#,
+            )
+            .expect("jobs should run under the scheduled context");
+
+        // A reaction attached outside the run still runs under the promise's
+        // creation context.
+        context
+            .eval(
+                r#"
+let late;
+run(9, () => {
+  late = Promise.resolve(1);
+});
+late.then(() => {
+  if (getContext() !== 9) throw new Error("late reaction context " + getContext());
+});
+"#,
+            )
+            .expect("a promise reaction should use the promise's creation context");
+
+        // Await resumptions inherit the async function's creation context.
+        context
+            .eval(
+                r#"
+let awaiting;
+run(11, () => {
+  awaiting = (async () => {
+    await 0;
+    if (getContext() !== 11) throw new Error("await context " + getContext());
+  })();
+});
+"#,
+            )
+            .expect("await should resume in the async function's context");
+
+        assert_eq!(context.current_async_context(), 0);
+        assert_eq!(context.set_async_context(23), 0);
+        assert_eq!(context.current_async_context(), 23);
     }
 
     #[test]

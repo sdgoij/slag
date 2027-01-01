@@ -67,6 +67,9 @@ pub struct PromiseData {
     /// other lookup to reach it. Filled by `JsObject::promise_object_create`
     /// (the record and the object have to name each other).
     pub promise: Value,
+    /// The host's async-context id when the promise was created; reactions
+    /// run under it.
+    pub async_context: usize,
 }
 
 impl PromiseData {
@@ -79,6 +82,7 @@ impl PromiseData {
             },
             is_handled: Cell::new(false),
             promise: Value::Undefined,
+            async_context: 0,
         }
     }
 }

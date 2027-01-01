@@ -2210,6 +2210,9 @@ pub struct Agent {
     /// read at the points the engine already stops at — a loop's back edge, the
     /// compiled loop's probe, and a call.
     termination: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The host's current async-context id (AsyncLocalStorage/async_hooks).
+    /// Jobs capture this at enqueue and restore it while they run.
+    async_context: usize,
     /// A host's heap size limit (`v8::CreateParams::heap_limits`'s maximum), in
     /// bytes, measured against the arena's live-box footprint. `None` — no
     /// limit — is this engine's default, and what V8's own default maximum of 0
@@ -3191,6 +3194,7 @@ impl Agent {
         let termination = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
             termination: std::sync::Arc::clone(&termination),
+            async_context: 0,
             heap_limit: None,
             max_old_space: None,
             initial_heap_limit: 0,
@@ -4466,15 +4470,28 @@ impl Agent {
 
     /// HostEnqueueGenericJob (spec 9.5.3): schedule a job without additional
     /// constraints such as priority.
+    /// The host's current async-context id.
+    pub fn current_async_context(&self) -> usize {
+        self.async_context
+    }
+
+    /// Set the host's current async-context id, returning the previous one.
+    pub fn set_async_context(&mut self, context: usize) -> usize {
+        let previous = self.async_context;
+        self.async_context = context;
+        previous
+    }
+
     pub fn enqueue_generic_job(
         &mut self,
         realm: Option<Handle<Realm>>,
         closure: impl FnOnce(&mut Agent) -> Result<Value, JsError> + 'static,
     ) {
+        let context = self.async_context;
         self.roots
             .generic_jobs
             .borrow_mut()
-            .push_back(Job::new(realm, closure));
+            .push_back(Job::new(realm, closure).with_async_context(context));
     }
 
     /// HostEnqueuePromiseJob (spec 9.5.4): schedule a job at promise
@@ -4482,6 +4499,18 @@ impl Agent {
     pub fn enqueue_promise_job(
         &mut self,
         realm: Option<Handle<Realm>>,
+        closure: impl FnOnce(&mut Agent) -> Result<Value, JsError> + 'static,
+    ) {
+        let context = self.async_context;
+        self.enqueue_promise_job_with_context(realm, context, closure);
+    }
+
+    /// HostEnqueuePromiseJob with an explicit async-context id (promise
+    /// reactions use the source promise's creation context).
+    pub fn enqueue_promise_job_with_context(
+        &mut self,
+        realm: Option<Handle<Realm>>,
+        async_context: usize,
         closure: impl FnOnce(&mut Agent) -> Result<Value, JsError> + 'static,
     ) {
         // A host that owns the queue gets the job instead. The engine keeps it
@@ -4493,7 +4522,7 @@ impl Agent {
             .as_ref()
             .is_some_and(|hooks| hooks.takes_promise_jobs())
         {
-            let job = Job::new(realm, closure);
+            let job = Job::new(realm, closure).with_async_context(async_context);
             let token = {
                 let mut free = self.roots.host_job_free.borrow_mut();
                 let mut slots = self.roots.host_jobs.borrow_mut();
@@ -4527,13 +4556,15 @@ impl Agent {
                 .get_mut(queue_id)
                 .and_then(Option::as_mut)
         {
-            queue.jobs.push_back(Job::new(realm, closure));
+            queue
+                .jobs
+                .push_back(Job::new(realm, closure).with_async_context(async_context));
             return;
         }
         self.roots
             .promise_jobs
             .borrow_mut()
-            .push_back(Job::new(realm, closure));
+            .push_back(Job::new(realm, closure).with_async_context(async_context));
     }
 
     /// Make a microtask queue the host drains itself (`v8::MicrotaskQueue::new`).
@@ -4621,10 +4652,11 @@ impl Agent {
         // scheduling works on targets whose std clock is unsupported.
         let deadline =
             crate::time::monotonic_nanos().saturating_add(milliseconds.saturating_mul(1_000_000));
-        self.roots
-            .timeout_jobs
-            .borrow_mut()
-            .push_back((deadline, Job::new(realm, closure)));
+        let context = self.async_context;
+        self.roots.timeout_jobs.borrow_mut().push_back((
+            deadline,
+            Job::new(realm, closure).with_async_context(context),
+        ));
     }
 
     /// RunJobs: drain the job queues — promise jobs first (FIFO), then due
@@ -4737,10 +4769,13 @@ impl Agent {
         // object a job builds belongs to the realm the job was enqueued for.
         let previous = self.roots.entered_realm.get();
         self.roots.entered_realm.set(job.realm);
+        let previous_async_context = self.async_context;
+        self.async_context = job.async_context;
         let previous_creation_realm =
             crux::object::set_current_realm(job.realm.map_or(0, |realm| realm.signifier));
         let result = (job.closure)(self);
         crux::object::set_current_realm(previous_creation_realm);
+        self.async_context = previous_async_context;
         self.roots.entered_realm.set(previous);
         RUNNING_JOB_REGION.with(|slot| *slot.borrow_mut() = None);
         // GC-4: the job ended — its KeepDuringJob set is no longer needed.

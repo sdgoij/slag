@@ -150,8 +150,9 @@ pub(crate) fn create_promise_object_bare(
         new_target,
         crate::builtins::promise::PROMISE_PROTO,
     )?;
-    let (promise, _data) = crux::object::JsObject::promise_object_create(Some(proto));
+    let (promise, data) = crux::object::JsObject::promise_object_create(Some(proto));
     let promise_value = Value::Object(promise);
+    data.borrow_mut().async_context = agent.current_async_context();
     // The promise pair is only two bare handles here; the init hook can
     // allocate (a host hook or a map resolve), so root the object that owns
     // the record for the window.
@@ -178,6 +179,7 @@ pub(crate) fn create_promise_object(
     )?;
     let (promise, data) = crux::object::JsObject::promise_object_create(Some(proto));
     let promise_value = Value::Object(promise);
+    data.borrow_mut().async_context = agent.current_async_context();
     // Building the two resolving functions allocates a box each, and the pair
     // is reachable only from these Rust locals until the capability is
     // returned. The object owns the record, so rooting it roots both.
@@ -668,13 +670,44 @@ fn enqueue_reaction_job(
     // V8's `TryGetCurrentTaskPromise` is computed before the job runs, from the
     // reaction this job carries: an async chain walk starts at this promise.
     let task_promise = reaction_task_promise(agent, &reaction);
-    agent.enqueue_promise_job(realm, move |agent| {
+    let context = reaction_async_context(agent, &promise, &reaction);
+    let job = move |agent: &mut Agent| {
         let saved = agent.roots.current_task_promise.get();
         agent.roots.current_task_promise.set(task_promise);
         let result = run_reaction_job(agent, promise, &reaction, argument);
         agent.roots.current_task_promise.set(saved);
         result
-    });
+    };
+    match context {
+        Some(context) => agent.enqueue_promise_job_with_context(realm, context, job),
+        None => agent.enqueue_promise_job(realm, job),
+    }
+}
+
+/// The host async-context id a promise was created in, when `value` is a
+/// promise.
+pub(crate) fn promise_async_context(promise: &Value) -> Option<usize> {
+    promise_record(promise).map(|data| data.borrow().async_context)
+}
+
+/// The async-context id a promise reaction job should run under: an await
+/// resumption belongs to the suspended async function's own promise; any other
+/// reaction belongs to the source promise's creation context.
+fn reaction_async_context(
+    agent: &Agent,
+    promise: &Value,
+    reaction: &PromiseReaction,
+) -> Option<usize> {
+    if let Some(callback) = &reaction.handler
+        && let ValueKind::Function(function) = callback.callback.kind()
+        && let Some(resume) = agent.roots.async_resume.borrow().get(&function.id())
+    {
+        let resume_promise = resume.state.borrow().promise;
+        if let Some(context) = promise_async_context(&resume_promise) {
+            return Some(context);
+        }
+    }
+    promise_async_context(promise)
 }
 
 /// The promise the running reaction job's task belongs to
@@ -764,8 +797,9 @@ fn enqueue_resolve_thenable_job(
             "promise is not a promise".into(),
         ));
     };
+    let context = data.borrow().async_context;
     let (resolve, reject) = create_resolving_functions(agent, data);
-    agent.enqueue_promise_job(realm, move |agent| {
+    agent.enqueue_promise_job_with_context(realm, context, move |agent| {
         let result = crate::function::call(agent, &then, thenable, &[resolve, reject]);
         match result {
             Ok(_) => Ok(Value::Undefined),

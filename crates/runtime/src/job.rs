@@ -24,6 +24,9 @@ pub type JobClosure = Box<dyn FnOnce(&mut Agent) -> Result<Value, JsError>>;
 pub struct Job {
     /// The realm the job runs in; `None` for jobs that evaluate no code.
     pub realm: Option<Handle<Realm>>,
+    /// The host's async-context id at the moment the job was enqueued; the
+    /// engine restores it while the job runs.
+    pub async_context: usize,
     pub closure: JobClosure,
     /// The closure's capture region, captured at construction (GC-2/GC-5):
     /// `Layout::for_value` on the boxed `dyn FnOnce` under-reports the size
@@ -45,9 +48,16 @@ impl Job {
         let ptr = &*closure as *const dyn FnOnce(&mut Agent) -> Result<Value, JsError> as *const u8;
         Self {
             realm,
+            async_context: 0,
             closure,
             region: (ptr, size),
         }
+    }
+
+    /// Attach the async-context id the job runs under.
+    pub fn with_async_context(mut self, async_context: usize) -> Self {
+        self.async_context = async_context;
+        self
     }
 
     /// The memory region of the opaque closure's captures (GC-2): the

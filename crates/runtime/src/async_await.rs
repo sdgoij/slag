@@ -430,13 +430,18 @@ pub(crate) fn attach_await(
             .borrow_mut()
             .insert(Rc::as_ptr(state) as usize as u64, state.clone());
         let state = state.clone();
-        agent.enqueue_promise_job(realm, move |agent| {
+        let context = crate::promise::promise_async_context(&state.borrow().promise);
+        let job = move |agent: &mut Agent| {
             let saved = agent.roots.current_task_promise.get();
             agent.roots.current_task_promise.set(Some(promise));
             let result = resume_state(agent, state, false, value);
             agent.roots.current_task_promise.set(saved);
             result
-        });
+        };
+        match context {
+            Some(context) => agent.enqueue_promise_job_with_context(realm, context, job),
+            None => agent.enqueue_promise_job(realm, job),
+        };
         return Ok(());
     }
     let promise_ctor = agent
