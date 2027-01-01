@@ -520,6 +520,24 @@ pub struct Instance {
     host_reachable: Vec<bool>,
 }
 
+/// An embedder-installed synchronous host call: with one installed, compiled
+/// bodies may call an external host function (an imported JS closure) without
+/// leaving the native frame. `context` is opaque to the engine; `call` runs
+/// host function `token` with `args` and writes the declared results into
+/// `out`. `false` means the call failed and the embedder parked the failure on
+/// the store ([`Store::park_exception`] for a JS exception, or nothing for a
+/// machine-level error the embedder reports itself); the engine then unwinds a
+/// parked exception exactly like a thrown one, catchable by `try_table`.
+///
+/// Available in every build so an embedder can install it unconditionally;
+/// without the native backend (`compile` feature) no body compiles, so an
+/// installed driver simply never runs.
+#[derive(Clone, Copy)]
+pub struct HostCall {
+    pub context: u64,
+    pub call: fn(context: u64, token: u64, args: &[Value], out: &mut [Value]) -> bool,
+}
+
 /// The store: every live instance plus the shared pools they reference.
 pub struct Store {
     pub instances: Vec<Instance>,
@@ -547,11 +565,15 @@ pub struct Store {
     /// interpreter (lets the equivalence tests compare both paths).
     #[cfg(feature = "compile")]
     compile_off: bool,
+    /// The embedder's synchronous host-call driver, when it installed one:
+    /// while present, reaching an external host is no reason for a body to
+    /// stay interpreted.
+    host_call: Option<HostCall>,
     /// Cut 11: an error the call helper could not express as a trap code
     /// (an external host boundary, an escaping exception, an unsupported
     /// form), parked here so the compiled caller surfaces the exact error
-    /// the interpreter would have produced.
-    #[cfg(feature = "compile")]
+    /// the interpreter would have produced. Also where a synchronous host
+    /// driver leaves the exception it threw ([`Store::park_exception`]).
     pending_error: Option<ExecFail>,
     /// Cut 11: current compiled-to-compiled native call depth. Above
     /// [`NATIVE_CALL_DEPTH`] the call helper routes callees through the
@@ -718,7 +740,8 @@ pub unsafe extern "C" fn wasm_call_helper(
     mems: *mut u64,
 ) -> i32 {
     let code_of = crate::compile::code_of_trap;
-    let store = unsafe { &mut *store };
+    let store_ptr = store;
+    let store = unsafe { &mut *store_ptr };
     // A compiled `throw` (mode 15) or `throw_ref` (mode 16) parks an
     // in-flight exception as a pending error for the entry to drain (no
     // compiled body can contain a `try_table` catch, so the exception always
@@ -861,6 +884,96 @@ pub unsafe extern "C" fn wasm_call_helper(
     if nparams as u64 != nargs {
         store.set_pending_error(ExecFail::Unsupported("compiled call arity"));
         return crate::compile::TRAP_PENDING_ERROR;
+    }
+    if let FuncTarget::Host(id) = target
+        && let Some(token) = store.host_funcs.get(id).and_then(|host| host.token)
+    {
+        // A token'd host import is an external host function (a JS-API
+        // closure). With a synchronous host-call driver installed the
+        // compiled body calls it right here, results landing in the caller's
+        // slots; a failure the embedder parked unwinds like a thrown
+        // exception. Without a driver the body should never have compiled
+        // (the reachability analysis keeps it interpreted), so report it
+        // rather than call the host incorrectly.
+        let Some(host_call) = store.host_call else {
+            store.set_pending_error(ExecFail::Unsupported(
+                "external host function in compiled wasm without a host driver",
+            ));
+            return crate::compile::TRAP_PENDING_ERROR;
+        };
+        let ty = match mode {
+            0 => store.func_type_ref(instance as usize, x as usize).cloned(),
+            _ => store
+                .instances
+                .get(instance as usize)
+                .and_then(|inst| inst.module.func_at_cloned(z as u32)),
+        };
+        let Some(ty) = ty else {
+            return code_of(Trap::UnknownFunction);
+        };
+        let decoded = (|| -> Option<(Vec<Value>, Vec<Value>)> {
+            let mut args = Vec::with_capacity(ty.params.len());
+            let mut word = 0usize;
+            for param in &ty.params {
+                let value = match param {
+                    ValType::V128 => {
+                        let lo = unsafe { *scratch.add(word) };
+                        let hi = unsafe { *scratch.add(word + 1) };
+                        Value::V128([lo, hi])
+                    }
+                    other => {
+                        let slot = unsafe { *scratch.add(word) };
+                        value_from_call_slot(*other, slot)?
+                    }
+                };
+                word += if matches!(param, ValType::V128) { 2 } else { 1 };
+                args.push(value);
+            }
+            let mut out = Vec::with_capacity(ty.results.len());
+            for result in &ty.results {
+                out.push(default_value(*result).ok()?);
+            }
+            Some((args, out))
+        })();
+        let Some((args, mut out)) = decoded else {
+            store.set_pending_error(ExecFail::Unsupported(
+                "unsupported value across a compiled host call",
+            ));
+            return crate::compile::TRAP_PENDING_ERROR;
+        };
+        // The embedder's driver may re-enter the JS-API and therefore this
+        // store; no reference to it is held across the call.
+        let ok = (host_call.call)(host_call.context, token, &args, &mut out);
+        let store = unsafe { &mut *store_ptr };
+        if !ok {
+            return crate::compile::TRAP_PENDING_ERROR;
+        }
+        let mut word = 0usize;
+        for (result, value) in ty.results.iter().zip(out.iter()) {
+            match value {
+                Value::V128([lo, hi]) => unsafe {
+                    *scratch.add(word) = *lo;
+                    *scratch.add(word + 1) = *hi;
+                },
+                other => {
+                    let Some(slot) = value_to_call_slot(*other) else {
+                        store.set_pending_error(ExecFail::Unsupported(
+                            "unsupported result across a compiled host call",
+                        ));
+                        return crate::compile::TRAP_PENDING_ERROR;
+                    };
+                    unsafe { *scratch.add(word) = slot };
+                }
+            }
+            word += if matches!(result, ValType::V128) {
+                2
+            } else {
+                1
+            };
+        }
+        // A host function may have grown a memory the caller cached.
+        refresh_descriptors(store, instance, mems);
+        return crate::compile::TRAP_NONE;
     }
     // Native compiled-to-compiled re-entry: when the callee is itself a
     // compiled module-defined function and we are inside the native depth
@@ -1120,10 +1233,12 @@ unsafe fn run_native_callee(
 /// writes 1 to `scratch[0]` when the parked error is an exception whose tag cell
 /// equals the clause's resolved cell — the interpreter's clause match, imported
 /// aliases included — and 0 otherwise (a parked trap never matches). Mode 20
-/// writes the parked exception's payload to `scratch[0..]` as call slots (a
-/// v128 param takes two words) and consumes the pending error, so a matched
-/// catch cannot let the same exception escape later; a `catch_ref`/`catch_all_ref`
-/// clause (`x` nonzero) appends the exception-reference token after the payload.
+/// consumes the pending error (so a matched catch cannot let the same exception
+/// escape later) and writes what the clause receives to `scratch[0..]` as call
+/// slots (a v128 param takes two words); `x` selects it: 0 the tag payload
+/// alone, 1 the payload followed by the exception-reference token
+/// (`catch_ref`), 2 the token alone (`catch_all_ref`, whose tag — and so the
+/// payload width — the lowering does not know).
 #[cfg(feature = "compile")]
 fn exception_dispatch_op(
     store: &mut Store,
@@ -1155,10 +1270,21 @@ fn exception_dispatch_op(
         }
         _ => {
             // Consume the parked exception and spill its payload (a matched
-            // catch must not let it escape the body later).
+            // catch must not let it escape the body later). `x` selects what
+            // the clause receives: 0 = the tag payload only (the lowering
+            // reads nothing for a plain `catch`/`catch_all`), 1 = payload then
+            // the exception-reference token (`catch_ref`), 2 = only the token
+            // (`catch_all_ref`, whose tag — and so its payload width — the
+            // lowering does not know).
             let Some(ExecFail::Exception(exn)) = store.pending_error.take() else {
                 return crate::compile::TRAP_NONE;
             };
+            if x == 2 {
+                unsafe {
+                    *scratch = crate::values::REF_EXN_TAG | exn as u64;
+                }
+                return crate::compile::TRAP_NONE;
+            }
             let append_ref = x != 0;
             let Some(exception) = store.exceptions.get(exn) else {
                 return crate::compile::TRAP_NONE;
@@ -2997,7 +3123,7 @@ impl Store {
             termination: None,
             #[cfg(feature = "compile")]
             compile_off: false,
-            #[cfg(feature = "compile")]
+            host_call: None,
             pending_error: None,
             #[cfg(feature = "compile")]
             native_depth: 0,
@@ -3052,6 +3178,85 @@ impl Store {
     #[cfg(feature = "compile")]
     pub fn set_compile(&mut self, enabled: bool) {
         self.compile_off = !enabled;
+    }
+
+    /// Install (or replace, or remove with `None`) the synchronous host-call
+    /// driver. With one installed, compiled bodies call external host functions
+    /// synchronously instead of staying interpreted for host reachability;
+    /// toggling it re-derives that analysis, so bodies become (or stop being)
+    /// compilable under the new rule.
+    pub fn set_host_call(&mut self, call: Option<HostCall>) {
+        let had = self.host_call.is_some();
+        self.host_call = call;
+        #[cfg(feature = "compile")]
+        {
+            if had == self.host_call.is_some() {
+                return;
+            }
+            for instance in &mut self.instances {
+                instance.host_reachable.fill(false);
+            }
+            self.recompute_host_reachability();
+        }
+        #[cfg(not(feature = "compile"))]
+        let _ = had;
+    }
+
+    /// The opaque context the embedder's host-call driver is called with, when
+    /// a driver is installed.
+    pub fn host_call_context(&self) -> Option<u64> {
+        self.host_call.map(|call| call.context)
+    }
+
+    /// Point the installed host-call driver at a (possibly new) embedder
+    /// context; a no-op when no driver is installed.
+    pub fn set_host_call_context(&mut self, context: u64) {
+        if let Some(call) = &mut self.host_call {
+            call.context = context;
+        }
+    }
+
+    /// Park an in-flight wasm exception as the pending error, the way a
+    /// compiled `throw` does: the next `try_table` dispatch, the invocation
+    /// entry, or the synchronous host-call path sees it. Used by the
+    /// synchronous host-call driver.
+    pub fn park_exception(&mut self, exn: usize) {
+        self.pending_error = Some(ExecFail::Exception(exn));
+    }
+
+    /// Run the installed synchronous host-call driver for `token` with `args`
+    /// and the host function's declared results. Returns the results the
+    /// driver wrote, or the failure it left on the store: a parked exception
+    /// ([`Store::park_exception`]) comes back as [`ExecFail::Exception`], so
+    /// the caller unwinds it like a wasm `throw`; a driver that returned
+    /// failure without parking one reports the generic error below.
+    pub fn host_call_sync(&mut self, token: u64, args: &[Value]) -> Result<Vec<Value>, ExecFail> {
+        let Some(host_call) = self.host_call else {
+            return Err(ExecFail::Unsupported(
+                "external host function without a host driver",
+            ));
+        };
+        let ty = self
+            .host_funcs
+            .iter()
+            .find(|host| host.token == Some(token))
+            .map(|host| host.ty.clone())
+            .ok_or(ExecFail::Unsupported("unknown external host function"))?;
+        if ty.params.len() != args.len() {
+            return Err(ExecFail::Unsupported("external host function arity"));
+        }
+        let mut out = Vec::with_capacity(ty.results.len());
+        for result in &ty.results {
+            out.push(default_value(*result)?);
+        }
+        let ok = (host_call.call)(host_call.context, token, args, &mut out);
+        if !ok {
+            if let Some(error) = self.pending_error.take() {
+                return Err(error);
+            }
+            return Err(ExecFail::Unsupported("external host function failed"));
+        }
+        Ok(out)
     }
 
     /// Cut 11 item 14: the lazy compile tier. Returns the compiled entry for
@@ -3357,6 +3562,14 @@ impl Store {
         self_id: usize,
         segment_targets: &std::collections::BTreeMap<u32, Vec<RefValue>>,
     ) -> Vec<bool> {
+        // A synchronous host-call driver makes reaching a host a non-issue:
+        // compiled bodies call it like any other callee, and the interpreter
+        // (reached from a native frame through the call helper's fallback, or
+        // as the entry body) calls it the same way instead of parking — so no
+        // body is held back for host reachability.
+        if self.host_call.is_some() {
+            return vec![false; module.bodies.len()];
+        }
         let imported = module
             .imports
             .iter()
@@ -4340,7 +4553,9 @@ impl Store {
 
     /// Start a resumable run against `target`. An external host target parks
     /// an empty run so [`Store::resume`] delivers its results directly as the
-    /// invocation's; a type-only host target finishes immediately.
+    /// invocation's, or — when a synchronous host-call driver is installed —
+    /// runs the host function right here; a type-only host target finishes
+    /// immediately.
     fn start_target(
         &mut self,
         target: FuncTarget,
@@ -4355,6 +4570,11 @@ impl Store {
                 }
                 match self.host_funcs[id].token {
                     Some(token) => {
+                        // An installed synchronous host-call driver runs the
+                        // imported closure here instead of parking the run.
+                        if self.host_call.is_some() {
+                            return Ok(RunProgress::Finished(self.host_call_sync(token, args)?));
+                        }
                         self.suspended.push(Suspended {
                             stack: Vec::new(),
                             frames: Vec::new(),
@@ -4969,6 +5189,24 @@ impl<'a> Engine<'a> {
                 Ctl::Settled => {}
                 Ctl::Finished(results) => return Ok(RunProgress::Finished(results)),
                 Ctl::Host { token, args } => {
+                    // With a synchronous host-call driver installed the call
+                    // runs right here (the driver may re-enter the engine, so
+                    // no borrow of the store outlives this frame's locals,
+                    // which are just the operand stack and the frames); the
+                    // run only parks when no driver is installed.
+                    if self.store.host_call.is_some() {
+                        match self.store.host_call_sync(token, &args) {
+                            Ok(results) => {
+                                self.stack.extend(results);
+                                continue;
+                            }
+                            Err(ExecFail::Exception(exn)) => match self.unwind(exn)? {
+                                Some(results) => return Ok(RunProgress::Finished(results)),
+                                None => continue,
+                            },
+                            Err(error) => return Err(error),
+                        }
+                    }
                     self.store.suspended.push(Suspended {
                         stack: std::mem::take(&mut self.stack),
                         frames: std::mem::take(&mut self.frames),
@@ -8086,5 +8324,379 @@ mod tests {
         assert_eq!(request.token, 4);
         assert_eq!(request.args, vec![Value::I32(4)]);
         store.resume(Ok(Vec::new())).expect("resume");
+    }
+
+    /// A synchronous host-call driver lets a compiled body call an external
+    /// host function without leaving the native frame: the analysis stops
+    /// holding bodies back and the driver's reply lands in the caller's
+    /// slots.
+    #[cfg(feature = "compile")]
+    #[test]
+    fn a_compiled_body_calls_an_external_host_synchronously() {
+        fn double_driver(_context: u64, _token: u64, args: &[Value], out: &mut [Value]) -> bool {
+            let Value::I32(value) = args[0] else {
+                return false;
+            };
+            out[0] = Value::I32(value * 2);
+            true
+        }
+
+        let bytes = wat::parse_str(
+            r#"
+            (module
+              (import "env" "print" (func $print (param i32) (result i32)))
+              (table 1 funcref)
+              (elem (i32.const 0) $plain)
+              (func $plain (param i32) (result i32) (call $print (local.get 0)))
+              (func (export "run") (param i32) (result i32)
+                (i32.add (call $print (local.get 0)) (i32.const 1)))
+              (func (export "indirect") (param i32) (result i32)
+                (local.get 0) (i32.const 0)
+                (call_indirect (type 0))))
+            "#,
+        )
+        .expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        let mut store = Store::new();
+        store.set_host_call(Some(HostCall {
+            context: 0,
+            call: double_driver,
+        }));
+        let host = store.external_host(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            9,
+        );
+        let mut resolve = |_module: &str, _name: &str| Some(ExternVal::HostFunc(host));
+        let (instance, _) = store
+            .instantiate_deferred(&module, &mut resolve)
+            .expect("instantiate");
+
+        let (compiled, defined, reasons) = store.compile_coverage();
+        assert_eq!(
+            compiled, defined,
+            "a driver unblocks every body: {reasons:?}"
+        );
+
+        let run = store.exported_func(instance, "run").expect("run export");
+        let result = store
+            .invoke(instance, run, &[Value::I32(3)])
+            .expect("run succeeds");
+        assert!(matches!(result.as_slice(), [Value::I32(7)]));
+
+        let indirect = store
+            .exported_func(instance, "indirect")
+            .expect("indirect export");
+        let result = store
+            .invoke(instance, indirect, &[Value::I32(5)])
+            .expect("indirect succeeds");
+        assert!(matches!(result.as_slice(), [Value::I32(10)]));
+    }
+
+    /// A synchronous host call that fails with a parked exception is catchable
+    /// by a compiled `try_table`, exactly like a wasm `throw`.
+    #[cfg(feature = "compile")]
+    #[test]
+    fn a_synchronous_host_exception_is_catchable_in_compiled_code() {
+        struct ThrowDriver {
+            store: *mut Store,
+            tag: usize,
+            throwing: std::cell::Cell<bool>,
+        }
+
+        fn driver(context: u64, _token: u64, args: &[Value], out: &mut [Value]) -> bool {
+            // SAFETY: the test owns the store and the driver for the whole
+            // call; the engine re-derives its own references after this
+            // returns.
+            let driver = unsafe { &*(context as *const ThrowDriver) };
+            if driver.throwing.get() {
+                let store = unsafe { &mut *driver.store };
+                let exn = store.new_exception(driver.tag, vec![Value::I32(5)]);
+                store.park_exception(exn);
+                return false;
+            }
+            out[0] = args[0];
+            true
+        }
+
+        let bytes = wat::parse_str(
+            r#"
+            (module
+              (import "env" "print" (func $print (param i32) (result i32)))
+              (func (export "run") (param i32) (result i32)
+                (block $h
+                  (try_table (catch_all $h)
+                    (drop (call $print (local.get 0)))
+                    (return (i32.const 11)))
+                  (unreachable))
+                (i32.const 22)))
+            "#,
+        )
+        .expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        let mut store = Store::new();
+        let tag = store.tag(FuncType {
+            params: vec![ValType::I32],
+            results: Vec::new(),
+        });
+        let driver_state = ThrowDriver {
+            store: &mut store as *mut Store,
+            tag,
+            throwing: std::cell::Cell::new(true),
+        };
+        store.set_host_call(Some(HostCall {
+            context: &driver_state as *const ThrowDriver as u64,
+            call: driver,
+        }));
+        let host = store.external_host(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            3,
+        );
+        let mut resolve = |_module: &str, _name: &str| Some(ExternVal::HostFunc(host));
+        let (instance, _) = store
+            .instantiate_deferred(&module, &mut resolve)
+            .expect("instantiate");
+        let run = store.exported_func(instance, "run").expect("run export");
+
+        let result = store
+            .invoke(instance, run, &[Value::I32(1)])
+            .expect("the exception is caught");
+        assert!(matches!(result.as_slice(), [Value::I32(22)]));
+
+        // The compiled entry runs once (compiled bodies exercise the driver
+        // synchronously); the interpreter path is covered separately.
+        driver_state.throwing.set(false);
+        let result = store
+            .invoke(instance, run, &[Value::I32(1)])
+            .expect("the host returns normally");
+        assert!(matches!(result.as_slice(), [Value::I32(11)]));
+    }
+
+    /// With a synchronous host-call driver installed the interpreter calls an
+    /// external host function in place too: the run finishes instead of
+    /// parking at the host boundary, and a thrown exception unwinds through
+    /// the interpreter's `try_table` catch. Without a driver the same module
+    /// still parks (the resumable protocol the runtime's host loop drives).
+    #[cfg(feature = "compile")]
+    #[test]
+    fn an_interpreted_body_calls_an_external_host_synchronously() {
+        struct Driver {
+            store: *mut Store,
+            tag: usize,
+            throwing: std::cell::Cell<bool>,
+        }
+
+        fn driver(context: u64, _token: u64, args: &[Value], out: &mut [Value]) -> bool {
+            // SAFETY: the test owns the store and the driver state for the
+            // whole call; the engine re-derives its own references after this
+            // returns.
+            let state = unsafe { &*(context as *const Driver) };
+            if state.throwing.get() {
+                let store = unsafe { &mut *state.store };
+                let exn = store.new_exception(state.tag, vec![Value::I32(5)]);
+                store.park_exception(exn);
+                return false;
+            }
+            let Value::I32(value) = args[0] else {
+                return false;
+            };
+            out[0] = Value::I32(value * 2);
+            true
+        }
+
+        let bytes = wat::parse_str(
+            r#"
+            (module
+              (import "env" "print" (func $print (param i32) (result i32)))
+              (func (export "run") (param i32) (result i32)
+                (call $print (local.get 0)))
+              (func (export "guarded") (param i32) (result i32)
+                (block $h
+                  (try_table (catch_all $h)
+                    (drop (call $print (local.get 0)))
+                    (return (i32.const 11)))
+                  (unreachable))
+                (i32.const 22)))
+            "#,
+        )
+        .expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        let mut store = Store::new();
+        let tag = store.tag(FuncType {
+            params: vec![ValType::I32],
+            results: Vec::new(),
+        });
+        let host = store.external_host(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            4,
+        );
+        let mut resolve = |_module: &str, _name: &str| Some(ExternVal::HostFunc(host));
+        let (instance, _) = store
+            .instantiate_deferred(&module, &mut resolve)
+            .expect("instantiate");
+        let run = store.exported_func(instance, "run").expect("run export");
+        let guarded = store
+            .exported_func(instance, "guarded")
+            .expect("guarded export");
+
+        // No driver yet: the interpreter parks at the host boundary.
+        let parked = store.start(instance, run, &[Value::I32(3)]).expect("parks");
+        assert!(
+            matches!(parked, RunProgress::Host(_)),
+            "parks without a driver"
+        );
+        assert!(store.abandon());
+
+        // Interpreter-forced store with a driver: the host runs in place.
+        store.set_compile(false);
+        let state = Driver {
+            store: &mut store as *mut Store,
+            tag,
+            throwing: std::cell::Cell::new(false),
+        };
+        store.set_host_call(Some(HostCall {
+            context: &state as *const Driver as u64,
+            call: driver,
+        }));
+
+        let progress = store
+            .start(instance, run, &[Value::I32(3)])
+            .expect("finishes");
+        match progress {
+            RunProgress::Finished(values) => {
+                assert!(matches!(values.as_slice(), [Value::I32(6)]), "doubled");
+            }
+            RunProgress::Host(_) => panic!("a driver must not park the run"),
+        }
+
+        state.throwing.set(true);
+        let progress = store
+            .start(instance, guarded, &[Value::I32(1)])
+            .expect("the exception is caught");
+        match progress {
+            RunProgress::Finished(values) => {
+                assert!(matches!(values.as_slice(), [Value::I32(22)]), "caught");
+            }
+            RunProgress::Host(_) => panic!("a driver must not park the run"),
+        }
+        state.throwing.set(false);
+        let progress = store
+            .start(instance, guarded, &[Value::I32(1)])
+            .expect("host returns");
+        match progress {
+            RunProgress::Finished(values) => {
+                assert!(matches!(values.as_slice(), [Value::I32(11)]), "no throw");
+            }
+            RunProgress::Host(_) => panic!("a driver must not park the run"),
+        }
+    }
+
+    /// A compiled `try_table catch_all_ref` delivers the exception reference
+    /// itself (its tag — and so its payload width — is unknown to the lowering,
+    /// so the payload slot must not be mistaken for the reference), and
+    /// `throw_ref` re-raises the same exception: the tag and payload survive.
+    #[cfg(feature = "compile")]
+    #[test]
+    fn a_compiled_catch_all_ref_rethrows_the_same_exception() {
+        let bytes = wat::parse_str(
+            r#"
+            (module
+              (tag $tag (export "tag") (param i32))
+              (func (export "run")
+                (block $outer
+                  (block $inner (result exnref)
+                    (try_table (catch_all_ref $inner)
+                      (i32.const 42)
+                      (throw $tag))
+                    (unreachable))
+                  (throw_ref))))
+            "#,
+        )
+        .expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        let mut store = Store::new();
+        let mut resolve = |_module: &str, _name: &str| None;
+        let (instance, _) = store
+            .instantiate_deferred(&module, &mut resolve)
+            .expect("instantiate");
+        let tag_cell = match store.export(instance, "tag") {
+            Some(ExternVal::Tag(cell)) => cell,
+            other => panic!("tag export: {other:?}"),
+        };
+        let run = store.exported_func(instance, "run").expect("run export");
+        let failure = store
+            .invoke(instance, run, &[])
+            .expect_err("the rethrown exception escapes");
+        assert_eq!(
+            store.compiled_bodies(instance),
+            Some(1),
+            "the body runs compiled"
+        );
+        match failure {
+            ExecFail::Exception(exn) => {
+                assert_eq!(store.exception_tag(exn), Some(tag_cell));
+                assert_eq!(store.exception_args(exn), Some(vec![Value::I32(42)]));
+            }
+            other => panic!("expected the rethrown exception, got {other:?}"),
+        }
+    }
+
+    /// A host function re-exported by a module runs through the installed
+    /// driver as a top-level call target (no wasm frame at all).
+    #[test]
+    fn a_top_level_external_host_target_runs_through_the_driver() {
+        fn double_driver(_context: u64, _token: u64, args: &[Value], out: &mut [Value]) -> bool {
+            let Value::I32(value) = args[0] else {
+                return false;
+            };
+            out[0] = Value::I32(value * 2);
+            true
+        }
+
+        let bytes = wat::parse_str(
+            r#"
+            (module
+              (import "env" "print" (func $print (param i32) (result i32)))
+              (export "print" (func $print)))
+            "#,
+        )
+        .expect("wat");
+        let module = crate::binary::decode(&bytes).expect("decode");
+        let mut store = Store::new();
+        store.set_host_call(Some(HostCall {
+            context: 0,
+            call: double_driver,
+        }));
+        let host = store.external_host(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            1,
+        );
+        let mut resolve = |_module: &str, _name: &str| Some(ExternVal::HostFunc(host));
+        let (instance, _) = store
+            .instantiate_deferred(&module, &mut resolve)
+            .expect("instantiate");
+        let print = store
+            .exported_func(instance, "print")
+            .expect("print export");
+        let progress = store
+            .start(instance, print, &[Value::I32(4)])
+            .expect("finishes");
+        match progress {
+            RunProgress::Finished(values) => {
+                assert!(matches!(values.as_slice(), [Value::I32(8)]), "doubled");
+            }
+            RunProgress::Host(_) => panic!("a driver must not park the run"),
+        }
     }
 }

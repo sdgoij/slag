@@ -1620,6 +1620,29 @@ struct CtlFrame {
 }
 
 /// A lowering context: locals, the operand stack, and the entry pointers.
+/// What a compiled `try_table` catch clause receives besides its tag payload:
+/// nothing (`catch`/`catch_all`), the payload followed by the exception-
+/// reference token (`catch_ref`), or the token alone (`catch_all_ref`, whose
+/// tag — and so the payload width — the lowering does not know).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatchRef {
+    None,
+    AfterPayload,
+    Only,
+}
+
+impl CatchRef {
+    /// The mode-20 helper's `x`: 0 payload only, 1 payload then the token,
+    /// 2 token alone.
+    fn helper_code(self) -> u64 {
+        match self {
+            CatchRef::None => 0,
+            CatchRef::AfterPayload => 1,
+            CatchRef::Only => 2,
+        }
+    }
+}
+
 struct Lowerer<'a> {
     builder: FunctionBuilder<'a>,
     /// The module (block types resolve through its type section).
@@ -3441,19 +3464,18 @@ impl<'a> Lowerer<'a> {
 
     /// Jump to a catch clause's target for a parked exception: consume it via
     /// the payload helper (mode 20, which spills the args as call slots and
-    /// appends the exception-reference token when `append` — a `catch_ref`/
-    /// `catch_all_ref` clause) and load each `params` slot (plus the token) as
-    /// the target's incoming values. The builder ends in the (dead) catch
-    /// block.
+    /// appends the exception-reference token when `ref_mode` asks for one) and
+    /// load each `params` slot (plus the token) as the target's incoming
+    /// values. The builder ends in the (dead) catch block.
     fn emit_parked_catch(
         &mut self,
         frame_idx: usize,
         label: u32,
         params: &[ValType],
-        append: bool,
+        ref_mode: CatchRef,
     ) -> Result<(), String> {
         let mode = self.iconst(types::I64, 20);
-        let append_v = self.iconst(types::I64, i64::from(append));
+        let append_v = self.iconst(types::I64, ref_mode.helper_code() as i64);
         let zero = self.iconst(types::I64, 0);
         let args = [
             self.store,
@@ -3468,7 +3490,8 @@ impl<'a> Lowerer<'a> {
         ];
         let _code = self.raw_helper_call(&args);
         let (target, _arity) = self.catch_target(frame_idx, label)?;
-        let mut payload: Vec<ClifValue> = Vec::with_capacity(params.len() + usize::from(append));
+        let refs = usize::from(ref_mode != CatchRef::None);
+        let mut payload: Vec<ClifValue> = Vec::with_capacity(params.len() + refs);
         let mut word = 0usize;
         for ty in params {
             match ty {
@@ -3489,8 +3512,18 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        if append {
-            let address = self.builder.ins().iadd_imm_s(self.scratch, 8 * word as i64);
+        if ref_mode != CatchRef::None {
+            // `catch_ref` appends the token after the payload; `catch_all_ref`
+            // delivers the token alone, which the helper writes to slot 0
+            // (its tag, and so the payload width, is unknown here).
+            let token_word = match ref_mode {
+                CatchRef::AfterPayload => word,
+                _ => 0,
+            };
+            let address = self
+                .builder
+                .ins()
+                .iadd_imm_s(self.scratch, 8 * token_word as i64);
             let token =
                 self.builder
                     .ins()
@@ -3547,14 +3580,14 @@ impl<'a> Lowerer<'a> {
         for &(frame_idx, ref clause) in candidates {
             match clause {
                 Catch::All { label } => {
-                    self.emit_parked_catch(frame_idx, *label, &[], false)?;
+                    self.emit_parked_catch(frame_idx, *label, &[], CatchRef::None)?;
                     // Nothing later in the chain can match (a `catch_all`
                     // catches every exception); the builder sits in the dead
                     // catch block.
                     return Ok(());
                 }
                 Catch::AllRef { label } => {
-                    self.emit_parked_catch(frame_idx, *label, &[], true)?;
+                    self.emit_parked_catch(frame_idx, *label, &[], CatchRef::Only)?;
                     return Ok(());
                 }
                 Catch::Tag { tag, label } | Catch::TagRef { tag, label } => {
@@ -3567,7 +3600,10 @@ impl<'a> Lowerer<'a> {
                     let is_match = self.builder.ins().icmp(IntCC::NotEqual, flag, zero);
                     self.builder.ins().brif(is_match, matched, &[], next, &[]);
                     self.builder.switch_to_block(matched);
-                    let append = matches!(clause, Catch::TagRef { .. });
+                    let append = match clause {
+                        Catch::TagRef { .. } => CatchRef::AfterPayload,
+                        _ => CatchRef::None,
+                    };
                     self.emit_parked_catch(frame_idx, *label, &params, append)?;
                     self.builder.switch_to_block(next);
                     chain = next;

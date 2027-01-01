@@ -2201,6 +2201,146 @@ impl Trace for AgentRoots {
     }
 }
 
+/// The agent's wasm engine store, still reachable from a synchronous host call.
+///
+/// Compiled wasm calls an imported JS closure without suspending the engine
+/// (the `HostCall` driver): while it runs, the engine holds the store through
+/// a raw pointer inside its native frame, and the JS can reenter the
+/// `WebAssembly` JS-API (`memory.grow`, `memory.buffer`, a `WebAssembly.Global`
+/// read...). A plain `RefCell` would panic on that second borrow, so the
+/// store is *leased* here: [`WasmStore::with_execution`] records the store's
+/// address for the duration of an engine run, and a borrow made from inside
+/// it hands out the leased store instead.
+#[cfg(feature = "wasm")]
+pub struct WasmStore {
+    store: RefCell<wasm::Store>,
+    /// Address of the store while an engine run is executing on the current
+    /// call stack ([`WasmStore::with_execution`]); null otherwise.
+    executing: Cell<*mut wasm::Store>,
+}
+
+/// A read guard for [`WasmStore`]: either the `RefCell` borrow or the store
+/// leased to a native engine run.
+#[cfg(feature = "wasm")]
+pub enum WasmStoreRef<'a> {
+    Guard(Ref<'a, wasm::Store>),
+    Leased(&'a wasm::Store),
+}
+
+#[cfg(feature = "wasm")]
+impl std::ops::Deref for WasmStoreRef<'_> {
+    type Target = wasm::Store;
+
+    fn deref(&self) -> &wasm::Store {
+        match self {
+            WasmStoreRef::Guard(guard) => guard,
+            WasmStoreRef::Leased(store) => store,
+        }
+    }
+}
+
+/// A write guard for [`WasmStore`]: either the `RefCell` borrow or the store
+/// leased to a native engine run.
+#[cfg(feature = "wasm")]
+pub enum WasmStoreRefMut<'a> {
+    Guard(RefMut<'a, wasm::Store>),
+    Leased(&'a mut wasm::Store),
+}
+
+#[cfg(feature = "wasm")]
+impl std::ops::Deref for WasmStoreRefMut<'_> {
+    type Target = wasm::Store;
+
+    fn deref(&self) -> &wasm::Store {
+        match self {
+            WasmStoreRefMut::Guard(guard) => guard,
+            WasmStoreRefMut::Leased(store) => store,
+        }
+    }
+}
+
+#[cfg(feature = "wasm")]
+impl std::ops::DerefMut for WasmStoreRefMut<'_> {
+    fn deref_mut(&mut self) -> &mut wasm::Store {
+        match self {
+            WasmStoreRefMut::Guard(guard) => guard,
+            WasmStoreRefMut::Leased(store) => store,
+        }
+    }
+}
+
+#[cfg(feature = "wasm")]
+impl WasmStore {
+    pub fn new(store: wasm::Store) -> Self {
+        Self {
+            store: RefCell::new(store),
+            executing: Cell::new(std::ptr::null_mut()),
+        }
+    }
+
+    /// The store's address while the engine leases it on this call stack, if
+    /// a run is executing right now.
+    fn leased_ptr(&self) -> Option<*mut wasm::Store> {
+        let ptr = self.executing.get();
+        if ptr.is_null() { None } else { Some(ptr) }
+    }
+
+    /// Borrow the store for reading; a reentrant borrow from inside a leased
+    /// run receives the leased store.
+    pub fn borrow(&self) -> WasmStoreRef<'_> {
+        match self.store.try_borrow() {
+            Ok(guard) => WasmStoreRef::Guard(guard),
+            Err(_) => match self.leased_ptr() {
+                // SAFETY: `ptr` is the store's own address, recorded by
+                // `with_execution` for the whole dynamic extent of the run
+                // (the store is a field of the agent, which does not move
+                // while a run holds it). The engine keeps no live reference to
+                // the store across a host call — it re-derives one from its
+                // raw pointer afterwards — so handing the same storage to a
+                // reentrant JS-API call aliases nothing.
+                Some(ptr) => WasmStoreRef::Leased(unsafe { &*ptr }),
+                // No run leases the store: report the ordinary borrow failure.
+                None => WasmStoreRef::Guard(self.store.borrow()),
+            },
+        }
+    }
+
+    /// Borrow the store for writing; a reentrant borrow from inside a leased
+    /// run receives the leased store.
+    pub fn borrow_mut(&self) -> WasmStoreRefMut<'_> {
+        match self.store.try_borrow_mut() {
+            Ok(guard) => WasmStoreRefMut::Guard(guard),
+            Err(_) => match self.leased_ptr() {
+                // SAFETY: as in `borrow`; the engine holds no live reference
+                // across a host call, and the engine-side call that resumes
+                // after the host call re-derives its reference from its raw
+                // pointer.
+                Some(ptr) => WasmStoreRefMut::Leased(unsafe { &mut *ptr }),
+                // No run leases the store: report the ordinary borrow failure.
+                None => WasmStoreRefMut::Guard(self.store.borrow_mut()),
+            },
+        }
+    }
+
+    /// Run `f` with the engine holding the store, recording the store's
+    /// address for the duration so a JS host function that reenters the
+    /// `WebAssembly` JS-API reaches the same store instead of panicking on the
+    /// borrow. Nested runs (a host call back into a wasm export) land on the
+    /// same address.
+    pub fn with_execution<R>(&self, f: impl FnOnce(&mut wasm::Store) -> R) -> R {
+        let mut guard = self.borrow_mut();
+        let ptr: *mut wasm::Store = match &mut guard {
+            WasmStoreRefMut::Guard(guard) => &mut **guard as *mut wasm::Store,
+            WasmStoreRefMut::Leased(store) => *store as *mut wasm::Store,
+        };
+        let previous = self.executing.replace(ptr);
+        let store: &mut wasm::Store = &mut guard;
+        let result = f(store);
+        self.executing.set(previous);
+        result
+    }
+}
+
 pub struct Agent {
     /// The collector-visible root containers; see [`AgentRoots`].
     pub(crate) roots: Rc<AgentRoots>,
@@ -2565,7 +2705,7 @@ pub struct Agent {
     /// The shared wasm engine store every `WebAssembly.Instance` in this
     /// agent instantiates into (so imports alias cells across instances).
     #[cfg(feature = "wasm")]
-    pub wasm_store: std::cell::RefCell<wasm::Store>,
+    pub wasm_store: WasmStore,
     /// Exported-function wrappers: function id -> engine (instance, index).
     #[cfg(feature = "wasm")]
     pub wasm_exports: std::collections::HashMap<u64, (usize, usize)>,
@@ -2602,6 +2742,12 @@ pub struct Agent {
     /// The next externref host token (monotonic within the agent).
     #[cfg(feature = "wasm")]
     pub wasm_extern_seq: u32,
+    /// A machine-level failure from the synchronous wasm host-call driver (a
+    /// conversion error with no thrown JS value): the invocation that started
+    /// the run surfaces it unchanged instead of the engine's generic pending
+    /// error.
+    #[cfg(feature = "wasm")]
+    pub wasm_host_failure: Option<JsError>,
     /// The nesting depth of class field initializers currently evaluating.
     /// A direct eval inside one applies the "Eval Inside Initializer" early
     /// errors (spec 19.2.1.1): `arguments` is a SyntaxError there.
@@ -3323,9 +3469,18 @@ impl Agent {
             #[cfg(feature = "wasm")]
             wasm_modules: std::collections::HashMap::new(),
             #[cfg(feature = "wasm")]
-            wasm_store: std::cell::RefCell::new(wasm::Store::with_termination(
-                std::sync::Arc::clone(&termination),
-            )),
+            wasm_store: {
+                let mut store = wasm::Store::with_termination(std::sync::Arc::clone(&termination));
+                // The synchronous host-call driver: compiled (and
+                // interpreter-reached) wasm bodies call an imported JS closure
+                // in place instead of parking the run, with the agent as its
+                // context (repointed at each invocation).
+                store.set_host_call(Some(wasm::HostCall {
+                    context: 0,
+                    call: crate::builtins::wasm::host_call,
+                }));
+                WasmStore::new(store)
+            },
             #[cfg(feature = "wasm")]
             wasm_exports: std::collections::HashMap::new(),
             #[cfg(feature = "wasm")]
@@ -3344,6 +3499,8 @@ impl Agent {
             wasm_exceptions: std::collections::HashMap::new(),
             #[cfg(feature = "wasm")]
             wasm_extern_seq: 0,
+            #[cfg(feature = "wasm")]
+            wasm_host_failure: None,
             field_initializer_depth: 0,
             realm_count: std::cell::Cell::new(0),
             realm_global_env: std::cell::Cell::new(None),

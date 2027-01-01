@@ -2970,8 +2970,7 @@ fn instantiate_module(
 
     // Instantiate in the engine store (one borrow window), then collect the
     // exports (another). All store access ends before any agent work below.
-    let instantiated = {
-        let mut store = agent.wasm_store.borrow_mut();
+    let instantiated = wasm_step(agent, |store| {
         store.instantiate(module, &mut |module_name: &str, name: &str| {
             resolutions
                 .iter()
@@ -2980,7 +2979,7 @@ fn instantiate_module(
                 })
                 .map(|(_, value)| *value)
         })
-    };
+    });
     let instance_id = match instantiated {
         Ok(id) => id,
         Err(error) => {
@@ -3454,6 +3453,121 @@ fn run_failure(agent: &mut Agent, fail: wasm::ExecFail) -> Result<JsError, JsErr
     }
 }
 
+/// Run one engine step (`start`, `resume`, `instantiate`) with the store
+/// leased to reentrant JS-API access and the synchronous host-call driver
+/// pointed at `agent`. While the engine executes a wasm body it calls an
+/// imported JS closure in place through the driver; that JS may reenter the
+/// `WebAssembly` JS-API (`memory.grow`, `memory.buffer`, a `Global`, another
+/// export), and the lease lets those reach the same store and the same
+/// agent.
+fn wasm_step<R>(agent: &mut Agent, step: impl FnOnce(&mut wasm::Store) -> R) -> R {
+    let context = std::ptr::from_mut(agent) as u64;
+    agent.wasm_store.with_execution(|store| {
+        store.set_host_call_context(context);
+        step(store)
+    })
+}
+
+/// The synchronous host-call driver: the engine calls this when wasm invokes
+/// an imported JS closure, from a compiled native frame (via `wasm::HostCall`)
+/// or from the interpreter. `context` is the address of the `Agent` that
+/// started the run (set by [`wasm_step`]). The closure runs exactly as the
+/// resumable loop in `invoke_export` runs it; on a JS throw the exception is
+/// parked on the store so a matching `try_table` can catch it, and a
+/// machine-level failure is stashed on the agent for the invocation to surface
+/// unchanged. `false` tells the engine the call failed.
+pub(crate) fn host_call(
+    context: u64,
+    token: u64,
+    args: &[WasmValue],
+    out: &mut [WasmValue],
+) -> bool {
+    // SAFETY: `context` is the `&mut Agent` that started the run (see
+    // `wasm_step`), which stays alive and uniquely borrowed for this whole
+    // invocation; the engine holds no reference to the agent across the call
+    // and re-derives its own store reference from its raw pointer afterwards.
+    let agent = unsafe { &mut *(context as *mut Agent) };
+    let reply = (|| -> Result<Vec<WasmValue>, JsError> {
+        let (function, fty) = agent
+            .roots
+            .wasm_host_functions
+            .borrow()
+            .get(&token)
+            .map(|(function, fty)| (*function, fty.clone()))
+            .ok_or_else(|| {
+                JsError::new(ErrorKind::TypeError, "unknown wasm host function".into())
+            })?;
+        let mut js_args = Vec::with_capacity(args.len());
+        for value in args {
+            js_args.push(wasm_result(agent, *value)?);
+        }
+        let value = crate::function::call(agent, &function, Value::Undefined, &js_args)?;
+        js_function_results(agent, &fty, &value)
+    })();
+    match reply {
+        Ok(results) => {
+            for (slot, value) in out.iter_mut().zip(results) {
+                *slot = value;
+            }
+            true
+        }
+        Err(error) => {
+            park_host_failure(agent, error);
+            false
+        }
+    }
+}
+
+/// Park a failed synchronous host call. A thrown JS value becomes an in-flight
+/// wasm exception on the store, by the same rule the resumable path applies to
+/// a host-function throw: a `WebAssembly.Exception` keeps its own tag, any
+/// other value is wrapped in `WebAssembly.JSTag` as an externref payload, so a
+/// matching `try_table` catch (or `catch_all`) intercepts it and an escaping
+/// exception rethrows the original JS value with its identity preserved. A
+/// machine-level error (no thrown value) is stashed on the agent so the
+/// invocation surfaces it unchanged.
+fn park_host_failure(agent: &mut Agent, error: JsError) {
+    let Some(value) = error.value else {
+        agent.wasm_host_failure = Some(error);
+        return;
+    };
+    let exception = match value.kind() {
+        ValueKind::Object(object) => agent
+            .wasm_exceptions
+            .get(&object.id())
+            .map(|(cell, args)| (*cell, args.clone())),
+        _ => None,
+    };
+    let (cell, args) = match exception {
+        Some(exception) => exception,
+        None => {
+            let cell = match js_tag_cell(agent) {
+                Ok(cell) => cell,
+                Err(error) => {
+                    agent.wasm_host_failure = Some(error);
+                    return;
+                }
+            };
+            let payload = match to_externref(agent, value) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    agent.wasm_host_failure = Some(error);
+                    return;
+                }
+            };
+            (cell, vec![WasmValue::Ref(payload)])
+        }
+    };
+    let mut store = agent.wasm_store.borrow_mut();
+    let exn = store.new_exception(cell, args);
+    agent
+        .roots
+        .wasm_js_exceptions
+        .borrow_mut()
+        .insert(exn, value);
+    store.park_exception(exn);
+}
+
 /// Call an exported wasm function from JS: flush the memory buffers in,
 /// convert the arguments by the function's declared type, run it through the
 /// resumable driver (parking at every external host function — a JS closure
@@ -3484,15 +3598,15 @@ fn invoke_export(
         let argument = args.get(position).unwrap_or(&Value::Undefined);
         wasm_args.push(wasm_arg(agent, param, argument)?);
     }
-    let mut progress = {
-        let mut store = agent.wasm_store.borrow_mut();
-        store.start(instance, index, &wasm_args)
-    };
+    let mut progress = wasm_step(agent, |store| store.start(instance, index, &wasm_args));
     let results = loop {
         let step = match progress {
             Ok(step) => step,
             Err(fail) => {
                 memory_buffers_reconcile(agent)?;
+                if let Some(error) = agent.wasm_host_failure.take() {
+                    return Err(error);
+                }
                 return Err(run_failure(agent, fail)?);
             }
         };
@@ -3522,10 +3636,7 @@ fn invoke_export(
                 match reply {
                     Ok((value, fty)) => {
                         let wasm_results = js_function_results(agent, &fty, &value)?;
-                        progress = {
-                            let mut store = agent.wasm_store.borrow_mut();
-                            store.resume(Ok(wasm_results))
-                        };
+                        progress = wasm_step(agent, |store| store.resume(Ok(wasm_results)));
                     }
                     Err(error) => {
                         // A JS exception thrown by the imported function. A
@@ -3549,14 +3660,17 @@ fn invoke_export(
                                         .get(&object.id())
                                         .map(|(cell, args)| (*cell, args.clone()))
                                         .expect("just checked");
-                                    let mut store = agent.wasm_store.borrow_mut();
-                                    let exn = store.new_exception(cell, args);
+                                    let exn = {
+                                        let mut store = agent.wasm_store.borrow_mut();
+                                        store.new_exception(cell, args)
+                                    };
                                     agent
                                         .roots
                                         .wasm_js_exceptions
                                         .borrow_mut()
                                         .insert(exn, value);
-                                    progress = store.resume_exception(exn);
+                                    progress =
+                                        wasm_step(agent, |store| store.resume_exception(exn));
                                 }
                                 _ => {
                                     // Wrap the arbitrary JS value in the JS
@@ -3564,19 +3678,21 @@ fn invoke_export(
                                     let cell = js_tag_cell(agent)?;
                                     let payload = to_externref(agent, value)?;
                                     let args = vec![WasmValue::Ref(payload)];
-                                    let mut store = agent.wasm_store.borrow_mut();
-                                    let exn = store.new_exception(cell, args);
+                                    let exn = {
+                                        let mut store = agent.wasm_store.borrow_mut();
+                                        store.new_exception(cell, args)
+                                    };
                                     agent
                                         .roots
                                         .wasm_js_exceptions
                                         .borrow_mut()
                                         .insert(exn, value);
-                                    progress = store.resume_exception(exn);
+                                    progress =
+                                        wasm_step(agent, |store| store.resume_exception(exn));
                                 }
                             },
                             None => {
-                                let mut store = agent.wasm_store.borrow_mut();
-                                store.abandon();
+                                agent.wasm_store.borrow_mut().abandon();
                                 return Err(error);
                             }
                         }
@@ -4553,6 +4669,112 @@ mod tests {
                     " return i.exports.run() === 42; }})()"
                 ),
                 readmem = readmem,
+            ),
+        );
+    }
+
+    /// A host function that grows the module's memory mid-run: the JS-API
+    /// `memory.grow` reenters the store the engine is executing on (the
+    /// synchronous host-call driver leases it), and the running wasm body's
+    /// memory view is refreshed when the host call returns, so its write to
+    /// the new page lands in the grown memory.
+    #[test]
+    fn a_host_function_grows_memory_mid_run() {
+        let mut context = Context::new().unwrap();
+        let grower = wat_module_bytes(concat!(
+            "(module",
+            "  (import \"js\" \"mem\" (memory 1))",
+            "  (import \"js\" \"grow\" (func $grow (param i32) (result i32)))",
+            "  (func (export \"run\") (param i32) (result i32)",
+            "    (local $old i32)",
+            "    (local.set $old (call $grow (local.get 0)))",
+            "    (i32.store (i32.const 65536) (i32.const 42))",
+            "    (local.get $old)))"
+        ));
+        eval_true(
+            &mut context,
+            &format!(
+                concat!(
+                    "(function(){{ const mem = new WebAssembly.Memory({{ initial: 1 }});",
+                    " const i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({grower})),",
+                    "   {{ js: {{ mem, grow: (delta) => mem.grow(delta) }} }});",
+                    " if (i.exports.run(1) !== 1) return false;",
+                    " if (mem.buffer.byteLength !== 131072) return false;",
+                    " return new Uint32Array(mem.buffer)[65536 / 4] === 42; }})()"
+                ),
+                grower = grower,
+            ),
+        );
+    }
+
+    /// A JS exception parked by the host driver, caught by `catch_all_ref` and
+    /// re-raised with `throw_ref`: the escaping exception still carries the
+    /// original JS value's identity, whether wasm runs compiled or interpreted.
+    #[test]
+    fn a_rethrown_host_exception_keeps_the_js_value() {
+        let mut context = Context::new().unwrap();
+        let module = wat_module_bytes(concat!(
+            "(module",
+            "  (import \"module\" \"fn\" (func $fn))",
+            "  (func (export \"catch_and_rethrow\") (result externref)",
+            "    (block $outer",
+            "      (block $inner (result exnref)",
+            "        (try_table (catch_all_ref $inner)",
+            "          (call $fn))",
+            "        (br 1))",
+            "      (throw_ref))",
+            "    (ref.null extern)))"
+        ));
+        eval_true(
+            &mut context,
+            &format!(
+                concat!(
+                    "(function(){{ const error = new Error('thrown');",
+                    " const i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module})),",
+                    "   {{ module: {{ fn: () => {{ throw error; }} }} }});",
+                    " try {{ i.exports.catch_and_rethrow(); return false; }}",
+                    " catch (e) {{ return e === error; }} }})()"
+                ),
+                module = module,
+            ),
+        );
+    }
+
+    /// A JS exception thrown by a host function called from wasm: a `try_table`
+    /// `catch_all` intercepts it (the parked wasm-jtag exception unwinds like a
+    /// `throw`), and when wasm does not catch it the original JS value escapes
+    /// with its identity preserved.
+    #[test]
+    fn host_throws_are_catchable_by_try_table() {
+        let mut context = Context::new().unwrap();
+        let module = wat_module_bytes(concat!(
+            "(module",
+            "  (import \"js\" \"boom\" (func $boom))",
+            "  (func (export \"guarded\") (result i32)",
+            "    (block $h",
+            "      (try_table (catch_all $h)",
+            "        (call $boom)",
+            "        (return (i32.const 11)))",
+            "      (unreachable))",
+            "    (i32.const 22))",
+            "  (func (export \"bare\") (result i32)",
+            "    (call $boom)",
+            "    (i32.const 1)))"
+        ));
+        eval_true(
+            &mut context,
+            &format!(
+                concat!(
+                    "(function(){{ const thrown = new TypeError('boom'); let shouldThrow = true;",
+                    " const i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module})),",
+                    "   {{ js: {{ boom: () => {{ if (shouldThrow) throw thrown; }} }} }});",
+                    " if (i.exports.guarded() !== 22) return false;",
+                    " shouldThrow = false;",
+                    " if (i.exports.guarded() !== 11) return false;",
+                    " shouldThrow = true;",
+                    " try {{ i.exports.bare(); return false; }} catch (e) {{ return e === thrown; }} }})()"
+                ),
+                module = module,
             ),
         );
     }
