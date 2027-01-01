@@ -208,6 +208,7 @@ fn frame_scope(frame_size: usize, arity: usize, tdz_store: Vec<bool>) -> ScopeIn
         slots: HashMap::new(),
         tdz_store,
         shadow_slots: HashMap::new(),
+        tdz_reset_scopes: HashSet::new(),
         shadowed_catch_params: HashSet::new(),
         context_names: Vec::new(),
         context_tdz: Vec::new(),
@@ -3403,4 +3404,100 @@ fn a_lexical_shadowing_an_env_reference_keeps_the_body_certified() {
         .run_script(&format!("({script})()"))
         .expect("the call");
     assert_eq!(result.as_number(), Some(14.0));
+}
+
+/// A block-scoped lexical whose TDZ read is observable re-arms the marker at
+/// every entry of the block: the certified frame arms it once
+/// (`fill_tdz_and_args`), so a re-entered loop body (or switch case, or
+/// catch) would otherwise read the value the previous execution left behind
+/// instead of throwing.
+#[test]
+fn a_reentered_block_rearms_the_tdz_marker() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let script = "(function () {
+         let r = 'none';
+         for (let k = 0; k < 3; k++) {
+             if (k > 0) r = x;
+             let x = 1;
+         }
+         return r;
+     })";
+    let value = agent.run_script(script).expect("the script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let certified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_some());
+    assert!(certified, "the re-entered-block shape must certify");
+    let error = agent
+        .run_script(&format!("({script})()"))
+        .expect_err("the TDZ read must throw on every iteration");
+    assert_eq!(error.kind, crux::ErrorKind::ReferenceError);
+}
+
+/// A `switch` block's bindings are in TDZ in a case entered directly (its
+/// case consequents do not run in source order), so the switch re-arms the
+/// marker at every entry too.
+#[test]
+fn a_reentered_switch_block_rearms_the_tdz_marker() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let script = "(function () {
+         let r = 'none';
+         for (let v = 1; v <= 2; v++) {
+             switch (v) {
+                 case 1: let x = 5; r = x; break;
+                 case 2: r = x; break;
+             }
+         }
+         return r;
+     })";
+    let error = agent
+        .run_script(&format!("({script})()"))
+        .expect_err("the second case must see its owner binding in TDZ");
+    assert_eq!(error.kind, crux::ErrorKind::ReferenceError);
+}
+
+/// A block whose bindings are only read after their declarations needs no
+/// re-arm: the certified body stays free of `ResetTdz` and runs the plain
+/// slot stores.
+#[test]
+fn a_block_without_a_tdz_read_emits_no_reset() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let script = "(function () {
+         let n = 0;
+         for (let k = 0; k < 5; k++) {
+             let x = k * 2;
+             n += x;
+         }
+         return n;
+     })";
+    let value = agent.run_script(script).expect("the script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let (certified, reset) = {
+        let record = agent
+            .ecma_function(&function.id())
+            .expect("the function record");
+        let ir = record.ir.as_ref().expect("compiled body");
+        (
+            ir.scope.is_some(),
+            ir.steps
+                .iter()
+                .any(|step| matches!(step, Step::ResetTdz { .. })),
+        )
+    };
+    assert!(certified, "the loop body must certify");
+    assert!(!reset, "a block with no TDZ read must not pay a re-arm");
+    let result = agent
+        .run_script(&format!("({script})()"))
+        .expect("the call");
+    assert_eq!(result.as_number(), Some(20.0));
 }

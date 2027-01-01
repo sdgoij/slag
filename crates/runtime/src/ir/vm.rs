@@ -8058,6 +8058,11 @@ impl Vm {
                     let value = self.pop();
                     *self.frame_get_mut(*slot) = value;
                 }
+                Step::ResetTdz { slots } => {
+                    for slot in slots {
+                        *self.frame_get_mut(*slot) = Value::uninitialized();
+                    }
+                }
                 Step::UpdateLocal { slot, op, prefix } => {
                     let old = *self.frame_get(*slot);
                     if old.is_uninitialized() {

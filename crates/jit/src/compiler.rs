@@ -8018,6 +8018,19 @@ impl<'a> Lowerer<'a> {
                 self.store_slot(*slot, value);
                 self.fall_through(index);
             }
+            Step::ResetTdz { slots } => {
+                // The uninitialized marker is a plain bit pattern (`Value::
+                // uninitialized()`), so re-arming a slot is one immediate
+                // store per slot with no helper call.
+                let marker = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, Value::uninitialized().bits() as i64);
+                for slot in slots {
+                    self.store_slot(*slot, marker);
+                }
+                self.fall_through(index);
+            }
             Step::Inc { slot } => {
                 self.emit_update(*slot, UpdateOp::Increment, false, false, index)?
             }

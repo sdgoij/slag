@@ -256,6 +256,16 @@ pub enum Step {
     InitLocal {
         slot: usize,
     },
+    /// Re-arm the TDZ marker on every listed frame slot: the compiled entry
+    /// of a block whose own binding is read before its declaration (the
+    /// scope's TDZ read), so a re-entered block throws on the read again
+    /// instead of reading the value the previous execution left behind. The
+    /// frame is armed at entry only (`fill_tdz_and_args`), which is enough
+    /// for the body's own top-level bindings but not for a block a loop,
+    /// `switch` or `catch` re-enters.
+    ResetTdz {
+        slots: Vec<usize>,
+    },
     /// The statement-position compound update of a frame slot — `for
     /// (...; ...; j += i)`, the general loop path's counterpart of
     /// `FastLoopHead`'s `inc` for a counter the fast-loop gate rejects:
@@ -1996,6 +2006,13 @@ pub struct ScopeInfo {
     /// resolves to it), so its initializer must not overwrite the live binding
     /// the flat map still points at.
     pub shadow_slots: HashMap<(u32, u32), usize>,
+    /// The spans of the scopes (a `Block`'s, a `switch` statement's, a catch
+    /// body's) that reference one of their own bindings before its
+    /// declaration. The frame arms those slots once at entry, so the compiled
+    /// block emits `ResetTdz` at its entry: a re-entered block (a loop body,
+    /// a `switch` case, a catch) throws on the TDZ read again instead of
+    /// reading the value the previous execution left behind.
+    pub tdz_reset_scopes: HashSet<(u32, u32)>,
     /// The catch parameters left unbound for the same reason: binding one would
     /// clobber the shadowed binding's slot, so `CatchBind` — the interpreter's
     /// arm and the JIT's `catch_bind` helper — skips the write.

@@ -146,6 +146,7 @@ pub fn tag(step: &Step) -> Bucket {
         | Step::StoreLocal { .. }
         | Step::FusedStoreLocal { .. }
         | Step::InitLocal { .. }
+        | Step::ResetTdz { .. }
         | Step::Inc { .. }
         | Step::Dec { .. } => Bucket::Local,
 
@@ -289,7 +290,7 @@ pub fn tag(step: &Step) -> Bucket {
 /// needs the per-variant counts per row, which the bucket histogram cannot
 /// give.
 #[cfg(feature = "step-stats")]
-pub const VARIANT_COUNT: usize = 240;
+pub const VARIANT_COUNT: usize = 241;
 
 /// The variant names, indexed like [`variant_index`].
 #[cfg(feature = "step-stats")]
@@ -534,6 +535,7 @@ pub const VARIANT_NAMES: [&str; VARIANT_COUNT] = [
     "ConstructFast",
     "DeferArguments",
     "AddChain",
+    "ResetTdz",
 ];
 
 /// The index [`count_step`] counts `step` under. The match is exhaustive,
@@ -781,6 +783,7 @@ pub fn variant_index(step: &Step) -> usize {
         Step::ConstructFast { .. } => 237,
         Step::DeferArguments => 238,
         Step::AddChain { .. } => 239,
+        Step::ResetTdz { .. } => 240,
     }
 }
 

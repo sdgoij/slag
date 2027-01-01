@@ -457,6 +457,50 @@ impl Compiler {
         }
     }
 
+    /// Emit the block-entry TDZ re-arm for `stmts` when the scan saw a
+    /// pre-declaration read of one of the block's own bindings (`scope_span` is
+    /// the block's span): every `let`/`const` the block declares that is a
+    /// TDZ-marked slot is set back to the uninitialized marker, so a
+    /// re-entered block throws on the read again. A certified body only (the
+    /// environment path re-creates its block bindings per entry).
+    fn emit_tdz_reset(&mut self, scope_span: (u32, u32), stmts: &[Stmt]) {
+        let Some(scope) = self.scope.as_ref() else {
+            return;
+        };
+        if !scope.tdz_reset_scopes.contains(&scope_span) {
+            return;
+        }
+        let mut slots: Vec<usize> = Vec::new();
+        for stmt in stmts {
+            if let StmtKind::VarDecl { kind, decls, .. } = &stmt.kind
+                && *kind != VarDeclKind::Var
+            {
+                for decl in decls {
+                    let mut names = Vec::new();
+                    crate::script::bound_names(&decl.pattern, &mut names);
+                    for name in names {
+                        let atom = crux::intern_utf8(&name.to_string_lossy());
+                        let slot = self
+                            .shadow_slot_of(atom)
+                            .or_else(|| self.scope.as_ref().and_then(|scope| scope.slot_of(atom)));
+                        if let Some(slot) = slot
+                            && self
+                                .scope
+                                .as_ref()
+                                .is_some_and(|scope| scope.tdz_store.get(slot) == Some(&true))
+                            && !slots.contains(&slot)
+                        {
+                            slots.push(slot);
+                        }
+                    }
+                }
+            }
+        }
+        if !slots.is_empty() {
+            self.emit(Step::ResetTdz { slots });
+        }
+    }
+
     /// Run `body` inside a shadow scope: its `overrides` resolve their names
     /// to the shadow slots for the duration of the scope.
     fn in_shadow_scope<R>(
@@ -1969,7 +2013,11 @@ impl Compiler {
     /// the interior alone (see `compile_for_body`).
     fn compile_block_contents(&mut self, block: &Block) -> Result<(), JsError> {
         let overrides = self.shadow_overrides(&block.stmts);
-        self.in_shadow_scope(overrides, |this| this.compile_block_body(block))
+        let span = (block.span.start, block.span.end);
+        self.in_shadow_scope(overrides, |this| {
+            this.emit_tdz_reset(span, &block.stmts);
+            this.compile_block_body(block)
+        })
     }
 
     fn compile_block_body(&mut self, block: &Block) -> Result<(), JsError> {
@@ -2476,7 +2524,7 @@ impl Compiler {
             StmtKind::Switch {
                 discriminant,
                 cases,
-            } => self.compile_switch(discriminant, cases)?,
+            } => self.compile_switch(discriminant, cases, stmt.span)?,
             StmtKind::Try {
                 block,
                 handler,
@@ -4754,7 +4802,12 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_switch(&mut self, discriminant: &Expr, cases: &[SwitchCase]) -> Result<(), JsError> {
+    fn compile_switch(
+        &mut self,
+        discriminant: &Expr,
+        cases: &[SwitchCase],
+        span: crux::span::Span,
+    ) -> Result<(), JsError> {
         self.emit(Step::ResetCompletion);
         self.compile_expr(discriminant)?;
         self.emit(Step::SwitchDisc);
@@ -4778,6 +4831,18 @@ impl Compiler {
             self.scope_count += 1;
         }
         self.emit(Step::ListBegin);
+        // The switch block's bindings exist (in TDZ) from here on: re-arm the
+        // marker before the case dispatch, which jumps straight to a case
+        // label and so would skip anything emitted after the tests. Resolved
+        // under the case scope's shadow overrides, which the tests themselves
+        // must not see (the scan rejects a test that reaches a case binding).
+        {
+            let switch_span = (span.start, span.end);
+            let overrides = self.shadow_overrides(&all_stmts);
+            self.in_shadow_scope(overrides, |this| {
+                this.emit_tdz_reset(switch_span, &all_stmts)
+            });
+        }
         let end_label = self.new_label();
         let default_label = self.new_label();
         self.scope_stack.push(Scope::Switch {
@@ -4892,7 +4957,9 @@ impl Compiler {
                 0
             };
             let catch_overrides = self.shadow_overrides(&handler.body.stmts);
+            let catch_span = (handler.body.span.start, handler.body.span.end);
             self.in_shadow_scope(catch_overrides, |this| {
+                this.emit_tdz_reset(catch_span, &handler.body.stmts);
                 this.compile_statements(&handler.body.stmts)
             })?;
             self.tail_safe_depth = saved_safe;
@@ -9863,6 +9930,9 @@ pub(crate) fn steps_are_leaf(steps: &[Step]) -> bool {
                 | Step::CreateArguments { .. }
                 | Step::DeferArguments
                 | Step::AddChain { .. }
+                // The TDZ re-arm of a block entry has no leaf form: it
+                // declines the leaf lane and runs on the general path.
+                | Step::ResetTdz { .. }
         ) && !string_literal_step_reads_body(step)
             // An ACTIVE builder loop must not be leaf-inlined (its
             // builder lives on the running Vm); the inert placeholder
@@ -12130,6 +12200,7 @@ fn analyze_scope(function: &EcmaFunction) -> Option<ScopeInfo> {
         slots: scan.slots,
         tdz_store: scan.tdz,
         shadow_slots: scan.shadow_slots,
+        tdz_reset_scopes: scan.tdz_reset_scopes,
         shadowed_catch_params: scan.shadowed_catch_params,
         context_names: scan.context_names,
         context_tdz: scan.context_tdz,
@@ -13433,6 +13504,16 @@ struct ShadowFrame {
     /// one of them before its declaration is the scope's own TDZ read, not an
     /// environment read.
     bound: HashSet<crux::AtomId>,
+    /// The scope's source span (the `Block`'s, the `switch` statement's, the
+    /// catch body's): the id the compiler keys the block-entry TDZ re-arm on.
+    /// `None` for a `for` head scope, whose declarators run once before any
+    /// reference and so never needs the re-arm.
+    span: Option<(u32, u32)>,
+    /// Whether a reference to one of this scope's own bindings was scanned
+    /// before its declaration. That TDZ read is observable again on every
+    /// re-entry of the block, so the compiled block re-arms the marker at
+    /// entry (`tdz_reset_scopes`).
+    needs_tdz_reset: bool,
 }
 
 /// The frame layout under construction: the flat name→slot map (safe
@@ -13461,6 +13542,10 @@ struct FastScopeScan {
     /// ([`FastScopeScan::reclaim_slot`]), and closing a scope whose
     /// declarations own it sets it again.
     retired: HashSet<crux::AtomId>,
+    /// The spans of the scopes whose TDZ read was seen before the binding's
+    /// declaration (a `ShadowFrame::needs_tdz_reset` frame at close): the
+    /// compiler emits a block-entry `ResetTdz` for these.
+    tdz_reset_scopes: HashSet<(u32, u32)>,
     /// The names referenced while no slot/context binding of that name was
     /// live (an env/global read at that point). A lexical declaration that
     /// later claims the flat map's slot for one of these names would make the
@@ -13590,13 +13675,15 @@ impl FastScopeScan {
     /// lexical declarations shadow — a live binding of the enclosing body
     /// already owns the flat slot for each, so the declaration cannot have its
     /// own and a reference to it inside the scope must bail.
-    fn open_scope(&mut self, stmts: &[Stmt]) {
+    fn open_scope(&mut self, stmts: &[Stmt], span: Option<(u32, u32)>) {
         let shadowed = self.shadowed_by(stmts);
         self.block_names_stack.push(HashSet::new());
         self.shadow_frames.push(ShadowFrame {
             shadowing: shadowed,
             declared: HashMap::new(),
             bound: direct_block_bindings(stmts),
+            span,
+            needs_tdz_reset: false,
         });
     }
 
@@ -13606,21 +13693,26 @@ impl FastScopeScan {
         &mut self,
         shadowing: HashSet<crux::AtomId>,
         bound: HashSet<crux::AtomId>,
+        span: Option<(u32, u32)>,
     ) {
         self.shadow_frames.push(ShadowFrame {
             shadowing,
             declared: HashMap::new(),
             bound,
+            span,
+            needs_tdz_reset: false,
         });
     }
 
-    /// Whether an open scope binds `name` lexically (declared or not yet
-    /// scanned): a reference to it from inside that scope is the scope's own
-    /// TDZ read, which the flat slot reproduces.
-    fn scope_binds_name(&self, name: crux::AtomId) -> bool {
-        self.shadow_frames
-            .iter()
-            .any(|frame| frame.bound.contains(&name))
+    /// Pop the innermost scope frame, recording its span when a
+    /// pre-declaration TDZ read was seen inside it.
+    fn pop_shadow_frame(&mut self) {
+        if let Some(frame) = self.shadow_frames.pop()
+            && frame.needs_tdz_reset
+            && let Some(span) = frame.span
+        {
+            self.tdz_reset_scopes.insert(span);
+        }
     }
 
     /// Whether `name` resolves to a shadow binding in an open scope: `false`
@@ -13672,7 +13764,7 @@ impl FastScopeScan {
     /// head scope or the `switch` block): nothing retires, the scope's
     /// shadowing names never owned a flat slot.
     fn close_shadow_frame(&mut self) {
-        self.shadow_frames.pop();
+        self.pop_shadow_frame();
     }
 
     /// Close the innermost block scope: its lexical bindings retire (their
@@ -13693,7 +13785,7 @@ impl FastScopeScan {
                 }
             }
         }
-        self.shadow_frames.pop();
+        self.pop_shadow_frame();
     }
 
     /// Take over the slot a retired same-name binding left behind: the flag is
@@ -13727,7 +13819,7 @@ impl FastScopeScan {
     fn stmt(&mut self, stmt: &Stmt, depth: usize) -> bool {
         match &stmt.kind {
             StmtKind::Block(block) => {
-                self.open_scope(&block.stmts);
+                self.open_scope(&block.stmts, Some((block.span.start, block.span.end)));
                 let previous = self.enter_visible(&direct_block_bindings(&block.stmts));
                 let result = self.stmts(&block.stmts, depth + 1);
                 self.leave_visible(previous);
@@ -13817,7 +13909,7 @@ impl FastScopeScan {
                         self.for_head_lexicals.insert(*name, depth);
                     }
                 }
-                self.push_shadow_frame(shadow_head, head_names.clone());
+                self.push_shadow_frame(shadow_head, head_names.clone(), None);
                 self.open_for_heads.push(head_names);
                 let previous = self.enter_visible(&for_init_lexical_bindings(init.as_ref()));
                 let init_ok = match init {
@@ -14113,7 +14205,7 @@ impl FastScopeScan {
                 finalizer,
             } => {
                 // The try block is a block scope at depth + 1.
-                self.open_scope(&block.stmts);
+                self.open_scope(&block.stmts, Some((block.span.start, block.span.end)));
                 let previous = self.enter_visible(&direct_block_bindings(&block.stmts));
                 let try_ok = self.stmts(&block.stmts, depth + 1);
                 self.leave_visible(previous);
@@ -14171,7 +14263,10 @@ impl FastScopeScan {
                             }
                             self.reclaim_slot(*name);
                         }
-                        self.open_scope(&handler.body.stmts);
+                        self.open_scope(
+                            &handler.body.stmts,
+                            Some((handler.body.span.start, handler.body.span.end)),
+                        );
                         if let Some(param) = &handler.param
                             && let BindingPattern::Ident(name) = param
                         {
@@ -14212,7 +14307,7 @@ impl FastScopeScan {
                     }
                 };
                 let finalizer_ok = finalizer.as_ref().is_none_or(|f| {
-                    self.open_scope(&f.stmts);
+                    self.open_scope(&f.stmts, Some((f.span.start, f.span.end)));
                     let previous = self.enter_visible(&direct_block_bindings(&f.stmts));
                     let ok = self.stmts(&f.stmts, depth + 1);
                     self.leave_visible(previous);
@@ -14248,7 +14343,21 @@ impl FastScopeScan {
                 for case in cases {
                     switch_names.extend(direct_block_bindings(&case.consequent));
                 }
-                self.push_shadow_frame(shadowed, switch_names.clone());
+                self.push_shadow_frame(
+                    shadowed,
+                    switch_names.clone(),
+                    Some((stmt.span.start, stmt.span.end)),
+                );
+                if let Some(frame) = self.shadow_frames.last_mut() {
+                    // A `switch` block's lexical declarations are visible in
+                    // every case, but entering a case directly runs none of
+                    // the earlier cases' declarations — so the bindings are in
+                    // TDZ unless a previous case initialized them, and the
+                    // block re-arms the marker at every entry (the case
+                    // consequents do not run in source order, so the scan's
+                    // pre-declaration-read mark cannot see this).
+                    frame.needs_tdz_reset = !switch_names.is_empty();
+                }
                 let previous = self.enter_visible(&switch_names);
                 let body_ok = cases.iter().all(|case| {
                     // An Annex B block function declaration DIRECTLY in a
@@ -14603,14 +14712,26 @@ impl FastScopeScan {
                     || self.block_names_stack.iter().any(|set| set.contains(name))
                 {
                     // A reference with no live slot/context binding of this
-                    // name is an env/global read at this point: record it so a
-                    // lexical declaration scanned later cannot claim the flat
-                    // map's slot for a binding that is not in scope here.
-                    if !self.slots.contains_key(name)
-                        && !self.context_slots.contains_key(name)
-                        && !self.scope_binds_name(*name)
-                    {
-                        self.env_references.insert(*name);
+                    // name is either the open scope's own TDZ read (a scope
+                    // binds the name but has not scanned its declaration yet)
+                    // or an env/global read. A TDZ read marks the declaring
+                    // scope: the compiled block re-arms the marker at entry
+                    // (`tdz_reset_scopes`), so a re-entered block throws
+                    // again instead of reading the previous execution's
+                    // value. An env/global read is recorded so a lexical
+                    // declaration scanned later cannot claim the flat map's
+                    // slot for a binding that is not in scope here.
+                    if !self.slots.contains_key(name) && !self.context_slots.contains_key(name) {
+                        if let Some(frame) = self
+                            .shadow_frames
+                            .iter_mut()
+                            .rev()
+                            .find(|frame| frame.bound.contains(name))
+                        {
+                            frame.needs_tdz_reset = true;
+                        } else {
+                            self.env_references.insert(*name);
+                        }
                     }
                     return true;
                 }
@@ -16706,6 +16827,7 @@ fn analyze_script_scope(
                     slots: scan.slots,
                     tdz_store: scan.tdz,
                     shadow_slots: HashMap::new(),
+                    tdz_reset_scopes: HashSet::new(),
                     shadowed_catch_params: HashSet::new(),
                     context_names: Vec::new(),
                     context_tdz: Vec::new(),

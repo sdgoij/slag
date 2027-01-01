@@ -1219,6 +1219,7 @@ mod tests {
             slots: Default::default(),
             tdz_store: vec![false; frame_size],
             shadow_slots: Default::default(),
+            tdz_reset_scopes: Default::default(),
             shadowed_catch_params: Default::default(),
             context_names: Vec::new(),
             context_tdz: Vec::new(),
@@ -14411,6 +14412,35 @@ run(); run(); run(); run(); run(); run(); run(); run(); run();";
             with_per_step_jit_agent(|agent| agent.run_script(source).expect("runs"));
         assert_eq!(value_string(value).as_deref(), Some(expected));
         assert!(compiled >= 2, "{compiled} bodies compiled");
+    }
+
+    #[test]
+    fn compiled_reset_tdz_rearms_the_marker() {
+        // `ResetTdz` stores the uninitialized marker into each listed slot:
+        // a TDZ-checked load after an initialized slot was re-armed must see
+        // it and report the error through pending.
+        let engine = JitEngine::with_opt(false).expect("isa");
+        let mut body = make_body(
+            vec![
+                Step::Push(Value::Number(1.0)),
+                Step::InitLocal { slot: 0 },
+                Step::ResetTdz { slots: vec![0] },
+                Step::LoadLocal { slot: 0 },
+                Step::Return,
+            ],
+            1,
+        );
+        if let Some(scope) = body.scope.as_mut() {
+            scope.tdz_store[0] = true;
+        }
+        let compiled = engine
+            .compile(&body, &helpers_with_tdz_pending())
+            .expect("lowers");
+        let (_result, pending) = run_with_frame(&compiled, &mut [0u64; 1]);
+        assert!(
+            pending,
+            "the load after ResetTdz must see the uninitialized marker"
+        );
     }
 
     #[test]

@@ -10372,6 +10372,7 @@ mod tests {
             slots: Default::default(),
             tdz_store: vec![false; frame_size],
             shadow_slots: Default::default(),
+            tdz_reset_scopes: Default::default(),
             shadowed_catch_params: Default::default(),
             context_names: Vec::new(),
             context_tdz: Vec::new(),
