@@ -203,6 +203,14 @@ struct Compiler {
     /// with no lexical declarations skip their environment. `None` compiles
     /// through the environment machinery.
     scope: Option<ScopeInfo>,
+    /// The shadow bindings of the lexical scopes the compiler is inside
+    /// (innermost last): each entry names a binding whose declaration shadows
+    /// a live frame binding of the same name, and gives the scratch slot the
+    /// scope's own binding lives in (`ScopeInfo::shadow_slots`). References to
+    /// those names inside the scope resolve to that slot rather than the flat
+    /// map's (the shadowed binding's). Pushed and popped in lockstep with the
+    /// scan's shadow scope frames.
+    shadow_scopes: Vec<Vec<(crux::AtomId, usize)>>,
     /// The certified top-level fast path (script-level bindings): the
     /// declared `var`/function names read and written directly on the
     /// global object (`LoadGlobal`/`StoreGlobal`), skipping the env-chain
@@ -395,7 +403,74 @@ fn arg_slots_are_contiguous(arg_slots: &[usize]) -> bool {
 impl Compiler {
     /// The frame slot of a binding under this body's fast-path analysis.
     fn slot_of(&self, name: crux::AtomId) -> Option<usize> {
+        if let Some(slot) = self.shadow_slot_of(name) {
+            return Some(slot);
+        }
         self.scope.as_ref().and_then(|scope| scope.slot_of(name))
+    }
+
+    /// The scratch slot of a shadow binding in scope here (innermost scope
+    /// wins), if the name is one.
+    fn shadow_slot_of(&self, name: crux::AtomId) -> Option<usize> {
+        self.shadow_scopes.iter().rev().find_map(|scope| {
+            scope
+                .iter()
+                .find(|(shadowing, _)| *shadowing == name)
+                .map(|(_, slot)| *slot)
+        })
+    }
+
+    /// The shadowing declarations a statement list's own lexical declarations
+    /// make (`ScopeInfo::shadow_slots` keyed by the declarator span), as the
+    /// scope's `(name, slot)` overrides.
+    fn shadow_overrides(&self, stmts: &[Stmt]) -> Vec<(crux::AtomId, usize)> {
+        let Some(scope) = self.scope.as_ref() else {
+            return Vec::new();
+        };
+        if scope.shadow_slots.is_empty() {
+            return Vec::new();
+        }
+        let mut overrides = Vec::new();
+        for stmt in stmts {
+            if let StmtKind::VarDecl { kind, decls, .. } = &stmt.kind
+                && *kind != VarDeclKind::Var
+            {
+                Self::shadow_overrides_of(scope, decls, &mut overrides);
+            }
+        }
+        overrides
+    }
+
+    /// The shadowing declarations a declarator list makes (a `for` head's,
+    /// or the declarations `shadow_overrides` walks).
+    fn shadow_overrides_of(
+        scope: &ScopeInfo,
+        decls: &[VarDeclarator],
+        out: &mut Vec<(crux::AtomId, usize)>,
+    ) {
+        for decl in decls {
+            if let BindingPattern::Ident(name) = &decl.pattern
+                && let Some(&slot) = scope.shadow_slots.get(&(decl.span.start, decl.span.end))
+            {
+                out.push((*name, slot));
+            }
+        }
+    }
+
+    /// Run `body` inside a shadow scope: its `overrides` resolve their names
+    /// to the shadow slots for the duration of the scope.
+    fn in_shadow_scope<R>(
+        &mut self,
+        overrides: Vec<(crux::AtomId, usize)>,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if overrides.is_empty() {
+            return body(self);
+        }
+        self.shadow_scopes.push(overrides);
+        let result = body(self);
+        self.shadow_scopes.pop();
+        result
     }
 
     /// Where a binding resolves: the frame (fast body), the capture context
@@ -405,7 +480,11 @@ impl Compiler {
     /// script), the fused loop counter in the accumulator (Cut 17), or the
     /// environment machinery.
     fn binding(&self, name: crux::AtomId) -> BindingLoc {
-        if self.acc_binding == Some(name) {
+        if let Some(slot) = self.shadow_slot_of(name) {
+            // A shadowing binding in an open scope: its own scratch slot
+            // wins over the flat map's (the shadowed binding's) entry.
+            BindingLoc::Slot(slot)
+        } else if self.acc_binding == Some(name) {
             BindingLoc::Acc
         } else if let Some(block_slot) = self.annex_b_block_slot(name) {
             // Cut 6 first slice: inside a declaring block, an Annex B
@@ -1889,6 +1968,11 @@ impl Compiler {
     /// `ListEnd`; a `for` body whose completion the loop discards compiles
     /// the interior alone (see `compile_for_body`).
     fn compile_block_contents(&mut self, block: &Block) -> Result<(), JsError> {
+        let overrides = self.shadow_overrides(&block.stmts);
+        self.in_shadow_scope(overrides, |this| this.compile_block_body(block))
+    }
+
+    fn compile_block_body(&mut self, block: &Block) -> Result<(), JsError> {
         if self.fast_block(&block.stmts) {
             // Cut 3: a fast body's block has no lexical declarations
             // that need an environment, so it contributes no
@@ -3625,6 +3709,32 @@ impl Compiler {
         body: &Stmt,
         span: crux::span::Span,
     ) -> Result<(), JsError> {
+        // A `for` head declaration that shadows a live binding lives in its
+        // own scratch slot for the whole statement — head exprs and body
+        // included (the scan's shadow frame for the loop).
+        let head_overrides = match init {
+            Some(ForInit::VarDecl { kind, decls }) if *kind != VarDeclKind::Var => {
+                let mut overrides = Vec::new();
+                if let Some(scope) = self.scope.as_ref() {
+                    Self::shadow_overrides_of(scope, decls, &mut overrides);
+                }
+                overrides
+            }
+            _ => Vec::new(),
+        };
+        self.in_shadow_scope(head_overrides, |this| {
+            this.compile_for_head(init, test, update, body, span)
+        })
+    }
+
+    fn compile_for_head(
+        &mut self,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        span: crux::span::Span,
+    ) -> Result<(), JsError> {
         // Gap-close M6 slice 2: hoist a certified loop's typed-array
         // `length` test limit. The hoist needs its own emission (a guard +
         // two loop copies), so the eligible shape returns before the normal
@@ -4689,15 +4799,24 @@ impl Compiler {
         }
         self.jump(default_label);
         let mut has_default = false;
-        for (index, case) in cases.iter().enumerate() {
-            self.place(case_labels[index]);
-            if case.test.is_none() {
-                // The no-match path lands on the default case's statements.
-                self.place(default_label);
-                has_default = true;
+        // The case consequents share one block scope (the scan's shadow frame
+        // for the switch): their shadowing declarations resolve to their
+        // scratch slots inside the consequents only — the discriminant and the
+        // case tests evaluate before the block's bindings (the scan rejects a
+        // test that reaches one).
+        let switch_overrides = self.shadow_overrides(&all_stmts);
+        self.in_shadow_scope(switch_overrides, |this| -> Result<(), JsError> {
+            for (index, case) in cases.iter().enumerate() {
+                this.place(case_labels[index]);
+                if case.test.is_none() {
+                    // The no-match path lands on the default case's statements.
+                    this.place(default_label);
+                    has_default = true;
+                }
+                this.compile_statements(&case.consequent)?;
             }
-            self.compile_statements(&case.consequent)?;
-        }
+            Ok(())
+        })?;
         if !has_default {
             self.place(default_label);
         }
@@ -4772,7 +4891,10 @@ impl Compiler {
             } else {
                 0
             };
-            self.compile_statements(&handler.body.stmts)?;
+            let catch_overrides = self.shadow_overrides(&handler.body.stmts);
+            self.in_shadow_scope(catch_overrides, |this| {
+                this.compile_statements(&handler.body.stmts)
+            })?;
             self.tail_safe_depth = saved_safe;
             self.try_depth -= 1;
             self.scope_count -= if handler.param.is_some() { 3 } else { 1 };
@@ -13288,6 +13410,26 @@ fn closure_expr_allows(
     }
 }
 
+/// One open lexical scope's shadow bookkeeping, in lockstep with the scan's
+/// scope stack (`block_names_stack`). The flat name→slot map cannot hold two
+/// live bindings with one name, so a lexical declaration that shadows a live
+/// binding gets a scratch frame slot instead (`shadow_slots`) and never takes
+/// the map's slot. A reference to the name inside the scope resolves to that
+/// scratch slot — the compiler's `shadow_scopes` stack mirrors these frames —
+/// but only once the declaration has been scanned: a reference before it (or
+/// to a name the scope shadows without ever binding, like a catch parameter
+/// that shadows a live binding) still bails the body.
+#[derive(Default)]
+struct ShadowFrame {
+    /// The scope's own lexical declaration names that shadow a live binding
+    /// of the same name, pre-computed at scope entry from the scope's
+    /// statement list (or its for-head declarations).
+    shadowing: HashSet<crux::AtomId>,
+    /// The shadow bindings already declared, in scan order: name → (slot,
+    /// is_const).
+    declared: HashMap<crux::AtomId, (usize, bool)>,
+}
+
 /// The frame layout under construction: the flat name→slot map (safe
 /// because a certified body declares every lexical name at most once while it
 /// is live and references it only inside its declaring scope), the per-slot TDZ
@@ -13408,14 +13550,18 @@ struct FastScopeScan {
     /// head exprs and body are inside the loop's scope; the same depth
     /// after the loop is not).
     open_for_heads: Vec<HashSet<crux::AtomId>>,
-    /// In lockstep with `block_names_stack`: the names each open scope leaves
-    /// UNBOUND because a live binding of the same name owns the flat slot. A
-    /// reference to one from inside the scope would resolve through that map to
-    /// the shadowed binding's slot — reading its value where the spec reads the
-    /// shadowing binding (or throws on its TDZ) — so any such reference bails
-    /// the body. That bail is what makes the unbound shadowing binding sound:
-    /// a declaration is only left unbound when nothing resolves to it.
-    shadowed_names: Vec<HashSet<crux::AtomId>>,
+    /// In lockstep with `block_names_stack`: one frame per open scope holding
+    /// the shadow bookkeeping for that scope — the names its own lexical
+    /// declarations shadow (a live binding of the same name already owns the
+    /// flat slot) and, for the ones whose declaration has been scanned, the
+    /// scratch slot each resolves to.
+    shadow_frames: Vec<ShadowFrame>,
+    /// The shadowing declaration whose scratch slot was allocated by the most
+    /// recent `declare_pattern_name` call, `(name, slot, is_const)`. `decls`
+    /// moves it into the scope frame once the declarator's initializer has
+    /// been scanned: a reference to the binding is only resolvable from
+    /// there on, so a pre-declaration reference bails the body.
+    pending_shadow: Option<(crux::AtomId, usize, bool)>,
     /// The span of every shadowing declaration whose value is routed to a
     /// scratch frame slot instead of the flat map's slot for its name
     /// (the compiler's `ScopeInfo::shadow_slots`).
@@ -13435,7 +13581,50 @@ impl FastScopeScan {
     fn open_scope(&mut self, stmts: &[Stmt]) {
         let shadowed = self.shadowed_by(stmts);
         self.block_names_stack.push(HashSet::new());
-        self.shadowed_names.push(shadowed);
+        self.shadow_frames.push(ShadowFrame {
+            shadowing: shadowed,
+            declared: HashMap::new(),
+        });
+    }
+
+    /// Open a scope frame whose shadowing set is given (the `for` statement's
+    /// head lexical scope, the `switch` block).
+    fn push_shadow_frame(&mut self, shadowing: HashSet<crux::AtomId>) {
+        self.shadow_frames.push(ShadowFrame {
+            shadowing,
+            declared: HashMap::new(),
+        });
+    }
+
+    /// Whether `name` resolves to a shadow binding in an open scope: `false`
+    /// when no open scope shadows the name, `true` when the innermost such
+    /// scope has scanned its declaration (the reference is then the shadow
+    /// binding's, resolved by the compiler's shadow scope stack), `None` when
+    /// the reference must bail the body (before the declaration, or a shadow
+    /// the scope never binds).
+    fn shadow_reference(&self, name: crux::AtomId) -> Option<bool> {
+        for frame in self.shadow_frames.iter().rev() {
+            if frame.shadowing.contains(&name) {
+                return Some(frame.declared.contains_key(&name));
+            }
+        }
+        None
+    }
+
+    /// Whether `name` is const for a write at this point: an active shadow
+    /// binding's own mutability (the outer binding's `const` does not reach
+    /// it), otherwise the flat `consts` set.
+    fn name_is_const(&self, name: crux::AtomId) -> bool {
+        for frame in self.shadow_frames.iter().rev() {
+            if let Some(&(_, is_const)) = frame.declared.get(&name) {
+                return is_const;
+            }
+            if frame.shadowing.contains(&name) {
+                // Not yet declared: the reference bails anyway.
+                return true;
+            }
+        }
+        self.consts.contains(&name)
     }
 
     /// The names a statement list's own lexical declarations shadow: each is a
@@ -13447,6 +13636,13 @@ impl FastScopeScan {
             .map(|name| crux::intern_utf8(&name.to_string_lossy()))
             .filter(|name| self.slots.contains_key(name) && !self.retired.contains(name))
             .collect()
+    }
+
+    /// Close the innermost scope frame opened by `push_shadow_frame` (a `for`
+    /// head scope or the `switch` block): nothing retires, the scope's
+    /// shadowing names never owned a flat slot.
+    fn close_shadow_frame(&mut self) {
+        self.shadow_frames.pop();
     }
 
     /// Close the innermost block scope: its lexical bindings retire (their
@@ -13467,7 +13663,7 @@ impl FastScopeScan {
                 }
             }
         }
-        self.shadowed_names.pop();
+        self.shadow_frames.pop();
     }
 
     /// Take over the slot a retired same-name binding left behind: the flag is
@@ -13554,7 +13750,6 @@ impl FastScopeScan {
                     for decl in decls {
                         if let BindingPattern::Ident(name) = decl.pattern {
                             head_names.insert(name);
-                            self.for_head_lexicals.insert(name, depth);
                         } else {
                             // A captured lexical PATTERN head needs
                             // per-iteration freshness, which the certified
@@ -13569,11 +13764,27 @@ impl FastScopeScan {
                                     pattern_head_captured = true;
                                 }
                                 head_names.insert(name);
-                                self.for_head_lexicals.insert(name, depth);
                             }
                         }
                     }
                 }
+                // A head declaration that shadows a LIVE binding gets a
+                // scratch slot (the scope frame below marks the name) and
+                // never owns the flat map's slot — the outer binding keeps
+                // it, so the name is not registered as a for-head lexical:
+                // references after the loop must still resolve to the outer
+                // binding, not bail.
+                let shadow_head: HashSet<crux::AtomId> = head_names
+                    .iter()
+                    .copied()
+                    .filter(|name| self.slots.contains_key(name) && !self.retired.contains(name))
+                    .collect();
+                for name in &head_names {
+                    if !shadow_head.contains(name) {
+                        self.for_head_lexicals.insert(*name, depth);
+                    }
+                }
+                self.push_shadow_frame(shadow_head);
                 self.open_for_heads.push(head_names);
                 let previous = self.enter_visible(&for_init_lexical_bindings(init.as_ref()));
                 let init_ok = match init {
@@ -13599,6 +13810,7 @@ impl FastScopeScan {
                 self.open_loop_body_depths.pop();
                 self.open_for_heads.pop();
                 self.leave_visible(previous);
+                self.close_shadow_frame();
                 result
             }
             StmtKind::Return(expr) => expr.as_ref().is_none_or(|e| self.expr(e, depth)),
@@ -13927,9 +14139,13 @@ impl FastScopeScan {
                             top.insert(*name);
                         }
                         if let Some(name) = unbound_param
-                            && let Some(shadowed) = self.shadowed_names.last_mut()
+                            && let Some(frame) = self.shadow_frames.last_mut()
                         {
-                            shadowed.insert(name);
+                            // The elided parameter has no slot of its own: the
+                            // scope shadows the name without ever binding it, so
+                            // every reference to it bails (see
+                            // `shadow_reference`).
+                            frame.shadowing.insert(name);
                         }
                         let mut catch_names = direct_block_bindings(&handler.body.stmts);
                         if let Some(param) = &handler.param {
@@ -13981,7 +14197,7 @@ impl FastScopeScan {
                     shadowed.extend(self.shadowed_by(&case.consequent));
                 }
                 self.block_names_stack.push(HashSet::new());
-                self.shadowed_names.push(shadowed);
+                self.push_shadow_frame(shadowed);
                 let mut switch_names = HashSet::new();
                 for case in cases {
                     switch_names.extend(direct_block_bindings(&case.consequent));
@@ -14020,10 +14236,20 @@ impl FastScopeScan {
             ) {
                 return false;
             }
+            // A shadowing declaration's scratch slot: the binding becomes
+            // resolvable to references only once its initializer has been
+            // scanned, so a reference in the initializer itself (the spec's
+            // TDZ) or before the statement keeps the body on the env path.
+            let pending_shadow = self.pending_shadow.take();
             if let Some(init) = &decl.init
                 && !self.expr(init, depth)
             {
                 return false;
+            }
+            if let Some((name, slot, is_const)) = pending_shadow
+                && let Some(frame) = self.shadow_frames.last_mut()
+            {
+                frame.declared.insert(name, (slot, is_const));
             }
         }
         true
@@ -14109,25 +14335,25 @@ impl FastScopeScan {
                 && (self.slots.contains_key(&name) || self.context_slots.contains_key(&name));
             if shadowing {
                 // The declaration shadows a LIVE binding of the same name,
-                // which the flat map cannot hold twice. It is left UNBOUND when
-                // the scope pre-marked the name as shadowed (a simple `Ident`
-                // pattern with no capture): the initializer still runs, but its
-                // value goes to a scratch frame slot (`shadow_slots`) so the
-                // shadowed binding keeps its own. Nothing resolves to the
-                // unbound binding — the marker bails any reference to the name
-                // inside the scope, including one in the initializer.
+                // which the flat map cannot hold twice. It is left out of the
+                // map and its value goes to a scratch frame slot
+                // (`shadow_slots`), so the shadowed binding keeps its own. The
+                // scope frame marks the name as resolvable to references once
+                // this declarator has been scanned (`decls`); nothing before
+                // that resolves to the scratch slot.
                 let Some(span) = span.filter(|_| {
-                    self.shadowed_names
+                    self.shadow_frames
                         .last()
-                        .is_some_and(|shadowed| shadowed.contains(&name))
+                        .is_some_and(|frame| frame.shadowing.contains(&name))
                         && !self.captured.contains(&name)
                 }) else {
                     return false;
                 };
                 let slot = self.next_slot;
-                self.tdz.push(false);
+                self.tdz.push(true);
                 self.next_slot += 1;
                 self.shadow_slots.insert((span.start, span.end), slot);
+                self.pending_shadow = Some((name, slot, is_const));
                 return true;
             }
             if is_const {
@@ -14217,7 +14443,7 @@ impl FastScopeScan {
             ExprKind::Ident(name) => {
                 // A `const` binding cannot be reassigned (the frame slot
                 // has no const enforcement).
-                !self.consts.contains(name) && self.expr(expr, depth)
+                !self.name_is_const(*name) && self.expr(expr, depth)
             }
             ExprKind::Array(_) | ExprKind::Object(_) => self.destructure_assign_target(expr, depth),
             ExprKind::Paren(inner) => self.destructure_assign_leaf(inner, depth),
@@ -14270,16 +14496,14 @@ impl FastScopeScan {
             // environment machinery. A lexical reference must sit inside
             // its declaring scope (equal or deeper block depth).
             ExprKind::Ident(name) => {
-                // A name an open scope left unbound resolves through the flat map
-                // to the live binding it shadows — reading that binding's value
-                // where the spec reads the shadowing one (or throws on its TDZ).
-                // The shadowing binding has no slot of its own to read, so the
-                // body bails.
-                if self
-                    .shadowed_names
-                    .iter()
-                    .any(|shadowed| shadowed.contains(name))
-                {
+                // A name an open scope shadows resolves to the scope's own
+                // scratch slot once the declaration has been scanned; before
+                // that (or when the scope shadows the name without binding it,
+                // as a catch parameter that shadows a live binding does) the
+                // flat map would resolve it to the shadowed binding's slot —
+                // reading that value where the spec reads the shadowing one (or
+                // throws on its TDZ) — so the body bails.
+                if self.shadow_reference(*name) == Some(false) {
                     return false;
                 }
                 let text = crux::lookup(*name);
@@ -14325,7 +14549,7 @@ impl FastScopeScan {
             ExprKind::Update { target, .. } => {
                 // The frame has no const enforcement: a `const` target must
                 // bail.
-                !matches!(target.kind, ExprKind::Ident(name) if self.consts.contains(&name))
+                !matches!(target.kind, ExprKind::Ident(name) if self.name_is_const(name))
                     && self.expr(target, depth)
             }
             ExprKind::Binary { left, right, .. } => {
@@ -14353,7 +14577,7 @@ impl FastScopeScan {
                 }
                 // A `const` binding cannot be reassigned (the frame slot
                 // has no const enforcement).
-                !matches!(target.kind, ExprKind::Ident(name) if self.consts.contains(&name))
+                !matches!(target.kind, ExprKind::Ident(name) if self.name_is_const(name))
                     && self.expr(target, depth)
                     && self.expr(value, depth)
             }

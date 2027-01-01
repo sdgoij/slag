@@ -3212,3 +3212,118 @@ fn nested_for_in_heads_read_their_own_bindings() {
         .expect("the nested for-in script");
     assert_eq!(result.as_number(), Some(1.0));
 }
+
+/// A lexical declaration that shadows a LIVE binding of the same name gets a
+/// scratch frame slot and references to it inside the scope resolve to that
+/// slot (the flat name→slot map cannot hold both), so the body still
+/// certifies and the shadowed binding keeps its value after the scope closes.
+/// Regression for the minified `OnigString` constructor shape: `const n = …`
+/// followed by `for (let n = 0; …)` and a later read of the outer `n` — the
+/// shadowing used to bail the whole body to the environment path (~11× slower
+/// in the TextMate tokenizer).
+#[test]
+fn a_shadowing_lexical_keeps_the_body_certified_and_the_outer_binding_intact() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let script = "(function () {
+         const n = 100;
+         const t = 7;
+         let acc = 0;
+         for (let n = 0; n < 3; n++) { acc += n; }
+         if (acc > 0) { const t = 5; acc += t; }
+         return acc * 1000 + n + t;
+     })";
+    let value = agent.run_script(script).expect("the shadowing script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let certified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_some());
+    assert!(
+        certified,
+        "a body whose scope shadows a live binding must certify"
+    );
+    let result = agent
+        .run_script(&format!("({script})()"))
+        .expect("the call");
+    // `for` head: 0 + 1 + 2 = 3, block `const t`: + 5 = 8, then the outer
+    // `n` (100) and `t` (7): 8 * 1000 + 100 + 7.
+    assert_eq!(result.as_number(), Some(8107.0));
+}
+
+/// A reference to a shadowing name BEFORE its declaration is scanned is a TDZ
+/// access on a binding the flat layout cannot reproduce across scope
+/// re-entry, so the body stays on the environment path — where the loop's
+/// fresh binding makes the read throw as the spec requires.
+#[test]
+fn a_pre_declaration_shadow_reference_stays_on_the_env_path() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let script = "(function () {
+         let x = 1;
+         let r = 'none';
+         for (let k = 0; k < 3; k++) {
+             if (k > 0) r = x;
+             let x = 2;
+         }
+         return r;
+     })";
+    let value = agent.run_script(script).expect("the shadowing script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let certified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_some());
+    assert!(
+        !certified,
+        "a pre-declaration shadow reference must stay on the env path"
+    );
+    let error = agent
+        .run_script(&format!("({script})()"))
+        .expect_err("the TDZ read must throw");
+    assert_eq!(error.kind, crux::ErrorKind::ReferenceError);
+}
+
+/// A shadowing `const` has no frame-slot const enforcement (the flat layout
+/// has none for any `const`), so a write to it bails the body to the
+/// environment path, which throws the TypeError the spec requires — and the
+/// shadowed outer binding keeps its value.
+#[test]
+fn writing_a_shadowing_const_stays_on_the_env_path() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    let script = "(function () {
+         let x = 1;
+         try { { const x = 5; x = 2; } } catch (e) { return 'T' + x; }
+         return 'no';
+     })";
+    let value = agent.run_script(script).expect("the shadowing script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let certified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_some());
+    assert!(
+        !certified,
+        "a write to a shadowing const must stay on the env path"
+    );
+    let result = agent
+        .run_script(&format!("({script})()"))
+        .expect("the call");
+    assert_eq!(
+        result.as_string().map(|s| s.to_string_lossy()),
+        Some("T1".to_string())
+    );
+}
