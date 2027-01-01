@@ -9345,15 +9345,37 @@ impl<'a> Lowerer<'a> {
                         );
                     }
                     Intrinsic::StringCharCodeAt => {
-                        let value = self.emit_raw_call(
-                            self.sig_get_name,
-                            Helper::CharCodeAt,
-                            &[this, arg1],
-                        )?;
-                        let offset = self.stack_offset(this_ptr);
-                        self.set_sp_offset(offset);
-                        self.push(value);
-                        self.builder.ins().jump(merge, &[]);
+                        if crate::char_code_at_inline_enabled() {
+                            // A leaf String receiver (Flat/Small) reads its
+                            // code unit inline; any other shape (a rope, a
+                            // sliced view) goes to the narrow helper. Both
+                            // deliver the same NaN-boxed Number.
+                            let helper = self.builder.create_block();
+                            let hit = crate::char_code_at::emit_char_code_at_inline(
+                                &mut self.builder,
+                                this,
+                                arg1,
+                                helper,
+                            );
+                            self.builder.switch_to_block(hit);
+                            let value = self.builder.block_params(hit)[0];
+                            self.emit_intrinsic_value(value, merge, this_ptr);
+                            self.builder.seal_block(helper);
+                            self.builder.switch_to_block(helper);
+                            let value = self.emit_raw_call(
+                                self.sig_get_name,
+                                Helper::CharCodeAt,
+                                &[this, arg1],
+                            )?;
+                            self.emit_intrinsic_value(value, merge, this_ptr);
+                        } else {
+                            let value = self.emit_raw_call(
+                                self.sig_get_name,
+                                Helper::CharCodeAt,
+                                &[this, arg1],
+                            )?;
+                            self.emit_intrinsic_value(value, merge, this_ptr);
+                        }
                     }
                     Intrinsic::StringSplit => {
                         let result = self.emit_raw_call(

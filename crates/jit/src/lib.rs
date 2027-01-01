@@ -129,6 +129,7 @@
 //! exhaust the native stack.
 
 pub(crate) mod cells;
+pub(crate) mod char_code_at;
 pub mod code_buffer;
 pub mod compiler;
 pub mod helpers;
@@ -154,6 +155,15 @@ pub(crate) fn strict_eq_inline_enabled() -> bool {
 pub(crate) fn string_length_fast_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SLAG_STRING_LENGTH").is_none_or(|value| value != "0"))
+}
+
+/// `SLAG_CHAR_CODE_AT` seam (default on): whether `String.prototype.charCodeAt`
+/// on a leaf string (`Flat`/`Small`) lowers to the inline code-unit read in
+/// `char_code_at.rs` instead of the narrow `char_code_at` helper. Read once per
+/// process.
+pub(crate) fn char_code_at_inline_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SLAG_CHAR_CODE_AT").is_none_or(|value| value != "0"))
 }
 
 use std::collections::HashMap;
@@ -5703,6 +5713,79 @@ outer();";
             "the charCodeAt intrinsic splice must match the interpreter"
         );
         assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    /// The source shared by the leaf-shape `charCodeAt` tests: every string
+    /// representation (`Flat`, `Small`, a concatenated rope, a sliced window,
+    /// the empty string) and the edge indices (`ToIntegerOrInfinity` of NaN,
+    /// negatives, fractions, `±Infinity`, out of range). `probe` drives the
+    /// reads from a compiled loop so the inline leaf path is taken.
+    const CHAR_CODE_AT_SHAPES: &str = "var out = [];\n\
+        function t(v) { out.push(String(v)); }\n\
+        var long = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';\n\
+        var small = 'hello';\n\
+        var rope = '';\n\
+        for (var i = 0; i < 40; i++) rope += 'ab-';\n\
+        var sliced = long.slice(5, 40);\n\
+        var surr = 'a\\uD83D\\uDE00b';\n\
+        function probe(s, n) {\n\
+          var acc = 0;\n\
+          for (var i = 0; i < n; i++) {\n\
+            var j = i % (s.length + 2);\n\
+            acc = (acc * 31 + s.charCodeAt(j)) | 0;\n\
+          }\n\
+          return acc;\n\
+        }\n\
+        function edges(s) {\n\
+          return [s.charCodeAt(0), s.charCodeAt(1.9), s.charCodeAt(-0.5), s.charCodeAt(-0),\n\
+            s.charCodeAt(NaN), s.charCodeAt(-1), s.charCodeAt(s.length), s.charCodeAt(1e20),\n\
+            s.charCodeAt(Infinity), s.charCodeAt(-Infinity), s.charCodeAt(s.length - 1),\n\
+            s.charCodeAt('1')].join(',');\n\
+        }\n\
+        t(probe(long, 140)); t(probe(small, 20)); t(probe(rope, 130)); t(probe(sliced, 44));\n\
+        t(probe(surr, 8)); t(probe('', 3));\n\
+        t(edges(long)); t(edges(small)); t(edges(rope)); t(edges(sliced)); t(edges(surr));\n\
+        out.join('|');";
+
+    #[test]
+    fn installed_jit_char_code_at_leaf_shapes_match_the_interpreter() {
+        // The inline read serves leaf strings (`Flat`/`Small`) and falls back
+        // to the helper for ropes and sliced views: every shape must agree
+        // with the interpreter's `ToIntegerOrInfinity` + UTF-16 code unit.
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(CHAR_CODE_AT_SHAPES).expect("interp runs")
+        };
+        let (per_step, compiled) = with_per_step_jit_agent(|agent| {
+            agent.run_script(CHAR_CODE_AT_SHAPES).expect("jit runs")
+        });
+        assert_eq!(
+            per_step, interp,
+            "the inline charCodeAt leaf path must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn opt_tier_char_code_at_leaf_shapes_match_the_interpreter() {
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(CHAR_CODE_AT_SHAPES).expect("interp runs")
+        };
+        let (value, compiled, opt_compiled) = with_opt_jit_agent_counts(|agent| {
+            agent.run_script(CHAR_CODE_AT_SHAPES).expect("opt jit runs")
+        });
+        assert_eq!(
+            value, interp,
+            "the optimizing tier's inline charCodeAt must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+        assert!(
+            opt_compiled >= 1,
+            "the charCodeAt loop must lift (got {opt_compiled})"
+        );
     }
 
     #[test]

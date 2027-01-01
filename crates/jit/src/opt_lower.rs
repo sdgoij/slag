@@ -4465,16 +4465,41 @@ fn emit_intrinsic(
             builder.ins().jump(merge, &[]);
         }
         Intrinsic::StringCharCodeAt => {
-            let result = call_helper(
-                builder,
-                helpers,
-                abi,
-                abi.sig_unary,
-                Helper::CharCodeAt,
-                &[this, arg1],
-            )?;
-            builder.def_var(value, result);
-            builder.ins().jump(merge, &[]);
+            if crate::char_code_at_inline_enabled() {
+                // A leaf String receiver (Flat/Small) reads its code unit
+                // inline; any other shape goes to the narrow helper. Both
+                // deliver the same NaN-boxed Number.
+                let helper = builder.create_block();
+                let hit =
+                    crate::char_code_at::emit_char_code_at_inline(builder, this, arg1, helper);
+                builder.switch_to_block(hit);
+                let inline = builder.block_params(hit)[0];
+                builder.def_var(value, inline);
+                builder.ins().jump(merge, &[]);
+                builder.seal_block(helper);
+                builder.switch_to_block(helper);
+                let result = call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_unary,
+                    Helper::CharCodeAt,
+                    &[this, arg1],
+                )?;
+                builder.def_var(value, result);
+                builder.ins().jump(merge, &[]);
+            } else {
+                let result = call_helper(
+                    builder,
+                    helpers,
+                    abi,
+                    abi.sig_unary,
+                    Helper::CharCodeAt,
+                    &[this, arg1],
+                )?;
+                builder.def_var(value, result);
+                builder.ins().jump(merge, &[]);
+            }
         }
         Intrinsic::ArrayAt => {
             // A Number index and a dense Array receiver take the inline read;

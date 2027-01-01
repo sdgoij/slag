@@ -27,8 +27,18 @@ use crate::heap::{FxHasher, GcAny, Trace};
 /// reclaimed one at a time by the collector, never recursively. (A
 /// left-leaning append chain is walked iteratively, both when flattening and
 /// when dropping.)
+/// The JIT's inline `charCodeAt` read (`crates/jit/src/char_code_at.rs`) reads
+/// a `Leaf` string's code units straight from the box, so the `JsString`
+/// layout is frozen by the `#[repr(C, u8)]` below: a `u8` discriminant at
+/// offset 0, the variant payload at [`JsString::PAYLOAD_OFFSET`]. The `Flat`
+/// payload is [`FlatString`] whose first two fields are the units pointer and
+/// length; `Small`'s `len`/`units` follow at
+/// [`JsString::SMALL_LEN_OFFSET`]/[`JsString::SMALL_UNITS_OFFSET`].
+/// `jit_layout_contract` in the tests checks every offset and tag against the
+/// compiler's actual layout.
+#[repr(C, u8)]
 pub enum JsString {
-    Flat(Arc<[u16]>),
+    Flat(FlatString) = 0,
     /// Cut 67: a string of at most [`SMALL_STRING_CAP`] code units stored
     /// INLINE in the box — one arena allocation instead of the Vec + Arc +
     /// box the `Flat` path pays for tiny strings (the concat and literal
@@ -39,7 +49,7 @@ pub enum JsString {
     Small {
         len: u8,
         units: [u16; SMALL_STRING_CAP],
-    },
+    } = 1,
     /// Lean append-node for `s += char` patterns. Each node stores a left
     /// and right pointer — like V8's ConsString — but no buffer. This
     /// makes each append a single Gc allocation carrying no copied content.
@@ -50,7 +60,7 @@ pub enum JsString {
         right: Handle<JsString>,
         len: usize,
         flat: OnceCell<Arc<[u16]>>,
-    },
+    } = 2,
     /// Full binary rope for non-trivial concatenations (both sides large, or
     /// when `ConsString` isn't the better fit): a balanced tree over two
     /// operand handles, so neither side dominates the flatten walk.
@@ -63,7 +73,7 @@ pub enum JsString {
         /// return a stable reference. (Rope clones get a fresh cache — a rope
         /// flattened through two handles flattens twice.)
         flat: OnceCell<Arc<[u16]>>,
-    },
+    } = 3,
     /// An O(1) substring view (V8's SlicedString): the code units of `parent`
     /// at `[offset, offset + len)`. `substring`/`slice` return this instead of
     /// copying when the range is large, so a slice whose content is only
@@ -76,7 +86,99 @@ pub enum JsString {
         offset: usize,
         len: usize,
         flat: OnceCell<Arc<[u16]>>,
-    },
+    } = 4,
+}
+
+/// A `Flat` string's payload: the shared buffer plus the `(ptr, len)` pair the
+/// JIT reads inline. `#[repr(C)]` and the deterministic field order are part
+/// of the layout contract (`JsString::FLAT_PTR_OFFSET`,
+/// `JsString::FLAT_LEN_OFFSET`): `ptr`/`len` mirror `buffer` at construction,
+/// and the buffer is immutable, so they stay exact for the box's lifetime.
+/// Clones share the buffer and copy the two words.
+#[repr(C)]
+pub struct FlatString {
+    ptr: *const u16,
+    len: usize,
+    buffer: Arc<[u16]>,
+}
+
+impl FlatString {
+    fn new(buffer: Arc<[u16]>) -> Self {
+        Self {
+            ptr: buffer.as_ptr(),
+            len: buffer.len(),
+            buffer,
+        }
+    }
+
+    /// The shared backing buffer (an `Arc` bump).
+    fn shared(&self) -> Arc<[u16]> {
+        self.buffer.clone()
+    }
+}
+
+impl std::ops::Deref for FlatString {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        // SAFETY: `ptr`/`len` are set from `buffer` at construction, the
+        // `buffer` field keeps the allocation alive, and its content is
+        // immutable.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl AsRef<[u16]> for FlatString {
+    fn as_ref(&self) -> &[u16] {
+        self
+    }
+}
+
+impl Clone for FlatString {
+    fn clone(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            len: self.len,
+            buffer: self.buffer.clone(),
+        }
+    }
+}
+
+impl From<Vec<u16>> for FlatString {
+    fn from(units: Vec<u16>) -> Self {
+        Self::new(units.into())
+    }
+}
+
+impl From<&[u16]> for FlatString {
+    fn from(units: &[u16]) -> Self {
+        Self::new(units.into())
+    }
+}
+
+impl From<Arc<[u16]>> for FlatString {
+    fn from(units: Arc<[u16]>) -> Self {
+        Self::new(units)
+    }
+}
+
+impl JsString {
+    /// Discriminant of the `Flat` variant (frozen for the JIT's inline read).
+    pub const TAG_FLAT: u8 = 0;
+    /// Discriminant of the `Small` variant (frozen for the JIT's inline read).
+    pub const TAG_SMALL: u8 = 1;
+    /// Offset of the `u8` discriminant from the `JsString` start.
+    pub const TAG_OFFSET: usize = 0;
+    /// Offset of the variant payload from the `JsString` start.
+    pub const PAYLOAD_OFFSET: usize = 8;
+    /// Offset of the `FlatString` units pointer from the `JsString` start.
+    pub const FLAT_PTR_OFFSET: usize = Self::PAYLOAD_OFFSET;
+    /// Offset of the `FlatString` length from the `JsString` start.
+    pub const FLAT_LEN_OFFSET: usize = Self::PAYLOAD_OFFSET + 8;
+    /// Offset of `Small`'s `len: u8` from the `JsString` start.
+    pub const SMALL_LEN_OFFSET: usize = Self::PAYLOAD_OFFSET;
+    /// Offset of `Small`'s `units` array from the `JsString` start.
+    pub const SMALL_UNITS_OFFSET: usize = Self::PAYLOAD_OFFSET + 2;
 }
 
 /// A flattened-node worklist element: either a JsString node to process.
@@ -275,7 +377,7 @@ impl JsString {
         if units.len() <= SMALL_STRING_CAP {
             return Self::from_utf16(&units);
         }
-        JsString::Flat(units)
+        JsString::Flat(units.into())
     }
 
     pub fn from_utf8(text: &str) -> Self {
@@ -448,7 +550,7 @@ impl JsString {
                 flat,
             } => {
                 let arc = flat.get_or_init(|| match &**parent {
-                    JsString::Flat(units) => units.clone(),
+                    JsString::Flat(units) => units.shared(),
                     other => Arc::from(&other.as_slice()[*offset..*offset + *len]),
                 });
                 match &**parent {
@@ -1002,6 +1104,50 @@ pub fn lookup(id: AtomId) -> JsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The JIT's inline `charCodeAt` read (crates/jit/src/char_code_at.rs)
+    /// addresses the box by the offsets frozen on `JsString`; read a live
+    /// `Flat` and `Small` by those offsets and require the real layout to
+    /// match.
+    #[test]
+    fn jit_layout_contract() {
+        assert_eq!(JsString::TAG_OFFSET, 0);
+        assert_eq!(JsString::TAG_FLAT, 0);
+        assert_eq!(JsString::TAG_SMALL, 1);
+        assert_eq!(std::mem::offset_of!(FlatString, ptr), 0);
+        assert_eq!(std::mem::offset_of!(FlatString, len), 8);
+        assert_eq!(JsString::FLAT_PTR_OFFSET, JsString::PAYLOAD_OFFSET);
+        assert_eq!(JsString::FLAT_LEN_OFFSET, JsString::PAYLOAD_OFFSET + 8);
+        assert_eq!(JsString::SMALL_LEN_OFFSET, JsString::PAYLOAD_OFFSET);
+        assert_eq!(JsString::SMALL_UNITS_OFFSET, JsString::PAYLOAD_OFFSET + 2);
+
+        let flat_units: Vec<u16> = (0..40u16).collect();
+        let flat = JsString::from_utf16(&flat_units);
+        assert!(matches!(flat, JsString::Flat(_)));
+        let base = &flat as *const JsString as *const u8;
+        // SAFETY: the reads stay inside the live box's `JsString` payload and
+        // the pointer/length come from the laid-out fields the JIT reads.
+        unsafe {
+            assert_eq!(*base.add(JsString::TAG_OFFSET), JsString::TAG_FLAT);
+            let ptr = *(base.add(JsString::FLAT_PTR_OFFSET) as *const *const u16);
+            let len = *(base.add(JsString::FLAT_LEN_OFFSET) as *const usize);
+            assert_eq!(len, flat_units.len());
+            assert_eq!(std::slice::from_raw_parts(ptr, len), &flat_units[..]);
+        }
+
+        let small_units = [0x61u16, 0xD83D, 0xDE00, 0x62];
+        let small = JsString::from_utf16(&small_units);
+        assert!(matches!(small, JsString::Small { .. }));
+        let base = &small as *const JsString as *const u8;
+        // SAFETY: as above; `units` holds `SMALL_STRING_CAP` `u16`s inline.
+        unsafe {
+            assert_eq!(*base.add(JsString::TAG_OFFSET), JsString::TAG_SMALL);
+            let len = *base.add(JsString::SMALL_LEN_OFFSET) as usize;
+            assert_eq!(len, small_units.len());
+            let units = base.add(JsString::SMALL_UNITS_OFFSET) as *const u16;
+            assert_eq!(std::slice::from_raw_parts(units, len), &small_units[..]);
+        }
+    }
 
     fn reset_index_atom_memo() {
         INDEX_ATOM_MEMO.with(|memo| {
