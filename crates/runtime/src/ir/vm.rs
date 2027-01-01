@@ -7084,6 +7084,54 @@ impl Vm {
         run.map(Some)
     }
 
+    /// Run a constructor body through its compiled machine code when it has
+    /// some, falling back to the interpreter (`Vm::start`). A tail-call frame
+    /// replacement loops on the next body with the same `Vm` — the nested
+    /// floor the caller installed bounds the replacement — mirroring
+    /// `run_compiled_body_on`. The compiled fall-off-the-end `undefined` maps
+    /// to `Completion::Return`, the same shape the interpreter's trailing
+    /// `Return` produces, so the callers' return rule sees both paths alike.
+    ///
+    /// The nested construct lane called `start` directly, so a class
+    /// constructor was never compiled however hot it got: the minified
+    /// `vscode-oniguruma` UTF-8 encoder constructor ran interpreted while its
+    /// static helper, on the ordinary call path, was compiled.
+    fn run_nested_construct_body(
+        &mut self,
+        agent: &mut Agent,
+        ir: &std::rc::Rc<CompiledBody>,
+    ) -> Result<VmOutcome, JsError> {
+        if ir.scope.is_none() {
+            return self.start(agent, ir);
+        }
+        let mut compiled_ir = std::rc::Rc::clone(ir);
+        loop {
+            match crate::jit::run_jit_body(
+                agent,
+                self,
+                &compiled_ir,
+                compiled_ir.self_call_eligible(),
+            )? {
+                crate::jit::JitRunOutcome::Value(value) => {
+                    return Ok(VmOutcome::Completed(Completion::Return(value)));
+                }
+                crate::jit::JitRunOutcome::TailReplaced => {
+                    compiled_ir = self
+                        .tail_replaced
+                        .take()
+                        .expect("a tail replacement carries the next body");
+                }
+                crate::jit::JitRunOutcome::Suspended(_) => {
+                    return Err(JsError::new(
+                        ErrorKind::TypeError,
+                        "constructor body suspended unexpectedly".into(),
+                    ));
+                }
+                crate::jit::JitRunOutcome::Interp => return self.start(agent, ir),
+            }
+        }
+    }
+
     /// The shared-Vm nested activation for a constructor: the construct rival
     /// of `run_certified_call_nested`, mirroring `ordinary_construct`. Base
     /// constructors create `this` up front; a derived constructor's `this` is
@@ -7382,7 +7430,11 @@ impl Vm {
             self.current_function = Some(function_value);
             self.current_new_target = Some(*callee);
             self.strict = strict;
-            let outcome = match self.start(agent, ir) {
+            // The compiled body runs first when it has machine code, falling
+            // back to the interpreter; a tail-call frame replacement loops on
+            // the next body with the same Vm (the nested floor installed above
+            // bounds the replacement), mirroring `run_compiled_body_on`.
+            let outcome = match self.run_nested_construct_body(agent, ir) {
                 Ok(VmOutcome::Completed(completion)) => {
                     let result =
                         crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
@@ -7677,7 +7729,7 @@ impl Vm {
                     self.nested_frame = None;
                     self.leaf_frame_base = scope.map(|_| base);
                     self.leaf_frame_offset = 0;
-                    let outcome = self.start(agent, ir);
+                    let outcome = self.run_nested_construct_body(agent, ir);
                     if let Some(previous) = saved_floor {
                         self.nested_floor = previous;
                     }

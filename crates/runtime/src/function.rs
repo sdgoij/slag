@@ -5274,6 +5274,44 @@ pub(crate) fn construct_this_object(
     Ok(Value::Object(JsObject::ordinary_object_create(proto)))
 }
 
+/// Run a certified body's compiled machine code when it has some, falling
+/// back to the interpreter (`vm.start`). Returns the completion for a compiled
+/// run, or `None` when the body runs interpreted. A tail-call frame
+/// replacement loops on the next body, like the ordinary call path, so the
+/// value that body completes with is this activation's.
+///
+/// Both certified construct paths called `vm.start` directly, so a class
+/// constructor was never JIT-compiled however hot it got: the minified
+/// `vscode-oniguruma` UTF-8 encoder constructor ran interpreted while its
+/// static helper, on the ordinary call path, was compiled (~5x the
+/// per-iteration cost of the compiled loop).
+fn run_compiled_construct(
+    agent: &mut Agent,
+    vm: &mut crate::ir::Vm,
+    ir: &std::rc::Rc<crate::ir::CompiledBody>,
+) -> Result<Option<Completion>, JsError> {
+    let mut body = ir.clone();
+    loop {
+        let outcome = crate::jit::run_jit_body(agent, vm, &body, body.self_call_eligible())?;
+        match outcome {
+            crate::jit::JitRunOutcome::Value(value) => return Ok(Some(Completion::Return(value))),
+            crate::jit::JitRunOutcome::TailReplaced => {
+                body = vm
+                    .tail_replaced
+                    .take()
+                    .expect("a tail replacement carries the next body");
+            }
+            crate::jit::JitRunOutcome::Suspended(_) => {
+                return Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "constructor body suspended unexpectedly".into(),
+                ));
+            }
+            crate::jit::JitRunOutcome::Interp => return Ok(None),
+        }
+    }
+}
+
 fn ordinary_construct(
     agent: &mut Agent,
     function: &Handle<Function>,
@@ -5391,65 +5429,69 @@ fn ordinary_construct(
                     *vm.frame.get_mut(slot) = this;
                 }
             }
-            let completion = match vm.start(agent, &ir) {
-                Ok(VmOutcome::Completed(completion)) => completion,
-                Ok(VmOutcome::Suspended(_)) => {
-                    agent.return_vm(vm);
-                    return Err(JsError::new(
-                        ErrorKind::TypeError,
-                        "constructor body suspended unexpectedly".into(),
-                    ));
-                }
-                // `run_inner`'s driver consumes tail calls internally; an
-                // escaped one is an internal invariant violation.
-                Ok(VmOutcome::TailCall(_)) => {
-                    agent.return_vm(vm);
-                    return Err(JsError::new(
-                        ErrorKind::TypeError,
-                        "tail call escaped the driver".into(),
-                    ));
-                }
-                // `run_inner`'s driver performs a withdrawn call before the
-                // body can complete; an escaped one is an internal invariant
-                // violation.
-                Ok(VmOutcome::Call) => {
-                    agent.return_vm(vm);
-                    return Err(JsError::new(
-                        ErrorKind::TypeError,
-                        "withdrawn call escaped the driver".into(),
-                    ));
-                }
-                Ok(VmOutcome::Paused(info)) => {
-                    // The stop is this activation's own: park it, and let the
-                    // marker unwind into the step that built the `new`.
-                    agent.set_pause_info(info);
-                    agent.set_pause_in_flight();
-                    if let Ok(context) = agent.running_context() {
-                        let site = vm.take_pause_site();
-                        let context = context.clone();
-                        agent.park_paused_level(crate::agent::PausedLevel {
-                            vm,
-                            body: ir.clone(),
-                            context,
-                            site,
-                            kind: crate::agent::LevelKind::Construct {
-                                this,
-                                this_env: None,
-                            },
-                        });
-                        return Err(crate::ir::pause_unwinds());
-                    }
-                    agent.return_vm(vm);
-                    return Err(crate::ir::pause_without_run());
-                }
-                Err(error) => {
-                    if agent.pause_in_flight() {
+            let compiled = run_compiled_construct(agent, &mut vm, &ir)?;
+            let completion = match compiled {
+                Some(completion) => completion,
+                None => match vm.start(agent, &ir) {
+                    Ok(VmOutcome::Completed(completion)) => completion,
+                    Ok(VmOutcome::Suspended(_)) => {
                         agent.return_vm(vm);
-                        return Err(error);
+                        return Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "constructor body suspended unexpectedly".into(),
+                        ));
                     }
-                    agent.return_vm(vm);
-                    return Err(body_error_after_disposal(agent, &body_env, error));
-                }
+                    // `run_inner`'s driver consumes tail calls internally; an
+                    // escaped one is an internal invariant violation.
+                    Ok(VmOutcome::TailCall(_)) => {
+                        agent.return_vm(vm);
+                        return Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "tail call escaped the driver".into(),
+                        ));
+                    }
+                    // `run_inner`'s driver performs a withdrawn call before the
+                    // body can complete; an escaped one is an internal invariant
+                    // violation.
+                    Ok(VmOutcome::Call) => {
+                        agent.return_vm(vm);
+                        return Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "withdrawn call escaped the driver".into(),
+                        ));
+                    }
+                    Ok(VmOutcome::Paused(info)) => {
+                        // The stop is this activation's own: park it, and let the
+                        // marker unwind into the step that built the `new`.
+                        agent.set_pause_info(info);
+                        agent.set_pause_in_flight();
+                        if let Ok(context) = agent.running_context() {
+                            let site = vm.take_pause_site();
+                            let context = context.clone();
+                            agent.park_paused_level(crate::agent::PausedLevel {
+                                vm,
+                                body: ir.clone(),
+                                context,
+                                site,
+                                kind: crate::agent::LevelKind::Construct {
+                                    this,
+                                    this_env: None,
+                                },
+                            });
+                            return Err(crate::ir::pause_unwinds());
+                        }
+                        agent.return_vm(vm);
+                        return Err(crate::ir::pause_without_run());
+                    }
+                    Err(error) => {
+                        if agent.pause_in_flight() {
+                            agent.return_vm(vm);
+                            return Err(error);
+                        }
+                        agent.return_vm(vm);
+                        return Err(body_error_after_disposal(agent, &body_env, error));
+                    }
+                },
             };
             let result = crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
             agent.return_vm(vm);
@@ -5590,6 +5632,9 @@ fn ordinary_construct(
                 // env at construct can be an unrelated caller.
                 if ir.scope.is_some() {
                     vm.body_context = Some(data.environment);
+                    // Cut 62: the certified construct's `new.target` (the
+                    // frame-slot model has no FunctionEnv to carry it).
+                    vm.current_new_target = Some(*new_target);
                     // Closures created inside the certified body record the
                     // running context's lexical environment; the empty
                     // lexical env `function_declaration_instantiation`
@@ -5626,76 +5671,80 @@ fn ordinary_construct(
                         };
                     }
                 }
-                let completion = match vm.start(agent, ir) {
-                    Ok(VmOutcome::Completed(completion)) => completion,
-                    Ok(VmOutcome::Suspended(_)) => {
-                        agent.return_vm(vm);
-                        return Err(JsError::new(
-                            ErrorKind::TypeError,
-                            "constructor body suspended unexpectedly".into(),
-                        ));
-                    }
-                    // `run_inner`'s driver consumes tail calls internally; an
-                    // escaped one is an internal invariant violation.
-                    Ok(VmOutcome::TailCall(_)) => {
-                        agent.return_vm(vm);
-                        return Err(JsError::new(
-                            ErrorKind::TypeError,
-                            "tail call escaped the driver".into(),
-                        ));
-                    }
-                    // `run_inner`'s driver performs a withdrawn call before
-                    // the body can complete; an escaped one is an internal
-                    // invariant violation.
-                    Ok(VmOutcome::Call) => {
-                        agent.return_vm(vm);
-                        return Err(JsError::new(
-                            ErrorKind::TypeError,
-                            "withdrawn call escaped the driver".into(),
-                        ));
-                    }
-                    Ok(VmOutcome::Paused(info)) => {
-                        // The stop is this activation's own: park it with the
-                        // `this` binding the resume has to fall back to (a
-                        // derived constructor's comes from `super()`, so the
-                        // FunctionEnv travels with the level), then let the
-                        // marker unwind into the step that built the `new`.
-                        agent.set_pause_info(info);
-                        agent.set_pause_in_flight();
-                        if let Ok(context) = agent.running_context() {
-                            let site = vm.take_pause_site();
-                            let context = context.clone();
-                            let kind = if derived {
-                                crate::agent::LevelKind::Construct {
-                                    this: Value::Undefined,
-                                    this_env: Some(function_env),
-                                }
-                            } else {
-                                crate::agent::LevelKind::Construct {
-                                    this,
-                                    this_env: None,
-                                }
-                            };
-                            agent.park_paused_level(crate::agent::PausedLevel {
-                                vm,
-                                body: ir.clone(),
-                                context,
-                                site,
-                                kind,
-                            });
-                            return Err(crate::ir::pause_unwinds());
-                        }
-                        agent.return_vm(vm);
-                        return Err(crate::ir::pause_without_run());
-                    }
-                    Err(error) => {
-                        if agent.pause_in_flight() {
+                let compiled = run_compiled_construct(agent, &mut vm, ir)?;
+                let completion = match compiled {
+                    Some(completion) => completion,
+                    None => match vm.start(agent, ir) {
+                        Ok(VmOutcome::Completed(completion)) => completion,
+                        Ok(VmOutcome::Suspended(_)) => {
                             agent.return_vm(vm);
-                            return Err(error);
+                            return Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "constructor body suspended unexpectedly".into(),
+                            ));
                         }
-                        agent.return_vm(vm);
-                        return Err(body_error_after_disposal(agent, &body_env, error));
-                    }
+                        // `run_inner`'s driver consumes tail calls internally; an
+                        // escaped one is an internal invariant violation.
+                        Ok(VmOutcome::TailCall(_)) => {
+                            agent.return_vm(vm);
+                            return Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "tail call escaped the driver".into(),
+                            ));
+                        }
+                        // `run_inner`'s driver performs a withdrawn call before
+                        // the body can complete; an escaped one is an internal
+                        // invariant violation.
+                        Ok(VmOutcome::Call) => {
+                            agent.return_vm(vm);
+                            return Err(JsError::new(
+                                ErrorKind::TypeError,
+                                "withdrawn call escaped the driver".into(),
+                            ));
+                        }
+                        Ok(VmOutcome::Paused(info)) => {
+                            // The stop is this activation's own: park it with the
+                            // `this` binding the resume has to fall back to (a
+                            // derived constructor's comes from `super()`, so the
+                            // FunctionEnv travels with the level), then let the
+                            // marker unwind into the step that built the `new`.
+                            agent.set_pause_info(info);
+                            agent.set_pause_in_flight();
+                            if let Ok(context) = agent.running_context() {
+                                let site = vm.take_pause_site();
+                                let context = context.clone();
+                                let kind = if derived {
+                                    crate::agent::LevelKind::Construct {
+                                        this: Value::Undefined,
+                                        this_env: Some(function_env),
+                                    }
+                                } else {
+                                    crate::agent::LevelKind::Construct {
+                                        this,
+                                        this_env: None,
+                                    }
+                                };
+                                agent.park_paused_level(crate::agent::PausedLevel {
+                                    vm,
+                                    body: ir.clone(),
+                                    context,
+                                    site,
+                                    kind,
+                                });
+                                return Err(crate::ir::pause_unwinds());
+                            }
+                            agent.return_vm(vm);
+                            return Err(crate::ir::pause_without_run());
+                        }
+                        Err(error) => {
+                            if agent.pause_in_flight() {
+                                agent.return_vm(vm);
+                                return Err(error);
+                            }
+                            agent.return_vm(vm);
+                            return Err(body_error_after_disposal(agent, &body_env, error));
+                        }
+                    },
                 };
                 let result = crate::eval::dispose_env_resources(agent, &body_env, Ok(completion));
                 agent.return_vm(vm);

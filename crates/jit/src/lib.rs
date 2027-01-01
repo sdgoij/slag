@@ -5415,6 +5415,43 @@ outer();";
     }
 
     #[test]
+    fn installed_jit_class_constructor_runs_compiled() {
+        // A class constructor runs through the nested construct lane
+        // (`Vm::run_nested_construct_impl`), which called `vm.start` directly:
+        // the body was never compiled however hot it got (the minified
+        // vscode-oniguruma UTF-8 encoder constructor ran interpreted while its
+        // static helper, on the ordinary call path, compiled). The lane now
+        // tries the compiled body first, so a hot constructor compiles and its
+        // result matches the interpreter. (A derived constructor stays an
+        // environment body with no scope, which the JIT does not lower.)
+        let source = "class B {\n\
+                        constructor(n) {\n\
+                          let t = 0;\n\
+                          for (let i = 0; i < n; i++) t += i * 3;\n\
+                          this.t = t;\n\
+                        }\n\
+                      }\n\
+                      var acc = 0;\n\
+                      for (var k = 0; k < 2000; k++) acc += new B(50).t;\n\
+                      acc;";
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(source).expect("interp runs")
+        };
+        let (value, compiled) = with_jit_agent(|agent| agent.run_script(source).expect("jit runs"));
+        assert_eq!(
+            value, interp,
+            "the compiled constructor must match the interpreter"
+        );
+        assert_eq!(value.as_number(), Some(3675.0 * 2000.0));
+        assert!(
+            compiled >= 1,
+            "the constructor body must compile: {compiled}"
+        );
+    }
+
+    #[test]
     fn installed_jit_unary_operators_match_the_interpreter() {
         // The coercing kinds (`+x`, `-x`, `~x`) route through the real
         // `unary_slow` (the interpreter's `eval_unary_value`); `!x` lowers

@@ -8381,10 +8381,14 @@ impl<'a> Lowerer<'a> {
                 limit,
                 target,
             } => {
-                // The fused initial loop test with a fast-binding limit
-                // (`i < n` where `n` is a slot/global): runs once per loop,
-                // so the relational-slow helper is fine. The counter and the
-                // limit slots are TDZ-checked like `LoadLocal`.
+                // The fused loop test with a fast-binding limit (`i < n`
+                // where `n` is a slot/global). The head label is the loop's
+                // back-edge target, so this runs once per ITERATION for the
+                // general loop shape (`for (let i = 0; i < n; i++)` whose
+                // head is not a `FastLoopHead`): the both-number comparison
+                // must be inline, with `relational_slow` only for a
+                // non-Number operand. The counter and the limit slots are
+                // TDZ-checked like `LoadLocal`.
                 let counter = self.load_slot(*slot);
                 if self.slot_is_lexical(*slot) {
                     self.emit_tdz_check(counter)?;
@@ -8402,12 +8406,7 @@ impl<'a> Lowerer<'a> {
                     }
                     RelLimit::Global(name) => self.emit_global_read(*name)?,
                 };
-                let op_imm = self.builder.ins().iconst(types::I64, *op as i64);
-                let test = self.call_slow(
-                    self.sig_rel,
-                    Helper::RelationalSlow,
-                    &[op_imm, counter, limit_bits],
-                )?;
+                let test = self.emit_rel_test2(*op, counter, limit_bits)?;
                 let block = self.ensure_block(*target);
                 self.cond_jump(test, false, block, index + 1);
             }
