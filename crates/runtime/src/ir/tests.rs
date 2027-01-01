@@ -3327,3 +3327,41 @@ fn writing_a_shadowing_const_stays_on_the_env_path() {
         Some("T1".to_string())
     );
 }
+
+/// A reference read through the environment (a global or an outer binding)
+/// must not start resolving to a lexical declaration that appears LATER in
+/// the body inside a nested scope: the flat name→slot map is function-wide,
+/// so a `for`-head `let` (or block `let`) of the same name would capture the
+/// earlier read and turn it into a TDZ ReferenceError. Such a body stays on
+/// the environment path.
+#[test]
+fn a_reference_before_a_later_lexical_declaration_stays_on_the_env_path() {
+    let mut agent = Agent::new();
+    agent.initialize_host_defined_realm().unwrap();
+    agent
+        .run_script("var __fwd_ref_global__ = 7;")
+        .expect("the global script");
+    let script = "(function () {
+         var r = __fwd_ref_global__;
+         for (let __fwd_ref_global__ = 0; __fwd_ref_global__ < 3; __fwd_ref_global__++) {}
+         return r;
+     })";
+    let value = agent.run_script(script).expect("the forward-ref script");
+    let ValueKind::Function(function) = value.kind() else {
+        panic!("the script must return the function");
+    };
+    let certified = agent
+        .ecma_function(&function.id())
+        .expect("the function record")
+        .ir
+        .as_ref()
+        .is_some_and(|ir| ir.scope.is_some());
+    assert!(
+        !certified,
+        "a reference before a later lexical declaration must stay on the env path"
+    );
+    let result = agent
+        .run_script(&format!("({script})()"))
+        .expect("the call");
+    assert_eq!(result.as_number(), Some(7.0));
+}

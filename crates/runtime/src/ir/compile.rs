@@ -13428,6 +13428,11 @@ struct ShadowFrame {
     /// The shadow bindings already declared, in scan order: name → (slot,
     /// is_const).
     declared: HashMap<crux::AtomId, (usize, bool)>,
+    /// Every name the scope binds lexically, pre-computed at scope entry
+    /// (`direct_block_bindings`, or the `for` head's names): a reference to
+    /// one of them before its declaration is the scope's own TDZ read, not an
+    /// environment read.
+    bound: HashSet<crux::AtomId>,
 }
 
 /// The frame layout under construction: the flat name→slot map (safe
@@ -13456,6 +13461,13 @@ struct FastScopeScan {
     /// ([`FastScopeScan::reclaim_slot`]), and closing a scope whose
     /// declarations own it sets it again.
     retired: HashSet<crux::AtomId>,
+    /// The names referenced while no slot/context binding of that name was
+    /// live (an env/global read at that point). A lexical declaration that
+    /// later claims the flat map's slot for one of these names would make the
+    /// earlier reference resolve to its slot in the compiled body — the flat
+    /// map is function-wide, while the binding is not in scope at the earlier
+    /// point — so such a declaration bails the body to the env path.
+    env_references: HashSet<crux::AtomId>,
     /// The block depths of the loop bodies currently being scanned: a
     /// lexical binding declared at or below one (a loop-body declaration)
     /// is fresh per iteration (spec 14.7.4.3 — the body block re-creates
@@ -13584,16 +13596,31 @@ impl FastScopeScan {
         self.shadow_frames.push(ShadowFrame {
             shadowing: shadowed,
             declared: HashMap::new(),
+            bound: direct_block_bindings(stmts),
         });
     }
 
-    /// Open a scope frame whose shadowing set is given (the `for` statement's
-    /// head lexical scope, the `switch` block).
-    fn push_shadow_frame(&mut self, shadowing: HashSet<crux::AtomId>) {
+    /// Open a scope frame whose shadowing set and bound names are given (the
+    /// `for` statement's head lexical scope, the `switch` block).
+    fn push_shadow_frame(
+        &mut self,
+        shadowing: HashSet<crux::AtomId>,
+        bound: HashSet<crux::AtomId>,
+    ) {
         self.shadow_frames.push(ShadowFrame {
             shadowing,
             declared: HashMap::new(),
+            bound,
         });
+    }
+
+    /// Whether an open scope binds `name` lexically (declared or not yet
+    /// scanned): a reference to it from inside that scope is the scope's own
+    /// TDZ read, which the flat slot reproduces.
+    fn scope_binds_name(&self, name: crux::AtomId) -> bool {
+        self.shadow_frames
+            .iter()
+            .any(|frame| frame.bound.contains(&name))
     }
 
     /// Whether `name` resolves to a shadow binding in an open scope: `false`
@@ -13784,7 +13811,7 @@ impl FastScopeScan {
                         self.for_head_lexicals.insert(*name, depth);
                     }
                 }
-                self.push_shadow_frame(shadow_head);
+                self.push_shadow_frame(shadow_head, head_names.clone());
                 self.open_for_heads.push(head_names);
                 let previous = self.enter_visible(&for_init_lexical_bindings(init.as_ref()));
                 let init_ok = match init {
@@ -14010,6 +14037,11 @@ impl FastScopeScan {
                     // needs a second slot the flat maps cannot express.
                     // A RETIRED binding's slot is reusable — its scope is
                     // closed, so the live ranges are disjoint.
+                    // A reference earlier in the body read an env/global of
+                    // this name: a flat slot here would capture it.
+                    if self.env_references.contains(name) {
+                        return false;
+                    }
                     if !self.retired.contains(name)
                         && (self.slots.contains_key(name) || self.context_slots.contains_key(name))
                     {
@@ -14110,6 +14142,11 @@ impl FastScopeScan {
                             {
                                 return false;
                             }
+                            // An earlier env read of this name would be
+                            // captured by a flat slot for the parameter.
+                            if self.env_references.contains(name) {
+                                return false;
+                            }
                             if self.slots.contains_key(name) && !reusable {
                                 // The parameter shadows a LIVE frame binding of
                                 // the same name, which the flat map cannot hold
@@ -14131,12 +14168,16 @@ impl FastScopeScan {
                         self.open_scope(&handler.body.stmts);
                         if let Some(param) = &handler.param
                             && let BindingPattern::Ident(name) = param
-                            && let Some(top) = self.block_names_stack.last_mut()
                         {
-                            // The parameter shadows a same-name block function
-                            // declaration in the catch body (it is a lexical
-                            // binding in the enclosing scope).
-                            top.insert(*name);
+                            if let Some(top) = self.block_names_stack.last_mut() {
+                                // The parameter shadows a same-name block function
+                                // declaration in the catch body (it is a lexical
+                                // binding in the enclosing scope).
+                                top.insert(*name);
+                            }
+                            if let Some(frame) = self.shadow_frames.last_mut() {
+                                frame.bound.insert(*name);
+                            }
                         }
                         if let Some(name) = unbound_param
                             && let Some(frame) = self.shadow_frames.last_mut()
@@ -14197,11 +14238,11 @@ impl FastScopeScan {
                     shadowed.extend(self.shadowed_by(&case.consequent));
                 }
                 self.block_names_stack.push(HashSet::new());
-                self.push_shadow_frame(shadowed);
                 let mut switch_names = HashSet::new();
                 for case in cases {
                     switch_names.extend(direct_block_bindings(&case.consequent));
                 }
+                self.push_shadow_frame(shadowed, switch_names.clone());
                 let previous = self.enter_visible(&switch_names);
                 let body_ok = cases.iter().all(|case| {
                     // An Annex B block function declaration DIRECTLY in a
@@ -14380,6 +14421,15 @@ impl FastScopeScan {
             }
             self.reclaim_slot(name);
         }
+        // A lexical binding that claims a fresh slot/context binding for a
+        // name an earlier reference read through the environment would make
+        // that reference resolve to this (not yet in scope) binding in the
+        // compiled body: the flat maps are function-wide. Stay on the env
+        // path. (`var` is hoisted, so its forward references are the same
+        // binding and need no guard.)
+        if lexical && self.env_references.contains(&name) {
+            return false;
+        }
         // A captured binding lives in the capture context; a `var`
         // redeclaration reuses its existing slot/context binding.
         if self.captured.contains(&name) && !self.context_slots.contains_key(&name) {
@@ -14540,9 +14590,23 @@ impl FastScopeScan {
                     .annex_b
                     .iter()
                     .all(|entry| entry.name != *name || entry.var_slot.is_none());
-                !self.retired.contains(name)
+                if !self.retired.contains(name)
                     || !block_scoped_only
                     || self.block_names_stack.iter().any(|set| set.contains(name))
+                {
+                    // A reference with no live slot/context binding of this
+                    // name is an env/global read at this point: record it so a
+                    // lexical declaration scanned later cannot claim the flat
+                    // map's slot for a binding that is not in scope here.
+                    if !self.slots.contains_key(name)
+                        && !self.context_slots.contains_key(name)
+                        && !self.scope_binds_name(*name)
+                    {
+                        self.env_references.insert(*name);
+                    }
+                    return true;
+                }
+                false
             }
             ExprKind::Paren(inner) => self.expr(inner, depth),
             ExprKind::Unary { operand, .. } => self.expr(operand, depth),
