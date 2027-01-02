@@ -22,7 +22,7 @@
 //!
 //! What it does not carry yet ends the walk with [`Unsupported`], which names
 //! the value it refused: a proxy, a module namespace, an indexed
-//! accessor, an array whose `length` is not an index, a `DataView`, a shared or
+//! accessor, an array whose `length` is not an index, a shared or
 //! detached buffer, a host pointer the host's external-reference table does not
 //! have, a host callback (a built-in that is not an intrinsic) when the host
 //! supplies none of its own, a function
@@ -31,9 +31,9 @@
 //! record a function closed over that is neither declarative nor function: a
 //! lookup walks a record's own binding list and nothing else, so an object,
 //! module or global record is refused by kind. A **method**, an **accessor**, a
-//! **typed array**, the **buffer** it views, a **host object**, an **arguments
-//! object** and a **String object** are no longer on that list: each carries
-//! what it is made of now.
+//! **typed array**, the **buffer** it views, a **DataView**, a **host object**,
+//! an **arguments object** and a **String object** are no longer on that list:
+//! each carries what it is made of now.
 //!
 //! A host object carries its **state**, not its behaviour: the host's own
 //! internal methods are callbacks in the process that built the object, so what
@@ -204,7 +204,7 @@ use crate::realm::Realm;
 pub const MAGIC: &[u8; 8] = b"SLAGSNP\0";
 
 /// The format this tree writes and reads.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 /// magic (8) + version (4) + word size (1) + endianness (1) + reserved (2) +
 /// body length (4) + context count (4).
@@ -238,6 +238,7 @@ const REC_STRING_OBJECT: u8 = 23;
 const REC_KEYED: u8 = 24;
 const REC_DATE: u8 = 25;
 const REC_REGEXP: u8 = 26;
+const REC_DATA_VIEW: u8 = 27;
 
 // Which of the four collection tables a `REC_KEYED` record describes: the strong
 // Map and Set, and the WeakMap and WeakSet. They share one record because they
@@ -656,6 +657,17 @@ enum Record {
         byte_length: u32,
         array_length: u32,
         auto_length: bool,
+        proto: u32,
+        extensible: bool,
+        properties: Vec<StoredProperty>,
+    },
+    /// A DataView: the buffer it views, its geometry (`byte_length: None` is an
+    /// auto-length view, whose byte length tracks the buffer), and its object
+    /// part. The bytes are the buffer's own record, like a typed array's.
+    DataView {
+        buffer: u32,
+        byte_offset: u32,
+        byte_length: Option<u32>,
         proto: u32,
         extensible: bool,
         properties: Vec<StoredProperty>,
@@ -2726,18 +2738,13 @@ fn array_buffer_state<'a>(
     agent.buffer_state(object.id())
 }
 
-/// Whether this object is a DataView, whose view state the agent holds the same
-/// way it holds a buffer's.
-fn is_data_view(agent: &Agent, object: &Handle<JsObject>) -> bool {
-    agent.has_data_view(object.id())
-}
-
 /// Every value an object reaches: its prototype, its keys, and its values.
 ///
 /// An Array's elements are its values too, and its `length` is neither an
 /// element nor an ordinary property, so the two exotics are asked the question
-/// their kind makes meaningful — and a typed array is asked it the same way, its
-/// buffer being the one value it is made of. A host pointer has no children: what
+/// their kind makes meaningful — and a typed array and a DataView are asked it
+/// the same way, their buffer being the one value they are made of. A host
+/// pointer has no children: what
 /// it names is the host's, written as an index into the table the host supplies.
 /// Every *other* exotic kind is refused here rather than walked: its own state is
 /// not in `properties`, so writing it as the ordinary object its shape would
@@ -2751,11 +2758,11 @@ fn children(agent: &Agent, object: &Handle<JsObject>) -> Result<Vec<Value>, Unsu
     {
         children.push(Value::Object(prototype));
     }
-    if is_data_view(agent, object) {
-        return Err(Unsupported::new(
-            "a data view",
-            "a data view's buffer and geometry are not carried yet, and an ordinary object is not what it is",
-        ));
+    if let Some(buffer) = agent
+        .dataview_state(object.id())
+        .map(|state| state.buffer_object)
+    {
+        children.push(buffer);
     }
     if let Some(state) = array_buffer_state(agent, object) {
         if state.is_shared || state.growable {
@@ -2771,10 +2778,10 @@ fn children(agent: &Agent, object: &Handle<JsObject>) -> Result<Vec<Value>, Unsu
             ));
         }
     }
-    // A view whose data the agent holds rather than the object: a DataView is not
-    // carried at all (writing it as the ordinary object it looks like would read
-    // back as one, with no view state), and a buffer this format cannot rebuild
-    // as what it was is refused here, where the walk names what it refuses.
+    // A DataView's bytes live in the buffer its view state names, so the buffer
+    // is the one value it is made of; its own properties are walked below with
+    // every other object's. A buffer this format cannot rebuild as what it was
+    // is refused here, where the walk names what it refuses.
     match &object.kind {
         ObjectKind::Ordinary => {}
         ObjectKind::Array(_) => {
@@ -3197,6 +3204,9 @@ fn write_record(
             }
             None if agent.has_regexp(object.id()) => {
                 write_regexp(agent, realm, object, serials, body)?
+            }
+            None if agent.has_data_view(object.id()) => {
+                write_data_view(agent, realm, object, serials, body)?
             }
             None => {
                 if let ObjectKind::External(pointer) = &object.kind {
@@ -4056,6 +4066,50 @@ fn write_typed_array(
     Ok(())
 }
 
+/// Write a DataView as the buffer it views, its geometry, and its object part.
+///
+/// The bytes are the **buffer's** record, like a typed array's: a view is a
+/// window onto the block, so what the record adds is where the window starts,
+/// how long it is (or that it tracks the buffer — an auto-length view), and the
+/// object part. Two views over one buffer, one of them a DataView, write one
+/// buffer record and come back sharing one buffer.
+fn write_data_view(
+    agent: &Agent,
+    realm: &Handle<Realm>,
+    object: Handle<JsObject>,
+    serials: &HashMap<Identity, u32>,
+    body: &mut Vec<u8>,
+) -> Result<(), Unsupported> {
+    let Some((buffer_object, byte_offset, byte_length)) = agent
+        .dataview_state(object.id())
+        .map(|state| (state.buffer_object, state.byte_offset, state.byte_length))
+    else {
+        return Err(Unsupported::new(
+            "a data view",
+            "its view state is not registered",
+        ));
+    };
+    body.push(REC_DATA_VIEW);
+    write_u32(body, serial_in(realm, serials, buffer_object));
+    write_u32(
+        body,
+        length_as_u32(byte_offset, "a data view's byte offset")?,
+    );
+    match byte_length {
+        Some(length) => {
+            body.push(1);
+            write_u32(body, length_as_u32(length, "a data view's byte length")?);
+        }
+        // An auto-length view's length is the buffer's, derived on every read;
+        // writing it would write a number nothing honours.
+        None => body.push(0),
+    }
+    write_u32(body, prototype_serial(realm, &object, serials)?);
+    body.push(u8::from(object.extensible.get()));
+    write_properties(realm, &object, serials, body)?;
+    Ok(())
+}
+
 /// The environment a mapped arguments object's parameter accessors read and
 /// write, when it has one.
 ///
@@ -4520,6 +4574,27 @@ fn read_record(reader: &mut Reader<'_>) -> Result<Record, DecodeError> {
                 properties,
             })
         }
+        REC_DATA_VIEW => {
+            let buffer = reader.u32().ok_or(DecodeError::Truncated)?;
+            let byte_offset = reader.u32().ok_or(DecodeError::Truncated)?;
+            let fixed = reader.u8().ok_or(DecodeError::Truncated)? != 0;
+            let byte_length = if fixed {
+                Some(reader.u32().ok_or(DecodeError::Truncated)?)
+            } else {
+                None
+            };
+            let proto = reader.u32().ok_or(DecodeError::Truncated)?;
+            let extensible = reader.u8().ok_or(DecodeError::Truncated)? != 0;
+            let properties = read_properties(reader)?;
+            Ok(Record::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+                proto,
+                extensible,
+                properties,
+            })
+        }
         REC_ARGUMENTS => {
             let mapped = reader.u8().ok_or(DecodeError::Truncated)? != 0;
             // The two fields a mapped object has on top of an unmapped one are
@@ -4959,6 +5034,20 @@ impl Builder<'_> {
             .intrinsics
             .get(&name)
             .ok_or_else(|| DecodeError::UnknownIntrinsic(name.clone()))?;
+        crate::context::as_object(&value)
+            .ok_or_else(|| DecodeError::UnrebuildableBuffer(format!("{name} is not an object")))
+    }
+
+    /// The `DataView` prototype intrinsic: the interim link a DataView record
+    /// whose own `[[Prototype]]` is null (or the recorded %DataView.prototype%
+    /// itself) is constructed with, since the construction takes an object.
+    fn data_view_prototype(&self) -> Result<Handle<JsObject>, DecodeError> {
+        let name = "%DataView.prototype%";
+        let value = self
+            .realm
+            .intrinsics
+            .get(name)
+            .ok_or_else(|| DecodeError::UnknownIntrinsic(name.to_owned()))?;
         crate::context::as_object(&value)
             .ok_or_else(|| DecodeError::UnrebuildableBuffer(format!("{name} is not an object")))
     }
@@ -5788,6 +5877,91 @@ impl Builder<'_> {
                     return Err(DecodeError::UnrebuildableBuffer(
                         "the view tracks the buffer, the record does not say so".into(),
                     ));
+                }
+                self.remember(index, Built::Object(object));
+                define_properties(self, object, properties)?;
+                // Extensibility last, for the reason `Record::Object` states.
+                object.extensible.set(*extensible);
+                Built::Object(object)
+            }
+            Record::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+                proto,
+                extensible,
+                properties,
+            } => {
+                // The buffer first: the view is a window onto its block, and the
+                // engine's own DataView path reads that block out of the
+                // buffer's registered state.
+                let buffer_value = self.materialize(*buffer)?;
+                let Some(buffer_object) = buffer_value.as_object() else {
+                    return Err(DecodeError::UnrebuildableBuffer(
+                        "the view's buffer is not an object".into(),
+                    ));
+                };
+                if array_buffer_state(self.agent, &buffer_object).is_none() {
+                    return Err(DecodeError::UnrebuildableBuffer(
+                        "the view's buffer is not an ArrayBuffer".into(),
+                    ));
+                }
+                let prototype = self.data_view_prototype()?;
+                let recorded_prototype = self.prototype(*proto)?;
+                let construction_prototype = recorded_prototype.unwrap_or(prototype);
+                // The engine's own view path: a byte offset, then the byte
+                // length for a fixed view — an auto-length view has none, its
+                // length is the buffer's.
+                let args = match byte_length {
+                    Some(length) => vec![
+                        Value::Number(*byte_offset as f64),
+                        Value::Number(*length as f64),
+                    ],
+                    None => vec![Value::Number(*byte_offset as f64)],
+                };
+                let value = crate::builtins::dataview::data_view_buffer_path(
+                    self.agent,
+                    construction_prototype,
+                    &buffer_value,
+                    &args,
+                )
+                .map_err(|error| {
+                    DecodeError::UnrebuildableBuffer(format!(
+                        "the engine would not make the view: {error}"
+                    ))
+                })?;
+                let Some(object) = value.as_object() else {
+                    return Err(DecodeError::UnrebuildableBuffer(
+                        "the view's construction did not answer an object".into(),
+                    ));
+                };
+                // A null link is the one the construction could not be handed, so
+                // it is the one that has to be set afterwards.
+                if recorded_prototype.is_none() {
+                    object.set_prototype_of(None).map_err(|error| {
+                        DecodeError::UnrebuildableBuffer(format!(
+                            "its prototype could not be cleared: {error}"
+                        ))
+                    })?;
+                }
+                // The engine derived the geometry from the buffer; the record says
+                // what it was. The two have to agree, or the blob describes a view
+                // this build cannot make and the numbers are what would be wrong.
+                let Some((offset, length)) = self
+                    .agent
+                    .dataview_state(object.id())
+                    .map(|state| (state.byte_offset, state.byte_length))
+                else {
+                    return Err(DecodeError::UnrebuildableBuffer(
+                        "the view's construction did not answer a data view".into(),
+                    ));
+                };
+                if offset != *byte_offset as usize
+                    || length != byte_length.map(|length| length as usize)
+                {
+                    return Err(DecodeError::UnrebuildableBuffer(format!(
+                        "the view's geometry is offset {offset} length {length:?}, the record says offset {byte_offset} length {byte_length:?}"
+                    )));
                 }
                 self.remember(index, Built::Object(object));
                 define_properties(self, object, properties)?;
@@ -9544,20 +9718,17 @@ mod tests {
         );
     }
 
-    /// A view whose data the agent holds rather than the object — a `DataView` —
-    /// and a buffer this format cannot rebuild as what it was are refused by name.
-    /// The first is a *wrong answer* the walk used to give rather than a missing
-    /// feature: a DataView was written as the ordinary object it looks like, and
-    /// the restore handed back an object with no view state at all. The other two
-    /// are buffers whose *identity* is the value — the memory another agent holds,
-    /// and the absence a detach leaves behind.
+    /// A buffer this format cannot rebuild as what it was is refused by name.
+    /// These are buffers whose *identity* is the value — the memory another agent
+    /// holds (shared), and the absence a detach leaves behind. A `DataView` used
+    /// to be on this list as a *wrong answer* the walk gave rather than a missing
+    /// feature; it now travels as its own record and rounds trips below.
     #[test]
-    fn a_view_or_buffer_this_format_cannot_rebuild_is_refused_by_name() {
+    fn a_buffer_this_format_cannot_rebuild_is_refused_by_name() {
         let mut isolate = api::Isolate::new();
         let context = api::Context::new(&mut isolate).expect("a realm");
         let realm = *context.realm();
         for (source, expected) in [
-            ("new DataView(new ArrayBuffer(8))", "a data view"),
             ("new SharedArrayBuffer(8)", "a shared array buffer"),
             (
                 "new SharedArrayBuffer(8, { maxByteLength: 16 })",
@@ -9687,6 +9858,113 @@ mod tests {
             .map(|text| text.to_string_lossy()),
             Some("2,2,4,9,7".to_string()),
             "the window, and the bytes on both sides of it"
+        );
+    }
+
+    /// A `DataView` is carried as the kind it is, the buffer it views and its
+    /// geometry. Its accessors read the buffer's block, so the values, the kind and
+    /// a write through the restored view all have to survive the round trip.
+    #[test]
+    fn a_data_view_round_trips_with_its_bytes_and_geometry() {
+        let mut isolate = api::Isolate::new();
+        let context = api::Context::new(&mut isolate).expect("a realm");
+        let realm = *context.realm();
+        let view = context
+            .try_eval(
+                "(function () { const buffer = new ArrayBuffer(8); const all = new Uint8Array(buffer); \
+                 all[2] = 1; all[3] = 2; all[4] = 3; all[5] = 4; all[0] = 9; all[7] = 7; \
+                 return new DataView(buffer, 2, 4); })()",
+            )
+            .expect("a data view")
+            .into_value();
+
+        let back = round_trip(&isolate, &realm, view);
+        assert_eq!(
+            run_restored(
+                &isolate,
+                &realm,
+                back,
+                "[restored.getUint32(0, true), restored.getUint8(0), restored.getUint8(3), \
+                 restored.byteOffset, restored.byteLength, restored.buffer.byteLength, \
+                 restored.constructor.name, Array.isArray(restored)].join(',')"
+            )
+            .as_string()
+            .map(|text| text.to_string_lossy()),
+            Some("67305985,1,4,2,4,8,DataView,false".to_string()),
+            "the bytes read through the accessors, the geometry, the kind and the buffer"
+        );
+        // The view's accessors write into the buffer's block, so a write through
+        // the restored view has to reach the restored buffer.
+        assert_eq!(
+            run_restored(
+                &isolate,
+                &realm,
+                back,
+                "restored.setUint8(1, 42); new Uint8Array(restored.buffer)[3]"
+            )
+            .as_number(),
+            Some(42.0),
+            "the view and its buffer share one block"
+        );
+    }
+
+    /// An auto-length `DataView` carries no length: its length is whatever the
+    /// buffer's is, so the record stores only the offset and the flag.
+    #[test]
+    fn a_auto_length_data_view_comes_back_without_a_length() {
+        let mut isolate = api::Isolate::new();
+        let context = api::Context::new(&mut isolate).expect("a realm");
+        let realm = *context.realm();
+        let view = context
+            .try_eval(
+                "(function () { const buffer = new ArrayBuffer(8); \
+                 const all = new Uint8Array(buffer); all[6] = 5; return new DataView(buffer, 2); })()",
+            )
+            .expect("an auto-length data view")
+            .into_value();
+
+        let back = round_trip(&isolate, &realm, view);
+        assert_eq!(
+            run_restored(
+                &isolate,
+                &realm,
+                back,
+                "[restored.byteOffset, restored.byteLength, restored.getUint8(4)].join(',')"
+            )
+            .as_string()
+            .map(|text| text.to_string_lossy()),
+            Some("2,6,5".to_string()),
+            "the offset, the derived length and the last byte"
+        );
+    }
+
+    /// A `DataView` and a typed array over one buffer come back over **one**
+    /// buffer: both records name the buffer, so the serial map makes it one object.
+    #[test]
+    fn a_data_view_and_a_typed_array_share_one_buffer() {
+        let mut isolate = api::Isolate::new();
+        let context = api::Context::new(&mut isolate).expect("a realm");
+        let realm = *context.realm();
+        let pair = context
+            .try_eval(
+                "(function () { const buffer = new ArrayBuffer(8); \
+                 return { u8: new Uint8Array(buffer, 0, 4), dv: new DataView(buffer, 2, 4) }; })()",
+            )
+            .expect("two views")
+            .into_value();
+
+        let back = round_trip(&isolate, &realm, pair);
+        assert_eq!(
+            run_restored(
+                &isolate,
+                &realm,
+                back,
+                "[restored.u8.buffer === restored.dv.buffer, restored.u8.buffer.byteLength].join(',')"
+            )
+            .as_string()
+            .map(|text| text.to_string_lossy()),
+            Some("true,8".to_string()),
+            "one buffer behind both records"
         );
     }
 

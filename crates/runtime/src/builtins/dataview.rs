@@ -228,6 +228,99 @@ pub(crate) fn data_view_construct(
     Ok(Value::Object(object))
 }
 
+/// Construct a DataView over `buffer` with `prototype` directly: the snapshot
+/// restore path, which has the prototype object in hand rather than a
+/// constructor to read one off. `args` is `[byteOffset]` for an auto-length
+/// view (one whose byte length tracks the buffer) or `[byteOffset, byteLength]`
+/// for a fixed one, the same argument shape `typed_array_buffer_path` takes.
+///
+/// No user code runs here (the prototype is given, not read off a
+/// constructor), so the checks are the spec's without the re-entrant
+/// detached/bounds re-check `data_view_construct` needs after resolving it.
+pub fn data_view_buffer_path(
+    agent: &mut Agent,
+    prototype: Handle<JsObject>,
+    buffer: &Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(buffer_object) = as_object(buffer) else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "First argument is not an object".into(),
+        ));
+    };
+    if !agent.has_buffer(buffer_object.id()) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "First argument is not an ArrayBuffer".into(),
+        ));
+    }
+    let byte_offset = match args.first() {
+        None => 0,
+        Some(value) if value.is_undefined() => 0,
+        Some(value) => to_index(value)? as usize,
+    };
+    if crate::builtins::array_buffer::is_detached(agent, buffer_object.id()) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "ArrayBuffer is detached".into(),
+        ));
+    }
+    let buffer_byte_length = agent
+        .buffer_state(buffer_object.id())
+        .map(|state| state.byte_length)
+        .unwrap_or(0);
+    let byte_length = match args.get(1) {
+        None => {
+            if byte_offset > buffer_byte_length {
+                return Err(JsError::new(
+                    ErrorKind::RangeError,
+                    "byteOffset exceeds the buffer length".into(),
+                ));
+            }
+            None
+        }
+        Some(value) if value.is_undefined() => {
+            if byte_offset > buffer_byte_length {
+                return Err(JsError::new(
+                    ErrorKind::RangeError,
+                    "byteOffset exceeds the buffer length".into(),
+                ));
+            }
+            None
+        }
+        Some(value) => {
+            let length = to_index(value)? as usize;
+            if byte_offset
+                .checked_add(length)
+                .is_none_or(|end| end > buffer_byte_length)
+            {
+                return Err(JsError::new(
+                    ErrorKind::RangeError,
+                    "DataView range exceeds the buffer".into(),
+                ));
+            }
+            Some(length)
+        }
+    };
+    if view_out_of_bounds(agent, buffer_object.id(), byte_offset, byte_length) {
+        return Err(JsError::new(
+            ErrorKind::RangeError,
+            "DataView is out of bounds".into(),
+        ));
+    }
+    let object = JsObject::ordinary_object_create(Some(prototype));
+    agent.register_dataview(
+        object.id(),
+        DataViewState {
+            buffer_object: *buffer,
+            byte_length,
+            byte_offset,
+        },
+    );
+    Ok(Value::Object(object))
+}
+
 /// DataView.prototype.buffer (spec 25.4.4.1).
 fn get_buffer(agent: &mut Agent, this: &Value, _args: &[Value]) -> Result<Value, JsError> {
     let object = require_data_view(agent, this)?;
