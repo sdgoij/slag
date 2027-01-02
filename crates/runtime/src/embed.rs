@@ -231,6 +231,24 @@ impl FunctionCall<'_> {
         )?))
     }
 
+    /// Create a SharedArrayBuffer over a block the host already holds (the
+    /// re-entrant counterpart of [`Context::shared_array_buffer_from_shared`]),
+    /// for a host function that hands a shared block it received from another
+    /// call back to JavaScript.
+    pub fn shared_array_buffer_from_shared(
+        &self,
+        shared: SharedBuffer,
+        byte_length: usize,
+    ) -> Result<JsValue, JsError> {
+        let agent = crate::context::callback_agent(self.agent)?;
+        let value = crate::builtins::array_buffer::shared_array_buffer_from_block(
+            agent,
+            shared,
+            byte_length,
+        )?;
+        Ok(JsValue(value))
+    }
+
     /// Create a host function in the running realm (the re-entrant counterpart
     /// of [`Context::create_function`]), for a host function that must build
     /// the functions it returns.
@@ -5646,6 +5664,41 @@ mod tests {
         context.set_max_young_space(64 * 1024);
         context.set_max_young_space(0);
         assert_eq!(context.eval("1 + 1").unwrap().as_number(), Some(2.0));
+    }
+
+    #[test]
+    fn a_host_callback_can_rewrap_a_shared_array_buffer() {
+        let mut context = Context::new().unwrap();
+        let rewrap = context
+            .create_function(
+                "rewrap",
+                1,
+                Box::new(|call| {
+                    let value = call.arg(0).ok_or_else(|| {
+                        JsError::new(ErrorKind::TypeError, "missing value".into())
+                    })?;
+                    let info = crate::embed::buffer_info(&value)
+                        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "not a buffer".into()))?;
+                    assert!(info.is_shared, "the argument must be a SharedArrayBuffer");
+                    call.shared_array_buffer_from_shared(info.block, info.byte_length)
+                }),
+            )
+            .unwrap();
+        context.set_global("rewrap", rewrap).unwrap();
+        let result = context
+            .eval(
+                "var a = new SharedArrayBuffer(16); var b = rewrap(a); \
+                 new Uint8Array(a)[0] = 7; \
+                 var i = new Int32Array(b); Atomics.store(i, 1, 42); \
+                 [b instanceof SharedArrayBuffer, b.byteLength, new Uint8Array(b)[0], \
+                  Atomics.load(new Int32Array(a), 1)].join(',')",
+            )
+            .unwrap();
+        assert_eq!(
+            result.as_string().as_deref(),
+            Some("true,16,7,42"),
+            "the rewrapped SharedArrayBuffer must share the block with the original"
+        );
     }
 
     #[test]
