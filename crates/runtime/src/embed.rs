@@ -1419,6 +1419,15 @@ impl Context {
         self.agent.set_young_generation_limit(bytes);
     }
 
+    /// Set the realm's `[[CanBlock]]`: whether `Atomics.wait` may suspend this
+    /// agent on a shared buffer (`false` by default, the main thread's value;
+    /// true for an agent that runs on its own thread, like Slag's own worker
+    /// agents). `Atomics.notify` on another agent wakes a blocked waiter
+    /// through the process-wide waiter registry.
+    pub fn set_can_block(&mut self, can_block: bool) {
+        self.agent.can_block = can_block;
+    }
+
     /// The realm's global object.
     pub fn global(&self) -> Result<JsObject, JsError> {
         Ok(JsObject(self.agent.current_realm()?.global_object))
@@ -5664,6 +5673,28 @@ mod tests {
         context.set_max_young_space(64 * 1024);
         context.set_max_young_space(0);
         assert_eq!(context.eval("1 + 1").unwrap().as_number(), Some(2.0));
+    }
+
+    #[test]
+    fn can_block_gates_atomics_wait() {
+        let mut context = Context::new().unwrap();
+        let script = "globalThis.view = new Int32Array(new SharedArrayBuffer(4));";
+        context.eval(script).unwrap();
+        let error = context
+            .eval(
+                "try { Atomics.wait(globalThis.view, 0, 0, 0); 'allowed' } catch (e) { e.message }",
+            )
+            .unwrap();
+        assert_eq!(
+            error.as_string().as_deref(),
+            Some("Atomics.wait cannot be called on the main thread"),
+            "a realm that cannot block must refuse Atomics.wait even for a zero timeout"
+        );
+        context.set_can_block(true);
+        let waited = context
+            .eval("Atomics.wait(globalThis.view, 0, 0, 10)")
+            .unwrap();
+        assert_eq!(waited.as_string().as_deref(), Some("timed-out"));
     }
 
     #[test]
