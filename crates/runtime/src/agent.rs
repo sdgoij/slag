@@ -2779,6 +2779,11 @@ pub struct Agent {
     /// `--nursery-stress` can tune it without a rebuild (the tuning cut's whole
     /// point).
     pub nursery_threshold: Cell<usize>,
+    /// A5: the young generation's byte ceiling that also paces a minor
+    /// collection (the byte twin of [`Self::nursery_threshold`], defaulting to
+    /// the engine's `NURSERY_BYTES`). A host sets this for
+    /// `worker_threads`' `resourceLimits.maxYoungGenerationSizeMb`.
+    pub young_generation_limit: Cell<usize>,
     /// The live-box count after the last *major* collection, for the growth
     /// threshold that decides when a safe point collects. Minors deliberately
     /// do not update it: it is the old generation's baseline (a minor promotes
@@ -2867,7 +2872,7 @@ const DEFAULT_NURSERY_THRESHOLD: usize = 32768;
 /// 16 MiB matches the default count at the ~450-byte object this engine
 /// allocates, so small-object cadence is unchanged; a cohort of large boxes
 /// now arms a minor after a bounded number of them instead of never.
-const NURSERY_BYTES: usize = 16 * 1024 * 1024;
+const NURSERY_BYTES: usize = 16 * 1024 * 1024; // the default `young_generation_limit`
 
 /// The floor on the major's byte baseline. The box baseline has an equivalent
 /// floor of 1 024 boxes (~450 KiB at this engine's object size); without one a
@@ -3510,6 +3515,7 @@ impl Agent {
             },
             gc_stress: Cell::new(false),
             nursery_threshold: Cell::new(DEFAULT_NURSERY_THRESHOLD),
+            young_generation_limit: Cell::new(NURSERY_BYTES),
             last_collected_live: Cell::new(0),
             last_collected_live_bytes: Cell::new(0),
             jsx_config: None,
@@ -5558,7 +5564,10 @@ impl Agent {
         let young_dominated = young > threshold.max(self.nursery_threshold.get());
         let minor_growth = crux::heap::minor_growth();
         let young_threshold = self.nursery_threshold.get().saturating_mul(minor_growth);
-        let young_byte_threshold = NURSERY_BYTES.saturating_mul(minor_growth);
+        let young_byte_threshold = self
+            .young_generation_limit
+            .get()
+            .saturating_mul(minor_growth);
         // Pace a minor on the *net* off-arena payload grown since the last
         // collection. A loop that allocates and discards large element buffers
         // keeps its box count (and arena bytes) low, so none of the other arms
@@ -5778,6 +5787,15 @@ impl Agent {
     /// collection at a safe point. The tuning knob the cut exists for.
     pub fn set_nursery_threshold(&self, threshold: usize) {
         self.nursery_threshold.set(threshold.max(1));
+    }
+
+    /// Set the young generation's byte ceiling: the minor-collection byte
+    /// threshold scales from this instead of the default `NURSERY_BYTES`
+    /// (16 MiB). Exceeding it paces a minor collection; it is not an
+    /// out-of-memory. `bytes == 0` restores the default.
+    pub fn set_young_generation_limit(&self, bytes: usize) {
+        self.young_generation_limit
+            .set(if bytes == 0 { NURSERY_BYTES } else { bytes });
     }
 
     /// A5 `--nursery-stress`: run a minor collection at **every safe point**

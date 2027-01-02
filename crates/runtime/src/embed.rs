@@ -1392,6 +1392,15 @@ impl Context {
         self.agent.set_max_old_space(bytes);
     }
 
+    /// Set the young generation's byte ceiling (`worker_threads`'
+    /// `resourceLimits.maxYoungGenerationSizeMb`): the minor-collection byte
+    /// threshold scales from this instead of the default 16 MiB; `0` restores
+    /// the default. Exceeding it paces a minor collection, it is not a hard
+    /// out-of-memory.
+    pub fn set_max_young_space(&mut self, bytes: usize) {
+        self.agent.set_young_generation_limit(bytes);
+    }
+
     /// The realm's global object.
     pub fn global(&self) -> Result<JsObject, JsError> {
         Ok(JsObject(self.agent.current_realm()?.global_object))
@@ -5596,6 +5605,47 @@ mod tests {
             result.is_err(),
             "a heap over the --max-old-space ceiling must terminate"
         );
+    }
+
+    #[test]
+    fn a_young_generation_limit_paces_minor_collections() {
+        use crux::heap::{GcGeneration, GcObserver};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Minors(Rc<RefCell<usize>>);
+        impl GcObserver for Minors {
+            fn prologue(&self, generation: GcGeneration) {
+                if generation == GcGeneration::Minor {
+                    *self.0.borrow_mut() += 1;
+                }
+            }
+            fn epilogue(&self, _generation: GcGeneration) {}
+        }
+        const WORKLOAD: &str = "var a = []; for (var i = 0; i < 20000; i++) a.push({ i: i, s: 'x'.repeat(64) + i }); a.length";
+        let run = |limit: Option<usize>| -> (usize, Option<f64>) {
+            let mut context = Context::new().unwrap();
+            let minors = Rc::new(RefCell::new(0usize));
+            context.add_collection_observer(Box::new(Minors(Rc::clone(&minors))));
+            if let Some(bytes) = limit {
+                context.set_max_young_space(bytes);
+            }
+            let length = context.eval(WORKLOAD).unwrap().as_number();
+            (*minors.borrow(), length)
+        };
+        let (limited, limited_len) = run(Some(64 * 1024));
+        let (default, default_len) = run(None);
+        assert_eq!(limited_len, Some(20000.0));
+        assert_eq!(default_len, Some(20000.0));
+        assert!(
+            limited > default,
+            "a 64 KiB young ceiling must pace more minors than the 16 MiB default ({limited} vs {default})"
+        );
+        // Resetting to 0 restores the default ceiling.
+        let mut context = Context::new().unwrap();
+        context.set_max_young_space(64 * 1024);
+        context.set_max_young_space(0);
+        assert_eq!(context.eval("1 + 1").unwrap().as_number(), Some(2.0));
     }
 
     #[test]
