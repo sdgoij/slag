@@ -1389,14 +1389,24 @@ fn lower_inst(
                 builder.seal_block(string);
             }
             if let Some(string_len) = string_len {
-                // A String receiver serves `length` from the box through the
-                // narrow helper; any other receiver falls to the general path.
+                // A String receiver serves `length` from the box: a leaf string
+                // reads its length inline from the frozen layout, any other
+                // shape takes the narrow helper, and any non-String receiver
+                // falls to the general path.
                 builder.switch_to_block(string_len);
                 let is_str = is_string(builder, object);
                 let str_len = builder.create_block();
                 builder.ins().brif(is_str, str_len, &[], slow, &[]);
                 builder.seal_block(str_len);
                 builder.switch_to_block(str_len);
+                let helper = builder.create_block();
+                let hit = crate::string_length::emit_string_length_inline(builder, object, helper);
+                builder.switch_to_block(hit);
+                let len = builder.block_params(hit)[0];
+                builder.def_var(result, len);
+                builder.ins().jump(merge, &[]);
+                builder.seal_block(helper);
+                builder.switch_to_block(helper);
                 let len = call_helper(
                     builder,
                     helpers,
@@ -6084,6 +6094,16 @@ fn emit_member_chain_read(
             builder.ins().brif(is_str, str_len, &[], obj_entry, &[]);
             builder.seal_block(str_len);
             builder.switch_to_block(str_len);
+            // A leaf string reads its length inline from the frozen layout;
+            // ropes and sliced views take the narrow helper.
+            let helper = builder.create_block();
+            let hit = crate::string_length::emit_string_length_inline(builder, object, helper);
+            builder.switch_to_block(hit);
+            let len = builder.block_params(hit)[0];
+            builder.def_var(value, len);
+            builder.ins().jump(merge, &[]);
+            builder.seal_block(helper);
+            builder.switch_to_block(helper);
             let len = call_helper(
                 builder,
                 helpers,

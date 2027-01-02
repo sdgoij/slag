@@ -2126,6 +2126,20 @@ impl<'a> Lowerer<'a> {
                 self.builder.ins().brif(is_str, str_hit, &[], not_str, &[]);
                 self.builder.seal_block(str_hit);
                 self.builder.switch_to_block(str_hit);
+                // A leaf string reads its length inline from the frozen box
+                // layout; ropes and sliced views take the narrow helper.
+                let helper = self.builder.create_block();
+                let hit = crate::string_length::emit_string_length_inline(
+                    &mut self.builder,
+                    object,
+                    helper,
+                );
+                self.builder.switch_to_block(hit);
+                let len = self.builder.block_params(hit)[0];
+                self.builder.def_var(value_var, len);
+                self.builder.ins().jump(merge, &[]);
+                self.builder.seal_block(helper);
+                self.builder.switch_to_block(helper);
                 let len = self.emit_raw_call(self.sig_bool, Helper::StringLength, &[object])?;
                 self.builder.def_var(value_var, len);
                 self.builder.ins().jump(merge, &[]);

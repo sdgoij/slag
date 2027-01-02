@@ -136,6 +136,7 @@ pub mod helpers;
 pub(crate) mod index_gate;
 pub mod opt;
 pub mod opt_lower;
+pub(crate) mod string_length;
 
 pub use code_buffer::ExecutableCode;
 pub use compiler::JitEngine;
@@ -5785,6 +5786,83 @@ outer();";
         assert!(
             opt_compiled >= 1,
             "the charCodeAt loop must lift (got {opt_compiled})"
+        );
+    }
+
+    /// The source shared by the leaf-shape `.length` tests: every string
+    /// representation, a `length` loop bound, and non-String receivers
+    /// (Array, TypedArray, an own-`length` object, arguments) that must still
+    /// resolve through the general path.
+    const STRING_LENGTH_SHAPES: &str = "var out = [];\n\
+        function t(v) { out.push(String(v)); }\n\
+        var long = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';\n\
+        var small = 'hello';\n\
+        var rope = '';\n\
+        for (var i = 0; i < 40; i++) rope += 'ab-';\n\
+        var sliced = long.slice(5, 40);\n\
+        var surr = 'a\\uD83D\\uDE00b';\n\
+        function probe(s, n) {\n\
+          var acc = 0;\n\
+          for (var i = 0; i < n; i++) acc = (acc + s.length) | 0;\n\
+          return acc;\n\
+        }\n\
+        function bound(s) {\n\
+          var acc = 0;\n\
+          for (var i = 0; i < s.length; i++) acc = (acc + s.charCodeAt(i)) | 0;\n\
+          return acc;\n\
+        }\n\
+        function other(n) {\n\
+          var acc = 0;\n\
+          var u8 = new Uint8Array(7);\n\
+          for (var i = 0; i < n; i++) {\n\
+            acc = (acc + [1, 2, 3].length + u8.length) | 0;\n\
+            acc = (acc + { length: 9 }.length + arguments.length) | 0;\n\
+          }\n\
+          return acc;\n\
+        }\n\
+        t(probe(long, 10)); t(probe(small, 10)); t(probe(rope, 10)); t(probe(sliced, 10));\n\
+        t(probe(surr, 10)); t(probe('', 3));\n\
+        t(bound(long)); t(bound(small)); t(bound(rope)); t(bound(sliced)); t(bound(surr));\n\
+        t(other(5));\n\
+        out.join('|');";
+
+    #[test]
+    fn installed_jit_string_length_leaf_shapes_match_the_interpreter() {
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(STRING_LENGTH_SHAPES).expect("interp runs")
+        };
+        let (per_step, compiled) = with_per_step_jit_agent(|agent| {
+            agent.run_script(STRING_LENGTH_SHAPES).expect("jit runs")
+        });
+        assert_eq!(
+            per_step, interp,
+            "the inline string length must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+    }
+
+    #[test]
+    fn opt_tier_string_length_leaf_shapes_match_the_interpreter() {
+        let interp = {
+            let mut agent = runtime::Agent::new();
+            agent.initialize_host_defined_realm().expect("realm");
+            agent.run_script(STRING_LENGTH_SHAPES).expect("interp runs")
+        };
+        let (value, compiled, opt_compiled) = with_opt_jit_agent_counts(|agent| {
+            agent
+                .run_script(STRING_LENGTH_SHAPES)
+                .expect("opt jit runs")
+        });
+        assert_eq!(
+            value, interp,
+            "the optimizing tier's inline string length must match the interpreter"
+        );
+        assert!(compiled >= 1, "{compiled} bodies");
+        assert!(
+            opt_compiled >= 1,
+            "the string-length loop must lift (got {opt_compiled})"
         );
     }
 

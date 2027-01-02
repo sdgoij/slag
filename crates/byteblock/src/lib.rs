@@ -12,10 +12,12 @@
 //!
 //! Single-agent builds store the bytes in an `Rc<RefCell<Vec<u8>>>`:
 //! borrow-checked access with no contention, and the `atomic_*` operations are
-//! plain read-modify-writes. Under the `workers` feature the block is stored as
-//! 8-byte words (`Arc<[AtomicU64]>`, `Send + Sync`, naturally aligned for
-//! u32/u64 atomic accesses) so agents on different threads can share it, and the
-//! Atomics operations perform real atomic accesses.
+//! plain read-modify-writes. Under the `workers` feature the block's bytes live
+//! in a shared allocation (`Send + Sync`, word-aligned for u32/u64 atomic
+//! accesses) so agents on different threads can share it, and the Atomics
+//! operations perform real atomic accesses: a small block is one heap
+//! allocation of zeroed 8-byte words, and a large or resizable block is a
+//! reserved address range committed page by page (see `Storage`).
 
 #[cfg(not(feature = "workers"))]
 use std::cell::{Cell, RefCell};
@@ -264,32 +266,52 @@ impl Drop for BorrowedBlock {
     }
 }
 
-/// A block's storage under `workers`: a reserved virtual address range whose
-/// pages are committed only as the buffer grows.
+/// A block's storage under `workers`.
 ///
-/// A resizable buffer has to hand out a base that never moves — the JIT bakes
-/// it into compiled element accesses and every view keeps reading it — so the
-/// block used to be allocated at its maximum up front, and
+/// Large blocks (and resizable blocks with a large maximum) reserve a virtual
+/// address range whose pages are committed only as the buffer grows. A resizable
+/// buffer has to hand out a base that never moves — the JIT bakes it into
+/// compiled element accesses and every view keeps reading it — so the block
+/// used to be allocated at its maximum up front, and
 /// `new ArrayBuffer(0, { maxByteLength: 2**30 })` committed a gigabyte for an
 /// empty buffer. Reserving the range and committing pages on `resize` keeps the
 /// base fixed *and* the process's footprint proportional to what the buffer
 /// actually uses.
+///
+/// Small blocks instead live in one heap allocation: a reserve + commit pair is
+/// two kernel calls (~2.3 µs on Windows), which dominated every small
+/// `new Uint8Array(n)` / `new ArrayBuffer(n)` once the bytes themselves cost a
+/// fraction of that. See [`Storage`] and [`heap_threshold`].
 #[cfg(feature = "workers")]
 #[derive(Debug, Clone)]
 pub struct WorkersBlock {
     inner: std::sync::Arc<Reservation>,
 }
 
+/// Where a `WorkersBlock`'s bytes live.
+#[cfg(feature = "workers")]
+#[derive(Debug)]
+enum Storage {
+    /// An OS reservation: `base..base + reserved`, committed lazily by
+    /// [`Reservation::commit_to`]. `base` is dangling when `reserved` is 0.
+    Reserved {
+        base: *mut u8,
+        reserved: usize,
+        /// Bytes committed so far, rounded up to the page size. Monotonic: a
+        /// `resize` never gives pages back, so a shrink-then-grow costs nothing.
+        committed: std::sync::atomic::AtomicUsize,
+    },
+    /// One heap allocation of zeroed 8-byte words covering the whole capacity:
+    /// already committed and zeroed, and an 8-byte word base keeps every
+    /// atomic width aligned. A resize within the capacity needs nothing from
+    /// the OS.
+    Heap(Box<[u64]>),
+}
+
 #[cfg(feature = "workers")]
 #[derive(Debug)]
 struct Reservation {
-    /// The reserved range's first byte (dangling for an empty block).
-    base: *mut u8,
-    /// Address space reserved, in bytes: the block's capacity.
-    reserved: usize,
-    /// Bytes committed so far, rounded up to the page size. Monotonic: a
-    /// `resize` never gives pages back, so a shrink-then-grow costs nothing.
-    committed: std::sync::atomic::AtomicUsize,
+    storage: Storage,
     /// What the storage may be used for, as one of the `ROLE_*` values below.
     /// The two claims are mutually exclusive and each is taken once, so a
     /// compare-exchange is enough to make them so: a block is either visible to
@@ -322,21 +344,55 @@ unsafe impl Sync for Reservation {}
 #[cfg(feature = "workers")]
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if !self.base.is_null() && self.reserved > 0 {
+        if let Storage::Reserved { base, reserved, .. } = &self.storage
+            && !base.is_null()
+            && *reserved > 0
+        {
             // SAFETY: `base`/`reserved` are exactly what `vm::reserve` returned
             // for this reservation, released once.
-            unsafe { vm::release(self.base, self.reserved) };
+            unsafe { vm::release(*base, *reserved) };
         }
     }
 }
 
+/// The default [`heap_threshold`]: blocks up to this capacity use one heap
+/// allocation instead of an OS reservation. Measured crossover on Windows
+/// (`new Uint8Array(n)` x20000, release): heap wins through 2 KiB (34 ms vs
+/// 47 ms), ties at 4 KiB, and loses from 8 KiB on (88 ms vs 50 ms — the eager
+/// zero-fill costs more than the reserve/commit pair once the block is this
+/// large).
+#[cfg(feature = "workers")]
+const DEFAULT_HEAP_LIMIT: usize = 4 * 1024;
+
+/// `SLAG_BB_HEAP_LIMIT` seam (default [`DEFAULT_HEAP_LIMIT`]): the largest block
+/// capacity (in bytes) backed by a heap allocation instead of a reserved
+/// virtual range. `0` forces every non-empty block through the OS reservation
+/// for a same-binary A/B. Read once per process.
+#[cfg(feature = "workers")]
+fn heap_threshold() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("SLAG_BB_HEAP_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_HEAP_LIMIT)
+    })
+}
+
 #[cfg(feature = "workers")]
 impl WorkersBlock {
-    /// Reserve `capacity` bytes and commit `byte_length` of them, zero-filled.
+    /// Back `byte_length` bytes of a `capacity`-byte block, zero-filled.
     fn new(byte_length: usize, capacity: usize) -> Self {
         let capacity = capacity.max(byte_length);
-        let base = if capacity == 0 {
-            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        let storage = if capacity == 0 {
+            Storage::Reserved {
+                base: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                reserved: 0,
+                committed: std::sync::atomic::AtomicUsize::new(0),
+            }
+        } else if capacity <= heap_threshold() {
+            let words = capacity.div_ceil(8);
+            Storage::Heap(vec![0u64; words].into_boxed_slice())
         } else {
             // SAFETY: `reserve` owns nothing the caller holds.
             let base = unsafe { vm::reserve(capacity) };
@@ -344,12 +400,14 @@ impl WorkersBlock {
                 !base.is_null(),
                 "byteblock: could not reserve {capacity} bytes of address space"
             );
-            base
+            Storage::Reserved {
+                base,
+                reserved: capacity,
+                committed: std::sync::atomic::AtomicUsize::new(0),
+            }
         };
         let reservation = Reservation {
-            base,
-            reserved: capacity,
-            committed: std::sync::atomic::AtomicUsize::new(0),
+            storage,
             role: std::sync::atomic::AtomicU8::new(ROLE_PRIVATE),
         };
         assert!(
@@ -362,11 +420,11 @@ impl WorkersBlock {
     }
 
     fn as_ptr(&self) -> *const u8 {
-        self.inner.base
+        self.inner.base()
     }
 
     fn capacity(&self) -> usize {
-        self.inner.reserved
+        self.inner.capacity()
     }
 
     /// Commit enough pages to cover `len` bytes; false when the range is larger
@@ -375,12 +433,11 @@ impl WorkersBlock {
         self.inner.commit_to(len)
     }
 
-    /// The number of bytes committed so far (page-rounded), for tests.
+    /// The number of bytes committed so far (page-rounded; for a heap block the
+    /// whole allocation), for tests.
     #[cfg(test)]
     pub(crate) fn committed(&self) -> usize {
-        self.inner
-            .committed
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.inner.committed()
     }
 
     /// Whether this storage is (or was) visible to another agent thread.
@@ -427,25 +484,59 @@ impl WorkersBlock {
 
 #[cfg(feature = "workers")]
 impl Reservation {
+    fn base(&self) -> *mut u8 {
+        match &self.storage {
+            Storage::Reserved { base, .. } => *base,
+            Storage::Heap(words) => words.as_ptr() as *mut u8,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match &self.storage {
+            Storage::Reserved { reserved, .. } => *reserved,
+            Storage::Heap(words) => words.len() * 8,
+        }
+    }
+
+    #[cfg(test)]
+    fn committed(&self) -> usize {
+        match &self.storage {
+            Storage::Reserved { committed, .. } => {
+                committed.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            Storage::Heap(words) => words.len() * 8,
+        }
+    }
+
     fn commit_to(&self, len: usize) -> bool {
-        if len > self.reserved {
-            return false;
+        match &self.storage {
+            Storage::Heap(words) => len <= words.len() * 8,
+            Storage::Reserved {
+                base,
+                reserved,
+                committed,
+            } => {
+                if len > *reserved {
+                    return false;
+                }
+                use std::sync::atomic::Ordering;
+                let already = committed.load(Ordering::Relaxed);
+                if len <= already {
+                    return true;
+                }
+                // Commit whole pages, never past the reservation.
+                let page = vm::page_size();
+                let target = len.div_ceil(page).saturating_mul(page).min(*reserved);
+                // SAFETY: `already` and `target` are page-aligned offsets inside
+                // the reservation, and the range `already..target` is not
+                // committed yet.
+                if !unsafe { vm::commit(base.add(already), target - already) } {
+                    return false;
+                }
+                committed.store(target, Ordering::Relaxed);
+                true
+            }
         }
-        use std::sync::atomic::Ordering;
-        let already = self.committed.load(Ordering::Relaxed);
-        if len <= already {
-            return true;
-        }
-        // Commit whole pages, never past the reservation.
-        let page = vm::page_size();
-        let target = len.div_ceil(page).saturating_mul(page).min(self.reserved);
-        // SAFETY: `already` and `target` are page-aligned offsets inside the
-        // reservation, and the range `already..target` is not committed yet.
-        if !unsafe { vm::commit(self.base.add(already), target - already) } {
-            return false;
-        }
-        self.committed.store(target, Ordering::Relaxed);
-        true
     }
 }
 
@@ -1794,6 +1885,36 @@ mod tests {
             "a regrown range reads as zeroes"
         );
         assert_eq!(block.data_ptr(), base);
+    }
+
+    /// A small block lives in one heap allocation instead of an OS reservation
+    /// (a reserve + commit pair per small buffer dominated `new Uint8Array(n)`),
+    /// and grows within its capacity with the same zero-fill semantics.
+    #[cfg(feature = "workers")]
+    #[test]
+    fn a_small_block_resizes_within_its_heap_allocation() {
+        let mut block = SharedBuffer::new_with_capacity(4, 16);
+        assert_eq!(block.byte_length(), 4);
+        assert_eq!(block.committed(), 16, "the heap words cover the capacity");
+        let base = block.data_ptr();
+        block.write(0, &[1, 2, 3, 4]).expect("write");
+        block.resize(12).expect("grow");
+        assert_eq!(block.data_ptr(), base, "a heap block's base never moves");
+        assert_eq!(
+            block.read(0, 12).expect("read grown range"),
+            vec![1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+            "the grown range reads as zeroes"
+        );
+        block.resize(2).expect("shrink");
+        assert_eq!(block.read(0, 2).unwrap(), vec![1, 2]);
+        block.resize(8).expect("regrow");
+        assert_eq!(block.read(0, 8).unwrap(), vec![1, 2, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            block.resize(17).is_err(),
+            "growing past the capacity is refused"
+        );
+        block.atomic_store(0, 4, 0x0102_0304).unwrap();
+        assert_eq!(block.atomic_load(0, 4).unwrap(), 0x0102_0304);
     }
 
     /// A borrowed block *is* the host's bytes: a write through it is a write to
